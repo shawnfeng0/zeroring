@@ -1,0 +1,18 @@
+include(GoogleTest)
+
+# Find all test source files in the current directory
+file(GLOB TEST_SOURCES "*.cc" "*.cpp")
+
+# Create a single executable for all test files found
+set(TEST_TARGET zeroring_tests)
+add_executable(${TEST_TARGET} ${TEST_SOURCES})
+
+# Link test with core zeroring interface rules and googletest
+target_link_libraries(${TEST_TARGET} 
+    PRIVATE 
+        zeroring 
+        GTest::gtest_main
+)
+
+# Automatically register GTest tests into CTest
+gtest_discover_tests(${TEST_TARGET})
