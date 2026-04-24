@@ -237,3 +237,4 @@ http-client.private.env.json
 
 .idea
 .sisyphus
+build_tsan/
