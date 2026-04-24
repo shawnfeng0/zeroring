@@ -114,3 +114,33 @@ jobs:
           clang-tidy-18 --version
           clang-tidy-18 -p build \
             $(git ls-files 'examples/*.cpp' 'tests/*.cc')
+
+  sanitizers-tsan:
+    name: Sanitizers (TSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Configure
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S . -B build \
+            -DZERORING_BUILD_TESTS=ON \
+            -DZERORING_BUILD_EXAMPLES=ON \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            "-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+            "-DCMAKE_C_FLAGS=-fsanitize=thread -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+            "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: ctest --test-dir build --output-on-failure --parallel

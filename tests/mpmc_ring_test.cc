@@ -244,27 +244,27 @@ static void mpmc_stress_test(size_t buffer_size, size_t write_thread_count, size
   std::atomic<uint64_t> total_read_packets{0};
 
   auto read_entry = [&] {
-    Mq::Consumer consumer(umq);
-    while (auto data = consumer.ReadOrWait(std::chrono::milliseconds(50))) {
-      while (auto pkt = data.next()) {
-        ASSERT_EQ(memcmp(data_source, pkt.data, std::min(sizeof(data_source), pkt.size)), 0);
-        total_read_size += pkt.size;
-        total_read_packets++;
+      Mq::Consumer consumer(umq);
+      while (auto data = consumer.ReadOrWait(std::chrono::milliseconds(50))) {
+        while (auto pkt = data.next()) {
+          ASSERT_EQ(memcmp(data_source, pkt.data, std::min(sizeof(data_source), pkt.size)), 0);
+          total_read_size += pkt.size;
+          total_read_packets++;
+        }
+        consumer.Release(data);
       }
-      consumer.Release(data);
-    }
-  };
+    };
 
-  std::vector<std::thread> writers, readers;
-  for (size_t i = 0; i < read_thread_count; ++i) readers.emplace_back(read_entry);
-  for (size_t i = 0; i < write_thread_count; ++i) writers.emplace_back(write_entry);
+    std::vector<std::thread> writers, readers;
+    for (size_t i = 0; i < read_thread_count; ++i) readers.emplace_back(read_entry);
+    for (size_t i = 0; i < write_thread_count; ++i) writers.emplace_back(write_entry);
 
-  for (auto& t : writers) t.join();
-  umq->Notify();
-  for (auto& t : readers) t.join();
+    for (auto& t : writers) t.join();
+    umq->Notify();
+    for (auto& t : readers) t.join();
 
-  ASSERT_EQ(total_read_packets.load(), total_write_packets.load());
-  ASSERT_EQ(total_read_size.load(), total_write_size.load());
+    ASSERT_EQ(total_read_packets.load(), total_write_packets.load());
+    ASSERT_EQ(total_read_size.load(), total_write_size.load());
 }
 
 TEST(MpmcRingTest, spsc) { mpmc_stress_test(4096, 1, 5000, 1); }

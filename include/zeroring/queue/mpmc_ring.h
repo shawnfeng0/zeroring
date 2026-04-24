@@ -38,6 +38,8 @@ inline unsigned align8(const unsigned size) { return (size + 7) & ~7; }
 
 class Producer;
 class Consumer;
+class PacketGroup;
+class DataPacket;
 
 struct alignas(8) Header {
   static constexpr size_t kFlagMask = 1U << 31;
@@ -51,6 +53,7 @@ struct alignas(8) Header {
   bool valid(const std::memory_order m) const { return data_size.load(m) != 0; }
 
   std::atomic_uint32_t reserved_size;
+  uint64_t desc_index{0};  // full descriptor index (turn * desc_size + slot)
 
  private:
   std::atomic_uint32_t data_size{0};
@@ -77,65 +80,41 @@ union HeaderPtr {
   uint8_t* ptr_;
 };
 
-class PacketGroup {
- public:
-  explicit PacketGroup(const HeaderPtr packet_head = HeaderPtr{nullptr}, const size_t count = 0,
-                       const size_t total_size = 0)
-      : packet_count_(count), packet_head_(packet_head), group_ptr_(packet_head.get()), group_size_(total_size) {}
+union alignas(8) ProdState {
+  struct {
+    uint32_t byte_head;
+    uint32_t desc_head;
+  };
+  uint64_t state;
 
-  explicit operator bool() const noexcept { return remain() > 0; }
-  size_t remain() const { return packet_count_; }
-
-  queue::Packet<> next() {
-    if (!remain()) return queue::Packet<>{};
-
-    const queue::Packet<> packet{packet_head_->size(std::memory_order_relaxed), packet_head_->data};
-    packet_head_ = packet_head_.next();
-    packet_count_--;
-    return packet;
-  }
-
-  uint8_t* raw_ptr() const { return static_cast<uint8_t*>(group_ptr_); }
-  size_t raw_size() const { return group_size_; }
-
- private:
-  size_t packet_count_;
-  HeaderPtr packet_head_;
-  void* group_ptr_;
-  size_t group_size_;
+  ProdState(uint64_t s = 0) : state(s) {}
+  ProdState(uint32_t b, uint32_t d) : byte_head(b), desc_head(d) {}
 };
 
-class DataPacket {
-  friend class Consumer;
-
- public:
-  explicit DataPacket(const PacketGroup& group0 = PacketGroup{}, const PacketGroup& group1 = PacketGroup{})
-      : group0_(group0), group1_(group1) {}
-
-  explicit operator bool() const noexcept { return remain() > 0; }
-  size_t remain() const { return group0_.remain() + group1_.remain(); }
-
-  queue::Packet<> next() {
-    if (group0_.remain()) return group0_.next();
-    if (group1_.remain()) return group1_.next();
-    return queue::Packet<>{0, nullptr};
-  }
-
- private:
-  PacketGroup group0_;
-  PacketGroup group1_;
+struct Descriptor {
+  std::atomic<uint32_t> seq{0};  // even = free, odd = ready
+  uint32_t base_index{0};        // absolute byte position in the data ring
+  uint32_t payload_size{0};      // committed real size
+  uint32_t span{0};              // sizeof(Header) + align8(reserved_size)
 };
 
 class Mq : public std::enable_shared_from_this<Mq> {
   friend class Producer;
   friend class Consumer;
+  friend class PacketGroup;
 
   struct Private {
     explicit Private() = default;
   };
 
  public:
-  explicit Mq(size_t num_elements, Private) : cons_head_(0), cons_tail_(0), prod_head_(0), prod_last_(0) {
+  explicit Mq(size_t num_elements, Private)
+      : cons_head_(0),
+        cons_tail_(0),
+        prod_state_(0),
+        prod_last_(0),
+        desc_cons_head_(0),
+        desc_cons_tail_(0) {
     if (num_elements < 2) num_elements = 2;
 
     // round up to the next power of 2, since our 'let the indices wrap'
@@ -145,8 +124,20 @@ class Mq : public std::enable_shared_from_this<Mq> {
     mask_ = num_elements - 1;
     data_ = new unsigned char[num_elements];
     std::memset(data_, 0, num_elements);
+
+    // descriptor ring: worst-case one descriptor per minimum-sized packet
+    desc_size_ = queue::RoundUpPowOfTwo(num_elements / sizeof(Header));
+    if (desc_size_ < 2) desc_size_ = 2;
+    desc_mask_ = desc_size_ - 1;
+    descriptors_ = new Descriptor[desc_size_];
+    for (size_t i = 0; i < desc_size_; i++) {
+      descriptors_[i].seq.store(0, std::memory_order_relaxed);
+    }
   }
-  ~Mq() { delete[] data_; }
+  ~Mq() {
+    delete[] data_;
+    delete[] descriptors_;
+  }
 
   // Everyone else has to use this factory function
   static std::shared_ptr<Mq> Create(size_t num_elements) { return std::make_shared<Mq>(num_elements, Private()); }
@@ -159,8 +150,8 @@ class Mq : public std::enable_shared_from_this<Mq> {
    */
   void Flush(const std::chrono::milliseconds wait_time = std::chrono::milliseconds(1000)) {
     prod_notifier_.notify_all();
-    const auto prod_head = prod_head_.load();
-    cons_notifier_.wait_for(wait_time, [&]() { return queue::IsPassed(prod_head, cons_tail_.load()); });
+    const auto pstate = ProdState(prod_state_.load());
+    cons_notifier_.wait_for(wait_time, [&]() { return queue::IsPassed(pstate.byte_head, cons_tail_.load()); });
   }
 
   /**
@@ -178,6 +169,12 @@ class Mq : public std::enable_shared_from_this<Mq> {
 
   size_t next_buffer(const size_t index) const { return (index & ~mask()) + size(); }
 
+  // Accessors for internal friend classes (do not use from user code)
+  Descriptor* descriptor_ptr() const { return descriptors_; }
+  size_t descriptor_mask() const { return desc_mask_; }
+  uint8_t* buffer_data() const { return data_; }
+  size_t buffer_mask() const { return mask_; }
+
   uint8_t* data_;  // the buffer holding the data
   size_t mask_;
 
@@ -190,12 +187,21 @@ class Mq : public std::enable_shared_from_this<Mq> {
   std::atomic<uint32_t> cons_tail_;
 
   [[maybe_unused]] uint8_t pad1[64]{};
-  std::atomic<uint32_t> prod_head_;
+  std::atomic<uint64_t> prod_state_;  // includes both byte_head and desc_head
   std::atomic<uint32_t> prod_last_;
 
   [[maybe_unused]] uint8_t pad2[64]{};
   LiteNotifier prod_notifier_;
   LiteNotifier cons_notifier_;
+
+  // Descriptor ring (lock-free metadata for MPMC consumer claims)
+  Descriptor* descriptors_{nullptr};
+  size_t desc_size_{0};
+  size_t desc_mask_{0};
+
+  [[maybe_unused]] uint8_t pad3[64]{};
+  std::atomic<uint64_t> desc_cons_head_;
+  std::atomic<uint64_t> desc_cons_tail_;
 };
 
 class Producer {
@@ -229,13 +235,16 @@ class Producer {
   uint8_t* Reserve(const size_t size) {
     const auto packet_size = sizeof(Header) + align8(size);
     HeaderPtr pending_packet_;
+    uint32_t pending_base = 0;  // actual absolute base index for this packet slot
+    uint32_t claimed_desc_idx = 0;
 
-    auto packet_head_ = ring_->prod_head_.load(std::memory_order_relaxed);
+    auto pstate_val = ring_->prod_state_.load(std::memory_order_relaxed);
+    ProdState pstate(pstate_val);
     do {
       // cons_tail_ is advanced by consumers only AFTER they memset the released region,
       // so using it (with acquire) guarantees any region before cons_tail_ has been zeroed.
       const auto cons_tail = ring_->cons_tail_.load(std::memory_order_acquire);
-      packet_next_ = packet_head_ + packet_size;
+      packet_next_ = pstate.byte_head + packet_size;
 
       // Not enough space
       if (packet_next_ - cons_tail > ring_->size()) {
@@ -250,8 +259,9 @@ class Producer {
       // 0--_____________________________0--_____________________________
       //    ^in                          ^new
       if (relate_pos >= packet_size || relate_pos == 0) {
-        // After being fully read out, it will be marked as all 0 by the reader
-        if (!ring_->prod_head_.compare_exchange_weak(packet_head_, packet_next_, std::memory_order_relaxed)) {
+        ProdState next_state(packet_next_, pstate.desc_head + 1);
+        if (!ring_->prod_state_.compare_exchange_weak(pstate_val, next_state.state, std::memory_order_relaxed)) {
+          pstate = ProdState(pstate_val);
           continue;
         }
 
@@ -260,7 +270,9 @@ class Producer {
         if (relate_pos == 0) {
           ring_->prod_last_.store(packet_next_, std::memory_order_relaxed);
         }
-        pending_packet_ = &ring_->data_[packet_head_ & ring_->mask()];
+        pending_packet_ = &ring_->data_[pstate.byte_head & ring_->mask()];
+        pending_base = static_cast<uint32_t>(pstate.byte_head);
+        claimed_desc_idx = pstate.desc_head;
         break;
       }
 
@@ -268,21 +280,45 @@ class Producer {
         // new_pos is in the next block
         // 0__________------------------___0__________------------------___
         //            ^out              ^in
-        packet_next_ = ring_->next_buffer(packet_head_) + packet_size;
-        if (!ring_->prod_head_.compare_exchange_weak(packet_head_, packet_next_, std::memory_order_relaxed)) {
+        // packet wraps to the beginning of the buffer; compute next_buffer BEFORE CAS
+        // changes packet_head_.
+        const auto wrap_base = ring_->next_buffer(pstate.byte_head);
+        packet_next_ = wrap_base + packet_size;
+        ProdState next_state(packet_next_, pstate.desc_head + 1);
+        if (!ring_->prod_state_.compare_exchange_weak(pstate_val, next_state.state, std::memory_order_relaxed)) {
+          pstate = ProdState(pstate_val);
           continue;
         }
 
-        ring_->prod_last_.store(packet_head_, std::memory_order_relaxed);
+        ring_->prod_last_.store(pstate.byte_head, std::memory_order_relaxed);
         pending_packet_ = &ring_->data_[0];
+        // The actual absolute base is wrap_base (maps to buffer position 0).
+        pending_base = static_cast<uint32_t>(wrap_base);
+        claimed_desc_idx = pstate.desc_head;
         break;
       }
       // Neither the end of the current range nor the head of the next range is enough
       return nullptr;
     } while (true);
 
+    // Claim a descriptor slot
+    Descriptor* desc;
+
+    const auto idx = claimed_desc_idx & ring_->desc_mask_;
+    desc = &ring_->descriptors_[idx];
+    const auto turn = claimed_desc_idx / ring_->desc_size_;
+    const auto expected_seq = turn * ring_->desc_size_ * 2;
+    while (desc->seq.load(std::memory_order_acquire) != expected_seq) {
+      std::this_thread::yield();
+    }
+
+    desc->base_index = pending_base;
+    desc->span = static_cast<uint32_t>(packet_size);
+    desc->payload_size = 0;  // filled in Commit
+
+    pending_packet_->desc_index = claimed_desc_idx;
     pending_packet_->reserved_size.store(size, std::memory_order_relaxed);
-    return &pending_packet_->data[0];
+    return pending_packet_->data;
   }
 
   /**
@@ -297,6 +333,13 @@ class Producer {
     } else {
       pending_packet_->mark_discarded(std::memory_order_release);
     }
+
+    // Publish the descriptor
+    const auto full_desc_index = pending_packet_->desc_index;
+    auto* desc = &ring_->descriptors_[full_desc_index & ring_->desc_mask_];
+    desc->payload_size = static_cast<uint32_t>(real_size);
+    const auto turn = full_desc_index / ring_->desc_size_;
+    desc->seq.store(turn * ring_->desc_size_ * 2 + 1, std::memory_order_release);
 
     // prod_tail cannot be modified here:
     // 1. If you wait for prod_tail to update to the current position, there will be a lot of performance loss
@@ -316,7 +359,73 @@ class Producer {
 
  private:
   std::shared_ptr<Mq> ring_;
-  decltype(ring_->prod_head_.load()) packet_next_{};
+  uint32_t packet_next_{0};
+};
+
+// PacketGroup definition (must be after Mq for complete type)
+class PacketGroup {
+ public:
+  PacketGroup() = default;
+
+  // New descriptor-based constructor
+  PacketGroup(class Mq* ring, uint64_t desc_start, size_t count, uint8_t* raw_ptr, size_t raw_size)
+      : ring_(ring), desc_start_(desc_start), count_(count), current_(0), raw_ptr_(raw_ptr), raw_size_(raw_size) {}
+
+  // Legacy constructor (kept for internal use where needed)
+  explicit PacketGroup(const HeaderPtr packet_head, const size_t count = 0, const size_t total_size = 0)
+      : count_(count), current_(0), raw_ptr_(packet_head.get()), raw_size_(total_size) {}
+
+  explicit operator bool() const noexcept { return remain() > 0; }
+  size_t remain() const { return count_ - current_; }
+
+  queue::Packet<> next() {
+    if (!remain()) return queue::Packet<>{};
+
+    const auto idx = (desc_start_ + current_) & ring_->descriptor_mask();
+    const auto* desc = &ring_->descriptor_ptr()[idx];
+    // Use hdr->data (offsetof(Header,data)) rather than base+sizeof(Header) to
+    // correctly locate the payload regardless of trailing-padding in Header.
+    auto* hdr = reinterpret_cast<Header*>(&ring_->buffer_data()[desc->base_index & ring_->buffer_mask()]);
+    current_++;
+    return queue::Packet<>{desc->payload_size, hdr->data};
+  }
+
+  uint8_t* raw_ptr() const { return raw_ptr_; }
+  size_t raw_size() const { return raw_size_; }
+
+  // Internal accessors for Consumer::Release
+  uint64_t desc_start() const { return desc_start_; }
+  size_t packet_count() const { return count_; }
+
+ private:
+  class Mq* ring_{nullptr};
+  uint64_t desc_start_{0};
+  size_t count_{0};
+  size_t current_{0};
+  uint8_t* raw_ptr_{nullptr};
+  size_t raw_size_{0};
+};
+
+// DataPacket definition (must be after PacketGroup)
+class DataPacket {
+  friend class Consumer;
+
+ public:
+  explicit DataPacket(const PacketGroup& group0 = PacketGroup{}, const PacketGroup& group1 = PacketGroup{})
+      : group0_(group0), group1_(group1) {}
+
+  explicit operator bool() const noexcept { return remain() > 0; }
+  size_t remain() const { return group0_.remain() + group1_.remain(); }
+
+  queue::Packet<> next() {
+    if (group0_.remain()) return group0_.next();
+    if (group1_.remain()) return group1_.next();
+    return queue::Packet<>{0, nullptr};
+  }
+
+ private:
+  PacketGroup group0_;
+  PacketGroup group1_;
 };
 
 class Consumer {
@@ -353,92 +462,36 @@ class Consumer {
    * @return pointer to the contiguous block
    */
   DataPacket Read() {
-    cons_head_ = ring_->cons_head_.load(std::memory_order_relaxed);
+    desc_head_ = ring_->desc_cons_head_.load(std::memory_order_relaxed);
     do {
-      const auto prod_head = ring_->prod_head_.load(std::memory_order_acquire);
+      // Walk ready descriptors starting from desc_cons_head_
+      size_t count = 0;
+      uint64_t idx = desc_head_;
 
-      // no data
-      if (cons_head_ == prod_head) {
+      while (count < 1024) {
+        const auto desc_idx = idx & ring_->descriptor_mask();
+        const auto* desc = &ring_->descriptor_ptr()[desc_idx];
+        const auto seq = desc->seq.load(std::memory_order_acquire);
+        const auto turn = idx / ring_->desc_size_;
+        const auto expected_seq = turn * ring_->desc_size_ * 2 + 1;
+        if (seq != expected_seq) break;
+
+        count++;
+        idx++;
+      }
+
+      if (count == 0) {
         return DataPacket{};
       }
 
-      const auto cur_prod_head = prod_head & ring_->mask();
-      const auto cur_cons_head = cons_head_ & ring_->mask();
-
-      // read and write are still in the same block
-      // 0__________------------------___0__________------------------___
-      //            ^cons_head        ^prod_head
-      if (cur_cons_head < cur_prod_head) {
-        const auto group = CheckRealSize(&ring_->data_[cur_cons_head], cur_prod_head - cur_cons_head);
-        if (!group) return DataPacket{};
-
-        cons_head_next_ = cons_head_ + group.raw_size();
-        // MPMC: CAS to claim read region exclusively
-        cons_head_prev_ = cons_head_;
-        if (!ring_->cons_head_.compare_exchange_weak(cons_head_, cons_head_next_, std::memory_order_relaxed)) {
-          continue;
-        }
-
-        return DataPacket{group};
-      }
-
-      // Due to the update order, prod_head will be updated first and prod_last will be updated later.
-      // prod_head is already in the next set of loops, so you need to make sure prod_last is updated to the position
-      // before prod_head.
-      auto prod_last = ring_->prod_last_.load(std::memory_order_relaxed);
-      if (prod_last - cons_head_ > ring_->size()) {
-        std::this_thread::yield();
+      // MPMC: CAS to claim descriptor region exclusively
+      desc_head_prev_ = desc_head_;
+      desc_head_next_ = desc_head_ + count;
+      if (!ring_->desc_cons_head_.compare_exchange_weak(desc_head_, desc_head_next_, std::memory_order_relaxed)) {
         continue;
       }
 
-      // read and write are in different blocks, read the current remaining data
-      // 0---_______________skip-skip-ski0---_______________skip-skip-ski
-      //     ^prod_head     ^cons_head       ^prod_head
-      //                    ^prod_last
-      if (cons_head_ == prod_last) {
-        // The current block has been read, "write" has reached the next block
-        // Move the read index, which can make room for the writer
-        const auto group = CheckRealSize(&ring_->data_[0], cur_prod_head);
-        if (!group) return DataPacket{};
-
-        if (cur_cons_head == 0) {
-          cons_head_next_ = cons_head_ + group.raw_size();
-        } else {
-          cons_head_next_ = ring_->next_buffer(cons_head_) + group.raw_size();
-        }
-        cons_head_prev_ = cons_head_;
-        if (!ring_->cons_head_.compare_exchange_weak(cons_head_, cons_head_next_, std::memory_order_relaxed)) {
-          continue;
-        }
-        return DataPacket{group};
-      }
-
-      // 0---___------------skip-skip-ski0---___------------skip-skip-ski
-      //        ^cons_head  ^prod_last       ^prod_head
-      const size_t expected_size = prod_last - cons_head_;
-      const auto group0 = CheckRealSize(&ring_->data_[cur_cons_head], expected_size);
-      if (!group0) return DataPacket{};
-
-      // The current packet group has been read, continue reading the next packet group
-      if (expected_size == group0.raw_size()) {
-        // Read the next group only if the current group has been committed
-        const auto group1 = CheckRealSize(&ring_->data_[0], cur_prod_head);
-        cons_head_next_ = ring_->next_buffer(cons_head_) + group1.raw_size();
-        cons_head_prev_ = cons_head_;
-        if (!ring_->cons_head_.compare_exchange_weak(cons_head_, cons_head_next_, std::memory_order_relaxed)) {
-          continue;
-        }
-
-        return DataPacket{group0, group1};
-      }
-
-      cons_head_next_ = cons_head_ + group0.raw_size();
-      cons_head_prev_ = cons_head_;
-      if (!ring_->cons_head_.compare_exchange_weak(cons_head_, cons_head_next_, std::memory_order_relaxed)) {
-        continue;
-      }
-
-      return DataPacket{group0};
+      return BuildDataPacket(ring_.get(), desc_head_prev_, count);
     } while (true);
   }
 
@@ -446,56 +499,118 @@ class Consumer {
    * Releases data from the buffer, so that more data can be written in.
    */
   void Release(const DataPacket& data) const {
+    // Compute total descriptor count and byte range
+    uint64_t total_desc = 0;
     for (auto& group : {data.group0_, data.group1_}) {
       if (!group.raw_size()) continue;
+      total_desc += group.packet_count();
+    }
 
-      HeaderPtr pk(group.raw_ptr());
-      const uint8_t* end = group.raw_ptr() + group.raw_size();
-      while (pk.get() < end) {
-        auto next_pk = pk.next();
-        std::memset(pk->data, 0, align8(pk->reserved_size));
-        // Do NOT clear reserved_size here: a losing/stale consumer (one that lost
-        // the cons_head_ CAS in Read()) may still be walking this region via
-        // HeaderPtr::next(), which reads reserved_size to advance. Zeroing it would
-        // make next() land inside payload bytes. The next producer's Reserve()
-        // overwrites reserved_size on reuse anyway.
-        pk->set_size(0, std::memory_order_release);
-        pk = next_pk;
+    if (total_desc == 0) return;
+
+    // 1. memset payload bytes (safe: we won the CAS, no other thread touches this region)
+    for (auto& group : {data.group0_, data.group1_}) {
+      if (!group.raw_size()) continue;
+      const auto desc_start = group.desc_start();
+      const auto count = group.packet_count();
+      for (size_t i = 0; i < count; i++) {
+        const auto idx = (desc_start + i) & ring_->descriptor_mask();
+        const auto* desc = &ring_->descriptor_ptr()[idx];
+        // Use hdr->data to locate payload at the correct offset (offsetof, not sizeof).
+        auto* hdr = reinterpret_cast<Header*>(&ring_->buffer_data()[desc->base_index & ring_->buffer_mask()]);
+        std::memset(hdr->data, 0, align8(desc->span - sizeof(Header)));
       }
     }
 
-    // MPMC: advance cons_tail_ strictly in claim order. The load MUST be acquire
-    // to form a release sequence with the predecessor consumer's release-store on
-    // cons_tail_. With relaxed, a producer's later acquire-load of cons_tail_ would
-    // only synchronize with the LAST consumer in the chain, not with earlier
-    // consumers whose slot-clearing writes must happen-before slot reuse.
-    while (ring_->cons_tail_.load(std::memory_order_acquire) != cons_head_prev_) {
+    // 2. Advance desc_cons_tail_ and cons_tail_ in claim order.
+    //
+    // Ordering contract:
+    //   - We wait for desc_cons_tail_ == desc_prev (acquire) to ensure the
+    //     PREVIOUS Release has already stored cons_tail_ (because we advance
+    //     cons_tail_ BEFORE desc_cons_tail_ below, so the previous release's
+    //     desc_cons_tail_ store release-synchronizes with our acquire here,
+    //     making its cons_tail_ store visible to us).
+    //   - We then advance cons_tail_ directly (no spin on cons_tail_) which
+    //     correctly handles producer wrap-around "gaps": bytes skipped by the
+    //     producer when it wrapped are never claimed as packets, so cons_tail_
+    //     may be behind byte_start by the gap size — that is safe to skip.
+    //   - We advance desc_cons_tail_ AFTER cons_tail_ so the invariant holds
+    //     for the next Release caller.
+    const auto desc_prev = data.group0_.desc_start();
+    const auto desc_next = desc_prev + total_desc;
+
+    const auto* first_desc = &ring_->descriptor_ptr()[data.group0_.desc_start() & ring_->descriptor_mask()];
+    const auto* last_desc = &ring_->descriptor_ptr()[(desc_next - 1) & ring_->descriptor_mask()];
+    const uint32_t byte_end = last_desc->base_index + last_desc->span;
+
+    // Wait for our turn in the strict ordering (desc_cons_tail_ serialises releases).
+    while (ring_->desc_cons_tail_.load(std::memory_order_acquire) != desc_prev) {
       std::this_thread::yield();
     }
-    ring_->cons_tail_.store(cons_head_next_, std::memory_order_release);
+
+    // Bump descriptor seqs so producers can reuse them.
+    for (auto i = desc_prev; i < desc_next; i++) {
+      const auto idx = i & ring_->descriptor_mask();
+      auto* desc = &ring_->descriptor_ptr()[idx];
+      const auto turn = i / ring_->desc_size_;
+      desc->seq.store((turn + 1) * ring_->desc_size_ * 2, std::memory_order_release);
+    }
+
+    // Advance cons_tail_ first (release), then desc_cons_tail_ (release).
+    // The next Release will acquire-load desc_cons_tail_ and thereby observe
+    // this cons_tail_ store, so no separate cons_tail_ ordering spin is needed.
+    ring_->cons_tail_.store(byte_end, std::memory_order_release);
+    ring_->desc_cons_tail_.store(desc_next, std::memory_order_release);
     ring_->cons_notifier_.notify_all();
   }
 
  private:
-  static PacketGroup CheckRealSize(uint8_t* data, const size_t size, const size_t max_packet_count = 1024) {
-    HeaderPtr pk;
-    size_t count = 0;
-    for (pk = data; pk.get() < data + size;) {
-      if (!pk->valid(std::memory_order_acquire)) break;
+  static DataPacket BuildDataPacket(Mq* ring, uint64_t desc_start, size_t count) {
+    if (count == 0) return DataPacket{};
 
-      count++;
-      pk = pk.next();
+    const auto* first = &ring->descriptor_ptr()[desc_start & ring->descriptor_mask()];
+    const auto* last = &ring->descriptor_ptr()[(desc_start + count - 1) & ring->descriptor_mask()];
 
-      if (count >= max_packet_count) break;
+    const uint32_t start_pos = first->base_index;
+    const uint32_t end_pos = last->base_index + last->span;
+
+    const uint32_t start_block = start_pos & ~ring->buffer_mask();
+    const uint32_t end_block = (end_pos - 1) & ~ring->buffer_mask();
+
+    if (start_block == end_block) {
+      // Single contiguous block in the byte ring
+      uint8_t* ptr = &ring->buffer_data()[start_pos & ring->buffer_mask()];
+      size_t total_size = end_pos - start_pos;
+      return DataPacket{PacketGroup(ring, desc_start, count, ptr, total_size)};
     }
 
-    if (count == 0) return PacketGroup{};
+    // Crosses wrap-around: split into two PacketGroups
+    const uint32_t boundary = ring->next_buffer(start_pos);
+    size_t split = 0;
+    for (size_t i = 0; i < count; i++) {
+      const auto* desc = &ring->descriptor_ptr()[(desc_start + i) & ring->descriptor_mask()];
+      if (desc->base_index >= boundary) {
+        split = i;
+        break;
+      }
+    }
 
-    return PacketGroup(HeaderPtr(data), count, pk.get() - data);
+    // Group 0: before wrap
+    uint8_t* ptr0 = &ring->buffer_data()[start_pos & ring->buffer_mask()];
+    size_t size0 = boundary - start_pos;
+
+    // Group 1: after wrap
+    const auto* first1 = &ring->descriptor_ptr()[(desc_start + split) & ring->descriptor_mask()];
+    uint8_t* ptr1 = &ring->buffer_data()[first1->base_index & ring->buffer_mask()];
+    size_t size1 = end_pos - boundary;
+
+    return DataPacket{PacketGroup(ring, desc_start, split, ptr0, size0),
+                      PacketGroup(ring, desc_start + split, count - split, ptr1, size1)};
   }
-  uint32_t cons_head_next_ = 0;
-  uint32_t cons_head_prev_ = 0;
-  uint32_t cons_head_ = 0;
+
+  uint64_t desc_head_next_ = 0;
+  uint64_t desc_head_prev_ = 0;
+  uint64_t desc_head_ = 0;
   std::shared_ptr<Mq> ring_;
 };
 }  // namespace mpmc
