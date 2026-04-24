@@ -123,7 +123,7 @@ class Mq : public std::enable_shared_from_this<Mq> {
 
     mask_ = num_elements - 1;
     data_ = new unsigned char[num_elements];
-    std::memset(data_, 0, num_elements);
+    
 
     // descriptor ring: worst-case one descriptor per minimum-sized packet
     desc_size_ = queue::RoundUpPowOfTwo(num_elements / sizeof(Header));
@@ -508,21 +508,8 @@ class Consumer {
 
     if (total_desc == 0) return;
 
-    // 1. memset payload bytes (safe: we won the CAS, no other thread touches this region)
-    for (auto& group : {data.group0_, data.group1_}) {
-      if (!group.raw_size()) continue;
-      const auto desc_start = group.desc_start();
-      const auto count = group.packet_count();
-      for (size_t i = 0; i < count; i++) {
-        const auto idx = (desc_start + i) & ring_->descriptor_mask();
-        const auto* desc = &ring_->descriptor_ptr()[idx];
-        // Use hdr->data to locate payload at the correct offset (offsetof, not sizeof).
-        auto* hdr = reinterpret_cast<Header*>(&ring_->buffer_data()[desc->base_index & ring_->buffer_mask()]);
-        std::memset(hdr->data, 0, align8(desc->span - sizeof(Header)));
-      }
-    }
 
-    // 2. Advance desc_cons_tail_ and cons_tail_ in claim order.
+    // 1. Advance desc_cons_tail_ and cons_tail_ in claim order.
     //
     // Ordering contract:
     //   - We wait for desc_cons_tail_ == desc_prev (acquire) to ensure the
