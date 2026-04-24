@@ -454,17 +454,22 @@ class Consumer {
       while (pk.get() < end) {
         auto next_pk = pk.next();
         std::memset(pk->data, 0, align8(pk->reserved_size));
-        pk->reserved_size.store(0, std::memory_order_relaxed);
+        // Do NOT clear reserved_size here: a losing/stale consumer (one that lost
+        // the cons_head_ CAS in Read()) may still be walking this region via
+        // HeaderPtr::next(), which reads reserved_size to advance. Zeroing it would
+        // make next() land inside payload bytes. The next producer's Reserve()
+        // overwrites reserved_size on reuse anyway.
         pk->set_size(0, std::memory_order_release);
         pk = next_pk;
       }
     }
 
-    // MPMC: advance cons_tail_ strictly in claim order. We must wait until all earlier
-    // consumers have finished their Release (cons_tail_ reaches our claim start) before
-    // publishing our advance. The release store pairs with the producer's acquire load
-    // of cons_tail_ in Reserve, guaranteeing memset is visible before reuse.
-    while (ring_->cons_tail_.load(std::memory_order_relaxed) != cons_head_prev_) {
+    // MPMC: advance cons_tail_ strictly in claim order. The load MUST be acquire
+    // to form a release sequence with the predecessor consumer's release-store on
+    // cons_tail_. With relaxed, a producer's later acquire-load of cons_tail_ would
+    // only synchronize with the LAST consumer in the chain, not with earlier
+    // consumers whose slot-clearing writes must happen-before slot reuse.
+    while (ring_->cons_tail_.load(std::memory_order_acquire) != cons_head_prev_) {
       std::this_thread::yield();
     }
     ring_->cons_tail_.store(cons_head_next_, std::memory_order_release);
