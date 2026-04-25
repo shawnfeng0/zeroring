@@ -22,6 +22,7 @@ endif()
 # User options
 option(ZERORING_BUILD_TESTS "Build zeroring tests" ${ZERORING_TOP_LEVEL})
 option(ZERORING_BUILD_EXAMPLES "Build zeroring examples" ${ZERORING_TOP_LEVEL})
+option(ZERORING_BUILD_BENCHMARKS "Build zeroring benchmarks" ${ZERORING_TOP_LEVEL})
 
 
 # Library Target (Header-only library)
@@ -63,6 +64,10 @@ endif()
 # Examples
 if(ZERORING_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+
+if(ZERORING_BUILD_BENCHMARKS)
+    add_subdirectory(bench)
 endif()
 
 # Installation rules

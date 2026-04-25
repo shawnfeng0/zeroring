@@ -1,6 +1,6 @@
 # zeroring
 
-`zeroring` is a high-performance, lock-free queue library written in C++17. It provides SPSC, MPSC, and MPMC queues for inter-thread communication.
+`zeroring` is a high-performance, lock-free queue library written in C++17. It provides SPSC and MPMC queues for inter-thread communication.
 
 ## Features
 
@@ -8,11 +8,11 @@
 - **Lock-free**: High performance with minimal contention.
 - **Multiple queue families**:
   - `zeroring::spsc::Mq<T>` for single-producer single-consumer workloads.
-  - `zeroring::mpsc::Mq<T>` for multi-producer single-consumer workloads.
   - `zeroring::mpmc::Mq<T>` for multi-producer multi-consumer workloads.
-  - All three queue families expose the same producer / consumer API: `Reserve*` (returns reservation handle), `Commit`, `Read*`, `Release`, `Flush`.
+  - Both queue families expose the same producer / consumer API: `Reserve*` (returns reservation handle), `Commit`, `Read*`, `Release`, `Flush`.
 - **Modern C++**: Requires C++17 or higher.
 - **CMake package export**: Supports installation and `find_package(zeroring)`.
+- **Built-in benchmark runner**: Compare throughput/latency across `SPSC` / `MPMC` under a fixed matrix.
 
 ## Requirements
 
@@ -97,11 +97,10 @@ int main() {
 }
 ```
 
-The same calling pattern works for `MPSC` and `MPMC`; in user code you usually only need to change the queue type alias:
+The same calling pattern works for `MPMC`; in user code you usually only need to change the queue type alias:
 
 ```cpp
 using Queue = zeroring::spsc::Mq<Message>;
-// using Queue = zeroring::mpsc::Mq<Message>;
 // using Queue = zeroring::mpmc::Mq<Message>;
 
 using Producer = Queue::Producer;
@@ -118,6 +117,16 @@ cmake --build .
 # Run tests
 ctest --output-on-failure
 ```
+
+## Running Benchmarks
+
+```bash
+cmake -S . -B build -DZERORING_BUILD_BENCHMARKS=ON
+cmake --build build -j4
+./build/bench/zeroring_bench --messages=50000 --csv=bench/results.csv
+```
+
+Benchmark details and options are documented in `bench/README.md`.
 
 ## License
 
