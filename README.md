@@ -128,6 +128,42 @@ cmake --build build -j4
 
 Benchmark details and options are documented in `bench/README.md`.
 
+## Migration Guide (v1.x to v2.x)
+
+**⚠️ Breaking API Change**
+
+In version 2.x, we introduced `Reservation` handles to significantly reduce hot-path write contention. **The `Commit()` method now requires a `Reservation` object instead of a raw pointer.**
+
+### Transition Example
+
+**Old (v1.x):**
+```cpp
+// ❌ Deprecated
+uint8_t* ptr = producer.ReserveOrWait(2);
+Message* msgs = reinterpret_cast<Message*>(ptr);
+msgs[0] = Message{1, 1.0};
+msgs[1] = Message{2, 2.0};
+producer.Commit(ptr, 2); // Pass raw pointer
+```
+
+**New (v2.x):**
+```cpp
+// ✅ Modern
+auto reservation = producer.ReserveOrWait(2);
+reservation.data[0] = Message{1, 1.0};
+reservation.data[1] = Message{2, 2.0};
+producer.Commit(reservation, 2); // Pass the reservation object
+```
+
+### Common Migration Errors
+
+1. **Ignoring the return type of `Reserve*()` methods:**
+   Previously, reserve methods returned a raw user buffer pointer (`T*` or `uint8_t*`). They now return `Reservation<T>`.
+2. **Checking for validity:**
+   Instead of `if (!ptr)`, check the reservation handle: `if (!reservation)`. To access the payload, use `reservation.data`.
+3. **Re-using a reservation after Commit:**
+   A `Reservation` object is internally consumed and reset when passed to `Commit(reservation, size)`. Reusing it will fail or cause undesired behavior.
+
 ## License
 
 This project is open-source and available under the terms of the LICENSE file.

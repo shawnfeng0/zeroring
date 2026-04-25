@@ -35,14 +35,7 @@
 namespace zeroring {
 namespace mpmc {
 
-template <typename T>
-inline constexpr size_t storage_alignment_v = alignof(T) > 8 ? alignof(T) : 8;
-
-template <typename T>
-inline uint32_t align_storage(const uint32_t size) {
-  constexpr auto kAlignment = static_cast<uint32_t>(storage_alignment_v<T>);
-  return (size + kAlignment - 1) & ~(kAlignment - 1);
-}
+// We no longer need inline unsigned align8, MPMC uses reservation and descriptors directly.
 
 template <typename T = uint8_t>
 class Producer;
@@ -52,7 +45,8 @@ template <typename T = uint8_t>
 class PacketGroup;
 template <typename T = uint8_t>
 class DataPacket;
-template <typename T = uint8_t>
+
+template <typename T>
 struct Reservation;
 
 template <typename T>
@@ -67,48 +61,7 @@ struct Reservation {
   explicit operator bool() const noexcept { return data != nullptr; }
 };
 
-template <typename T>
-struct alignas(storage_alignment_v<T>) Header {
-  static constexpr size_t kFlagMask = 1U << 31;
-  static constexpr size_t kSizeMask = kFlagMask - 1;
-
-  void set_size(const uint32_t size, const std::memory_order m) { data_size.store(size, m); }
-  uint32_t size(const std::memory_order m) const { return data_size.load(m) & kSizeMask; }
-
-  void mark_discarded(const std::memory_order m) { data_size.fetch_or(kFlagMask, m); }
-  bool discarded(const std::memory_order m) const { return data_size.load(m) & kFlagMask; }
-  bool valid(const std::memory_order m) const { return data_size.load(m) != 0; }
-
-  std::atomic_uint32_t reserved_bytes{0};
-  uint64_t desc_index{0};  // full descriptor index (turn * desc_size + slot)
-
- private:
-  std::atomic_uint32_t data_size{0};
-
- public:
-  alignas(T) uint8_t data[0];
-};
-
-template <typename T>
-union HeaderPtr {
-  explicit HeaderPtr(void* ptr = nullptr) : ptr_(static_cast<uint8_t*>(ptr)) {}
-
-  HeaderPtr& operator=(uint8_t* ptr) {
-    ptr_ = ptr;
-    return *this;
-  }
-
-  explicit operator bool() const noexcept { return ptr_ != nullptr; }
-  auto operator->() const -> Header<T>* { return header; }
-  auto get() const -> uint8_t* { return this->ptr_; }
-  HeaderPtr next() const { return HeaderPtr(ptr_ + (sizeof(Header<T>) + align_storage<T>(header->reserved_bytes))); }
-
- private:
-  Header<T>* header;
-  uint8_t* ptr_;
-};
-
-union alignas(8) ProdState {
+union alignas(16) ProdState {
   struct {
     uint32_t byte_head;
     uint32_t desc_head;
@@ -122,11 +75,11 @@ union alignas(8) ProdState {
 struct Descriptor {
   std::atomic<uint32_t> seq{0};  // even = free, odd = ready
   uint32_t base_index{0};        // absolute byte position in the data ring
-  uint32_t payload_size{0};      // committed real size in bytes
-  uint32_t span{0};              // sizeof(Header<T>) + align_storage<T>(reserved_bytes)
+  uint32_t payload_size{0};      // committed real size
+  uint32_t span{0};              // align_to(reserved_bytes)
 };
 
-template <typename T = uint8_t>
+template <typename T>
 class Mq : public std::enable_shared_from_this<Mq<T>> {
   friend class Producer<T>;
   friend class Consumer<T>;
@@ -152,11 +105,10 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
     const auto capacity_bytes = queue::RoundUpPowOfTwo(total_bytes);
 
     mask_ = capacity_bytes - 1;
-    data_ = static_cast<uint8_t*>(::operator new[](capacity_bytes, std::align_val_t(storage_alignment_v<T>)));
-
+    data_ = new uint8_t[capacity_bytes]{0};
 
     // descriptor ring: worst-case one descriptor per minimum-sized packet
-    desc_size_ = queue::RoundUpPowOfTwo(capacity_bytes / sizeof(Header<T>));
+    desc_size_ = queue::RoundUpPowOfTwo(capacity_bytes / sizeof(T));
     if (desc_size_ < 2) desc_size_ = 2;
     desc_mask_ = desc_size_ - 1;
     descriptors_ = new Descriptor[desc_size_];
@@ -165,7 +117,7 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
     }
   }
   ~Mq() {
-    ::operator delete[](data_, std::align_val_t(storage_alignment_v<T>));
+    delete[] data_;
     delete[] descriptors_;
   }
 
@@ -191,6 +143,10 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
   void Notify() {
     prod_notifier_.notify_all();
     cons_notifier_.notify_all();
+  }
+
+  static constexpr uint32_t align_to(uint32_t size) {
+    return (size + alignof(T) - 1) & ~(alignof(T) - 1);
   }
 
  private:
@@ -265,11 +221,9 @@ class Producer {
    * @return data pointer if successful, otherwise nullptr
    */
   Reservation<T> Reserve(const size_t size) {
-    if (size == 0) return {};
-
     const auto reserved_bytes = static_cast<uint32_t>(size * sizeof(T));
-    const auto packet_size = static_cast<uint32_t>(sizeof(Header<T>) + align_storage<T>(reserved_bytes));
-    HeaderPtr<T> pending_packet_;
+    const auto packet_size = Mq<T>::align_to(reserved_bytes);
+    uint8_t* pending_packet_ = nullptr;
     uint32_t pending_base = 0;  // actual absolute base index for this packet slot
     uint32_t claimed_desc_idx = 0;
 
@@ -351,7 +305,7 @@ class Producer {
     desc->span = static_cast<uint32_t>(packet_size);
     desc->payload_size = 0;  // filled in Commit
 
-    return Reservation<T>{reinterpret_cast<T*>(pending_packet_->data), size, reserved_bytes, claimed_desc_idx};
+    return Reservation<T>{reinterpret_cast<T*>(pending_packet_), size, reserved_bytes, claimed_desc_idx};
   }
 
   /**
@@ -400,12 +354,8 @@ class PacketGroup {
   PacketGroup() = default;
 
   // New descriptor-based constructor
-  PacketGroup(Mq<T>* ring, uint64_t desc_start, size_t count, uint8_t* raw_ptr, size_t raw_size)
-      : ring_(ring), desc_start_(desc_start), count_(count), current_(0), raw_ptr_(raw_ptr), raw_size_(raw_size) {}
-
-  // Legacy constructor (kept for internal use where needed)
-  explicit PacketGroup(const HeaderPtr<T> packet_head, const size_t count = 0, const size_t total_size = 0)
-      : count_(count), current_(0), raw_ptr_(packet_head.get()), raw_size_(total_size) {}
+  PacketGroup(Mq<T>* ring, uint64_t desc_start, size_t count, size_t raw_size)
+      : ring_(ring), desc_start_(desc_start), count_(count), current_(0), raw_size_(raw_size) {}
 
   explicit operator bool() const noexcept { return remain() > 0; }
   size_t remain() const { return count_ - current_; }
@@ -415,14 +365,11 @@ class PacketGroup {
 
     const auto idx = (desc_start_ + current_) & ring_->descriptor_mask();
     const auto* desc = &ring_->descriptor_ptr()[idx];
-    // Use hdr->data (offsetof(Header,data)) rather than base+sizeof(Header) to
-    // correctly locate the payload regardless of trailing-padding in Header.
-    auto* hdr = reinterpret_cast<Header<T>*>(&ring_->buffer_data()[desc->base_index & ring_->buffer_mask()]);
+    auto* payload = reinterpret_cast<T*>(&ring_->buffer_data()[desc->base_index & ring_->buffer_mask()]);
     current_++;
-    return queue::Packet<T>{desc->payload_size / sizeof(T), reinterpret_cast<T*>(hdr->data)};
+    return queue::Packet<T>{desc->payload_size / sizeof(T), payload};
   }
 
-  uint8_t* raw_ptr() const { return raw_ptr_; }
   size_t raw_size() const { return raw_size_; }
 
   // Internal accessors for Consumer::Release
@@ -434,7 +381,6 @@ class PacketGroup {
   uint64_t desc_start_{0};
   size_t count_{0};
   size_t current_{0};
-  uint8_t* raw_ptr_{nullptr};
   size_t raw_size_{0};
 };
 
@@ -600,9 +546,8 @@ class Consumer {
 
     if (start_block == end_block) {
       // Single contiguous block in the byte ring
-      uint8_t* ptr = &ring->buffer_data()[start_pos & ring->buffer_mask()];
       size_t total_size = end_pos - start_pos;
-       return DataPacket<T>{PacketGroup<T>(ring, desc_start, count, ptr, total_size)};
+      return DataPacket<T>{PacketGroup<T>(ring, desc_start, count, total_size)};
     }
 
     // Crosses wrap-around: split into two PacketGroups
@@ -617,16 +562,13 @@ class Consumer {
     }
 
     // Group 0: before wrap
-    uint8_t* ptr0 = &ring->buffer_data()[start_pos & ring->buffer_mask()];
     size_t size0 = boundary - start_pos;
 
     // Group 1: after wrap
-    const auto* first1 = &ring->descriptor_ptr()[(desc_start + split) & ring->descriptor_mask()];
-    uint8_t* ptr1 = &ring->buffer_data()[first1->base_index & ring->buffer_mask()];
     size_t size1 = end_pos - boundary;
 
-     return DataPacket<T>{PacketGroup<T>(ring, desc_start, split, ptr0, size0),
-                          PacketGroup<T>(ring, desc_start + split, count - split, ptr1, size1)};
+    return DataPacket<T>{PacketGroup<T>(ring, desc_start, split, size0),
+                         PacketGroup<T>(ring, desc_start + split, count - split, size1)};
   }
 
   uint64_t desc_head_next_ = 0;
