@@ -1,7 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
 #include <cstddef>
+#include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include "lite_notifier.h"
@@ -16,6 +19,20 @@ template <typename T>
 class Consumer;
 template <typename T>
 class Mq;
+template <typename T>
+struct Reservation;
+
+template <typename T = uint8_t>
+struct Reservation {
+  T* data{nullptr};
+  size_t capacity{0};
+
+  // Internal metadata for commit path.
+  uint32_t start_index{0};
+  bool wrapped{false};
+
+  explicit operator bool() const noexcept { return data != nullptr; }
+};
 
 template <typename T>
 class DataPacket {
@@ -42,7 +59,7 @@ class DataPacket {
   queue::Packet<T> group1_;
 };
 
-template <typename T = char>
+template <typename T = uint8_t>
 class Mq : public std::enable_shared_from_this<Mq<T>> {
   friend class Producer<T>;
   friend class Consumer<T>;
@@ -52,6 +69,8 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
   };
 
  public:
+  static_assert(std::is_trivially_copyable_v<T>, "zeroring::spsc::Mq<T> requires trivially copyable T");
+
   explicit Mq(size_t num_elements, Private) : out_(0), in_(0), last_(0) {
     if (num_elements < 2)
       num_elements = 2;
@@ -69,6 +88,7 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
   static std::shared_ptr<Mq> Create(size_t num_elements) { return std::make_shared<Mq>(num_elements, Private()); }
   using Producer = spsc::Producer<T>;
   using Consumer = spsc::Consumer<T>;
+  using Reservation = spsc::Reservation<T>;
 
   /**
    * Ensure that all currently written data has been read and processed
@@ -117,7 +137,7 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
 template <typename T>
 class Producer {
  public:
-  explicit Producer(const std::shared_ptr<Mq<T>>& ring) : ring_(ring), wrapped_(false) {}
+  explicit Producer(const std::shared_ptr<Mq<T>>& ring) : ring_(ring) {}
 
   /**
    * Reserve space of size, automatically retry until timeout
@@ -125,16 +145,16 @@ class Producer {
    * @param timeout The maximum waiting time if there is insufficient space in the queue
    * @return data pointer if successful, otherwise nullptr
    */
-  T* ReserveOrWaitFor(const size_t size, const std::chrono::milliseconds timeout) {
-    T* ptr;
-    ring_->cons_notifier_.wait_for(timeout, [&] { return (ptr = Reserve(size)) != nullptr; });
-    return ptr;
+  Reservation<T> ReserveOrWaitFor(const size_t size, const std::chrono::milliseconds timeout) {
+    Reservation<T> reservation;
+    ring_->cons_notifier_.wait_for(timeout, [&] { return static_cast<bool>(reservation = Reserve(size)); });
+    return reservation;
   }
 
-  T* ReserveOrWait(const size_t size) {
-    T* ptr;
-    ring_->cons_notifier_.wait([&] { return (ptr = Reserve(size)) != nullptr; });
-    return ptr;
+  Reservation<T> ReserveOrWait(const size_t size) {
+    Reservation<T> reservation;
+    ring_->cons_notifier_.wait([&] { return static_cast<bool>(reservation = Reserve(size)); });
+    return reservation;
   }
 
   /**
@@ -142,28 +162,28 @@ class Producer {
    * @param size size of space to reserve
    * @return data pointer if successful, otherwise nullptr
    */
-  T* Reserve(const size_t size) {
+  Reservation<T> Reserve(const size_t size) {
+    if (size == 0) return {};
+
     const auto out = ring_->out_.load(std::memory_order_acquire);
     const auto in = ring_->in_.load(std::memory_order_relaxed);
 
     const auto unused = ring_->size() - (in - out);
     if (unused < size) {
-      return nullptr;
+      return {};
     }
 
     // The current block has enough free space
     if (ring_->size() - (in & ring_->mask()) >= size) {
-      wrapped_ = false;
-      return &ring_->data_[in & ring_->mask()];
+      return Reservation<T>{&ring_->data_[in & ring_->mask()], size, static_cast<uint32_t>(in), false};
     }
 
     // new_pos is in the next block
     if ((out & ring_->mask()) >= size) {
-      wrapped_ = true;
-      return &ring_->data_[0];
+      return Reservation<T>{&ring_->data_[0], size, static_cast<uint32_t>(in), true};
     }
 
-    return nullptr;
+    return {};
   }
 
   /**
@@ -174,13 +194,18 @@ class Producer {
    * The validity of the size is not checked, it needs to be within the range
    * returned by the TryReserve function.
    */
-  void Commit(const T* /* unused */, const size_t size) {
-    if (size == 0) return;  // Discard empty data
+  void Commit(Reservation<T>& reservation, const size_t size) {
+    if (!reservation) return;
+    assert(size <= reservation.capacity);
+    if (size == 0) {
+      reservation = {};
+      return;  // Discard empty data
+    }
 
-    // only written from push thread
-    const auto in = ring_->in_.load(std::memory_order_relaxed);
+    // only written from push thread, use the index captured at Reserve().
+    const auto in = reservation.start_index;
 
-    if (wrapped_) {
+    if (reservation.wrapped) {
       ring_->last_.store(in, std::memory_order_relaxed);
       ring_->in_.store(ring_->next_buffer(in) + size, std::memory_order_release);
     } else {
@@ -194,11 +219,15 @@ class Producer {
     }
 
     ring_->prod_notifier_.notify_all();
+    reservation = {};
+  }
+
+  void Flush(const std::chrono::milliseconds wait_time = std::chrono::milliseconds(1000)) const {
+    ring_->Flush(wait_time);
   }
 
  private:
   std::shared_ptr<Mq<T>> ring_;
-  bool wrapped_;
 };
 
 template <typename T>

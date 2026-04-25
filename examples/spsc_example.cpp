@@ -14,18 +14,19 @@ struct Message {
 
 constexpr int kCount = 10;
 
-void Produce(std::shared_ptr<zeroring::spsc::Mq<Message>> mq) {
-  zeroring::spsc::Producer<Message> producer(mq);
+using Queue = zeroring::spsc::Mq<Message>;
+
+void Produce(std::shared_ptr<Queue> mq) {
+  Queue::Producer producer(mq);
   for (int i = 0; i < kCount; ++i) {
-    Message* msg = producer.ReserveOrWait(1);
-    msg->id = i;
-    msg->value = i * 3.14;
-    producer.Commit(msg, 1);
+    auto reservation = producer.ReserveOrWait(1);
+    reservation.data[0] = Message{i, static_cast<double>(i * 10)};
+    producer.Commit(reservation, 1);
   }
 }
 
-void Consume(std::shared_ptr<zeroring::spsc::Mq<Message>> mq) {
-  zeroring::spsc::Consumer<Message> consumer(mq);
+void Consume(std::shared_ptr<Queue> mq) {
+  Queue::Consumer consumer(mq);
   int received = 0;
   while (received < kCount) {
     auto packet = consumer.ReadOrWait(std::chrono::milliseconds(100));
@@ -43,7 +44,7 @@ void Consume(std::shared_ptr<zeroring::spsc::Mq<Message>> mq) {
 }  // namespace
 
 int main() {
-  auto mq = zeroring::spsc::Mq<Message>::Create(1024);
+  auto mq = Queue::Create(1024);
   std::thread prod(Produce, mq);
   std::thread cons(Consume, mq);
   prod.join();

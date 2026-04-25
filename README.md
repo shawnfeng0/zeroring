@@ -8,8 +8,9 @@
 - **Lock-free**: High performance with minimal contention.
 - **Multiple queue families**:
   - `zeroring::spsc::Mq<T>` for single-producer single-consumer workloads.
-  - `zeroring::mpsc::Mq` for multi-producer single-consumer workloads.
-  - `zeroring::mpmc::Mq` for multi-producer multi-consumer workloads.
+  - `zeroring::mpsc::Mq<T>` for multi-producer single-consumer workloads.
+  - `zeroring::mpmc::Mq<T>` for multi-producer multi-consumer workloads.
+  - All three queue families expose the same producer / consumer API: `Reserve*` (returns reservation handle), `Commit`, `Read*`, `Release`, `Flush`.
 - **Modern C++**: Requires C++17 or higher.
 - **CMake package export**: Supports installation and `find_package(zeroring)`.
 
@@ -60,17 +61,18 @@ int main() {
     auto mq = zeroring::spsc::Mq<Message>::Create(1024);
 
     std::thread producer([mq]() {
-        zeroring::spsc::Producer<Message> prod(mq);
+        using Queue = zeroring::spsc::Mq<Message>;
+        Queue::Producer prod(mq);
         for (int i = 0; i < 100; ++i) {
-            Message* msg = prod.ReserveOrWait(1);
-            msg->id = i;
-            msg->value = i * 3.14;
-            prod.Commit(msg, 1);
+            auto reservation = prod.ReserveOrWait(1);
+            reservation.data[0] = Message{i, i * 3.14};
+            prod.Commit(reservation, 1);
         }
     });
 
     std::thread consumer([mq]() {
-        zeroring::spsc::Consumer<Message> cons(mq);
+        using Queue = zeroring::spsc::Mq<Message>;
+        Queue::Consumer cons(mq);
         int received = 0;
         while (received < 100) {
             auto packet = cons.ReadOrWait(std::chrono::milliseconds(100));
@@ -93,6 +95,17 @@ int main() {
     consumer.join();
     return 0;
 }
+```
+
+The same calling pattern works for `MPSC` and `MPMC`; in user code you usually only need to change the queue type alias:
+
+```cpp
+using Queue = zeroring::spsc::Mq<Message>;
+// using Queue = zeroring::mpsc::Mq<Message>;
+// using Queue = zeroring::mpmc::Mq<Message>;
+
+using Producer = Queue::Producer;
+using Consumer = Queue::Consumer;
 ```
 
 ## Building Tests

@@ -6,9 +6,10 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <new>
 #include <thread>
+#include <type_traits>
 
-#include "intrusive_struct.h"
 #include "lite_notifier.h"
 #include "power_of_two.h"
 
@@ -34,12 +35,36 @@
 namespace zeroring {
 namespace mpsc {
 
-inline unsigned align8(const unsigned size) { return (size + 7) & ~7; }
+template <typename T>
+inline constexpr size_t storage_alignment_v = alignof(T) > 8 ? alignof(T) : 8;
 
+template <typename T>
+inline uint32_t align_storage(const uint32_t size) {
+  constexpr auto kAlignment = static_cast<uint32_t>(storage_alignment_v<T>);
+  return (size + kAlignment - 1) & ~(kAlignment - 1);
+}
+
+template <typename T = uint8_t>
 class Producer;
+template <typename T = uint8_t>
 class Consumer;
+template <typename T = uint8_t>
+struct Reservation;
 
-struct alignas(8) Header {
+template <typename T>
+struct Reservation {
+  T* data{nullptr};
+  size_t capacity{0};
+
+  // Internal metadata for commit path.
+  uint32_t reserved_bytes{0};
+  uintptr_t token{0};
+
+  explicit operator bool() const noexcept { return data != nullptr; }
+};
+
+template <typename T>
+struct alignas(storage_alignment_v<T>) Header {
   static constexpr size_t kFlagMask = 1U << 31;
   static constexpr size_t kSizeMask = kFlagMask - 1;
 
@@ -50,15 +75,16 @@ struct alignas(8) Header {
   bool discarded(const std::memory_order m) const { return data_size.load(m) & kFlagMask; }
   bool valid(const std::memory_order m) const { return data_size.load(m) != 0; }
 
-  std::atomic_uint32_t reserved_size;
+  std::atomic_uint32_t reserved_bytes{0};
 
  private:
   std::atomic_uint32_t data_size{0};
 
  public:
-  uint8_t data[0];
+  alignas(T) uint8_t data[0];
 };
 
+template <typename T>
 union HeaderPtr {
   explicit HeaderPtr(void* ptr = nullptr) : ptr_(static_cast<uint8_t*>(ptr)) {}
 
@@ -68,28 +94,30 @@ union HeaderPtr {
   }
 
   explicit operator bool() const noexcept { return ptr_ != nullptr; }
-  auto operator->() const -> Header* { return header; }
+  auto operator->() const -> Header<T>* { return header; }
   auto get() const -> uint8_t* { return this->ptr_; }
-  HeaderPtr next() const { return HeaderPtr(ptr_ + (sizeof(Header) + align8(header->reserved_size))); }
+  HeaderPtr next() const { return HeaderPtr(ptr_ + (sizeof(Header<T>) + align_storage<T>(header->reserved_bytes))); }
 
  private:
-  Header* header;
+  Header<T>* header;
   uint8_t* ptr_;
 };
 
+template <typename T = uint8_t>
 class PacketGroup {
  public:
-  explicit PacketGroup(const HeaderPtr packet_head = HeaderPtr{nullptr}, const size_t count = 0,
+  explicit PacketGroup(const HeaderPtr<T> packet_head = HeaderPtr<T>{nullptr}, const size_t count = 0,
                        const size_t total_size = 0)
       : packet_count_(count), packet_head_(packet_head), group_ptr_(packet_head.get()), group_size_(total_size) {}
 
   explicit operator bool() const noexcept { return remain() > 0; }
   size_t remain() const { return packet_count_; }
 
-  queue::Packet<> next() {
-    if (!remain()) return queue::Packet<>{};
+  queue::Packet<T> next() {
+    if (!remain()) return queue::Packet<T>{};
 
-    const queue::Packet<> packet{packet_head_->size(std::memory_order_relaxed), packet_head_->data};
+    const auto packet = queue::Packet<T>{packet_head_->size(std::memory_order_relaxed) / sizeof(T),
+                                         reinterpret_cast<T*>(packet_head_->data)};
     packet_head_ = packet_head_.next();
     packet_count_--;
     return packet;
@@ -100,58 +128,62 @@ class PacketGroup {
 
  private:
   size_t packet_count_;
-  HeaderPtr packet_head_;
+  HeaderPtr<T> packet_head_;
   void* group_ptr_;
   size_t group_size_;
 };
 
+template <typename T = uint8_t>
 class DataPacket {
-  friend class Consumer;
+  friend class Consumer<T>;
 
  public:
-  explicit DataPacket(const PacketGroup& group0 = PacketGroup{}, const PacketGroup& group1 = PacketGroup{})
+  explicit DataPacket(const PacketGroup<T>& group0 = PacketGroup<T>{}, const PacketGroup<T>& group1 = PacketGroup<T>{})
       : group0_(group0), group1_(group1) {}
 
   explicit operator bool() const noexcept { return remain() > 0; }
   size_t remain() const { return group0_.remain() + group1_.remain(); }
 
-  queue::Packet<> next() {
+  queue::Packet<T> next() {
     if (group0_.remain()) return group0_.next();
     if (group1_.remain()) return group1_.next();
-    return queue::Packet<>{0, nullptr};
+    return queue::Packet<T>{0, nullptr};
   }
 
  private:
-  PacketGroup group0_;
-  PacketGroup group1_;
+  PacketGroup<T> group0_;
+  PacketGroup<T> group1_;
 };
 
-class Mq : public std::enable_shared_from_this<Mq> {
-  friend class Producer;
-  friend class Consumer;
+template <typename T = uint8_t>
+class Mq : public std::enable_shared_from_this<Mq<T>> {
+  friend class Producer<T>;
+  friend class Consumer<T>;
 
   struct Private {
     explicit Private() = default;
   };
 
  public:
+  static_assert(std::is_trivially_copyable_v<T>, "zeroring::mpsc::Mq<T> requires trivially copyable T");
+
   explicit Mq(size_t num_elements, Private) : cons_head_(0), prod_head_(0), prod_last_(0) {
     if (num_elements < 2) num_elements = 2;
 
-    // round up to the next power of 2, since our 'let the indices wrap'
-    // technique works only in this case.
-    num_elements = queue::RoundUpPowOfTwo(num_elements);
+    const auto total_bytes = static_cast<uint32_t>(num_elements * sizeof(T));
+    const auto capacity_bytes = queue::RoundUpPowOfTwo(total_bytes);
 
-    mask_ = num_elements - 1;
-    data_ = new unsigned char[num_elements];
-    std::memset(data_, 0, num_elements);
+    mask_ = capacity_bytes - 1;
+    data_ = static_cast<uint8_t*>(::operator new[](capacity_bytes, std::align_val_t(storage_alignment_v<T>)));
+    std::memset(data_, 0, capacity_bytes);
   }
-  ~Mq() { delete[] data_; }
+  ~Mq() { ::operator delete[](data_, std::align_val_t(storage_alignment_v<T>)); }
 
   // Everyone else has to use this factory function
-  static std::shared_ptr<Mq> Create(size_t num_elements) { return std::make_shared<Mq>(num_elements, Private()); }
-  using Producer = mpsc::Producer;
-  using Consumer = mpsc::Consumer;
+  static std::shared_ptr<Mq> Create(size_t num_elements) { return std::make_shared<Mq<T>>(num_elements, Private()); }
+  using Producer = mpsc::Producer<T>;
+  using Consumer = mpsc::Consumer<T>;
+  using Reservation = mpsc::Reservation<T>;
 
   /**
    * Ensure that all currently written data has been read and processed
@@ -193,9 +225,10 @@ class Mq : public std::enable_shared_from_this<Mq> {
   LiteNotifier cons_notifier_;
 };
 
+template <typename T>
 class Producer {
  public:
-  explicit Producer(const std::shared_ptr<Mq>& ring) : ring_(ring) {}
+  explicit Producer(const std::shared_ptr<Mq<T>>& ring) : ring_(ring) {}
   ~Producer() = default;
 
   /**
@@ -204,16 +237,16 @@ class Producer {
    * @param timeout The maximum waiting time if there is insufficient space in the queue
    * @return data pointer if successful, otherwise nullptr
    */
-  uint8_t* ReserveOrWaitFor(const size_t size, const std::chrono::milliseconds timeout) {
-    uint8_t* ptr;
-    ring_->cons_notifier_.wait_for(timeout, [&] { return (ptr = Reserve(size)) != nullptr; });
-    return ptr;
+  Reservation<T> ReserveOrWaitFor(const size_t size, const std::chrono::milliseconds timeout) {
+    Reservation<T> reservation;
+    ring_->cons_notifier_.wait_for(timeout, [&] { return static_cast<bool>(reservation = Reserve(size)); });
+    return reservation;
   }
 
-  uint8_t* ReserveOrWait(const size_t size) {
-    uint8_t* ptr;
-    ring_->cons_notifier_.wait([&] { return (ptr = Reserve(size)) != nullptr; });
-    return ptr;
+  Reservation<T> ReserveOrWait(const size_t size) {
+    Reservation<T> reservation;
+    ring_->cons_notifier_.wait([&] { return static_cast<bool>(reservation = Reserve(size)); });
+    return reservation;
   }
 
   /**
@@ -221,9 +254,12 @@ class Producer {
    * @param size size of space to reserve
    * @return data pointer if successful, otherwise nullptr
    */
-  uint8_t* Reserve(const size_t size) {
-    const auto packet_size = sizeof(Header) + align8(size);
-    HeaderPtr pending_packet_;
+  Reservation<T> Reserve(const size_t size) {
+    if (size == 0) return {};
+
+    const auto reserved_bytes = static_cast<uint32_t>(size * sizeof(T));
+    const auto packet_size = static_cast<uint32_t>(sizeof(Header<T>) + align_storage<T>(reserved_bytes));
+    HeaderPtr<T> pending_packet_;
 
     auto packet_head_ = ring_->prod_head_.load(std::memory_order_relaxed);
     do {
@@ -232,7 +268,7 @@ class Producer {
 
       // Not enough space
       if (packet_next_ - cons_head > ring_->size()) {
-        return nullptr;
+        return {};
       }
 
       const auto relate_pos = packet_next_ & ring_->mask();
@@ -271,22 +307,29 @@ class Producer {
         break;
       }
       // Neither the end of the current range nor the head of the next range is enough
-      return nullptr;
+      return {};
     } while (true);
 
-    pending_packet_->reserved_size.store(size, std::memory_order_relaxed);
-    return &pending_packet_->data[0];
+    pending_packet_->reserved_bytes.store(reserved_bytes, std::memory_order_relaxed);
+    return Reservation<T>{reinterpret_cast<T*>(&pending_packet_->data[0]),
+                          size,
+                          reserved_bytes,
+                          reinterpret_cast<uintptr_t>(pending_packet_.get())};
   }
 
   /**
    * Commits the data to the buffer, so that it can be read out.
    */
-  void Commit(const uint8_t* data, const size_t real_size) {
-    const HeaderPtr pending_packet_(intrusive::owner_of(data, &Header::data));
-    assert(real_size <= pending_packet_->reserved_size);
+  void Commit(Reservation<T>& reservation, const size_t real_size) {
+    if (!reservation) return;
+    assert(real_size <= reservation.capacity);
 
-    if (real_size) {
-      pending_packet_->set_size(real_size, std::memory_order_release);
+    const auto real_bytes = static_cast<uint32_t>(real_size * sizeof(T));
+    const HeaderPtr<T> pending_packet_(reinterpret_cast<void*>(reservation.token));
+    assert(real_bytes <= reservation.reserved_bytes);
+
+    if (real_bytes) {
+      pending_packet_->set_size(real_bytes, std::memory_order_release);
     } else {
       pending_packet_->mark_discarded(std::memory_order_release);
     }
@@ -296,6 +339,7 @@ class Producer {
     // 2. If you don't wait for prod_tail, just do a check and mark? It doesn't work either. Because it is a wait-free
     // process, in a highly competitive scenario, the queue may have been updated once, and the data is unreliable.
     ring_->prod_notifier_.notify_all();
+    reservation = {};
   }
 
   /**
@@ -308,13 +352,14 @@ class Producer {
   }
 
  private:
-  std::shared_ptr<Mq> ring_;
+  std::shared_ptr<Mq<T>> ring_;
   decltype(ring_->prod_head_.load()) packet_next_{};
 };
 
+template <typename T>
 class Consumer {
  public:
-  explicit Consumer(const std::shared_ptr<Mq>& ring) : ring_(ring) {}
+  explicit Consumer(const std::shared_ptr<Mq<T>>& ring) : ring_(ring) {}
 
   ~Consumer() = default;
 
@@ -326,17 +371,17 @@ class Consumer {
    * @return pointer to the contiguous block
    */
   template <typename Condition>
-  DataPacket ReadOrWait(const std::chrono::milliseconds timeout, Condition other_condition) {
-    DataPacket ptr;
+  DataPacket<T> ReadOrWait(const std::chrono::milliseconds timeout, Condition other_condition) {
+    DataPacket<T> ptr;
     ring_->prod_notifier_.wait_for(timeout, [&] { return (ptr = Read()).remain() > 0 || other_condition(); });
     return ptr;
   }
-  DataPacket ReadOrWait(const std::chrono::milliseconds timeout) {
+  DataPacket<T> ReadOrWait(const std::chrono::milliseconds timeout) {
     return ReadOrWait(timeout, [] { return false; });
   }
   template <typename Condition>
-  DataPacket ReadOrWait(Condition other_condition) {
-    DataPacket ptr;
+  DataPacket<T> ReadOrWait(Condition other_condition) {
+    DataPacket<T> ptr;
     ring_->prod_notifier_.wait([&] { return (ptr = Read()).remain() > 0 || other_condition(); });
     return ptr;
   }
@@ -345,13 +390,13 @@ class Consumer {
    * Gets a pointer to the contiguous block in the buffer, and returns the size of that block.
    * @return pointer to the contiguous block
    */
-  DataPacket Read() {
+  DataPacket<T> Read() {
     cons_head = ring_->cons_head_.load(std::memory_order_relaxed);
     const auto prod_head = ring_->prod_head_.load(std::memory_order_acquire);
 
     // no data
     if (cons_head == prod_head) {
-      return DataPacket{};
+        return DataPacket<T>{};
     }
 
     const auto cur_prod_head = prod_head & ring_->mask();
@@ -362,11 +407,11 @@ class Consumer {
     //            ^cons_head        ^prod_head
     if (cur_cons_head < cur_prod_head) {
       const auto group = CheckRealSize(&ring_->data_[cur_cons_head], cur_prod_head - cur_cons_head);
-      if (!group) return DataPacket{};
+      if (!group) return DataPacket<T>{};
 
       cons_head_next = cons_head + group.raw_size();
 
-      return DataPacket{group};
+      return DataPacket<T>{group};
     }
 
     // Due to the update order, prod_head will be updated first and prod_last will be updated later.
@@ -386,7 +431,7 @@ class Consumer {
       // The current block has been read, "write" has reached the next block
       // Move the read index, which can make room for the writer
       const auto group = CheckRealSize(&ring_->data_[0], cur_prod_head);
-      if (!group) return DataPacket{};
+      if (!group) return DataPacket<T>{};
 
       if (cur_cons_head == 0) {
         cons_head_next = cons_head + group.raw_size();
@@ -394,14 +439,14 @@ class Consumer {
         cons_head_next = ring_->next_buffer(cons_head) + group.raw_size();
       }
 
-      return DataPacket{group};
+      return DataPacket<T>{group};
     }
 
     // 0---___------------skip-skip-ski0---___------------skip-skip-ski
     //        ^cons_head  ^prod_last       ^prod_head
     const size_t expected_size = prod_last - cons_head;
     const auto group0 = CheckRealSize(&ring_->data_[cur_cons_head], expected_size);
-    if (!group0) return DataPacket{};
+    if (!group0) return DataPacket<T>{};
 
     // The current packet group has been read, continue reading the next packet group
     if (expected_size == group0.raw_size()) {
@@ -409,27 +454,27 @@ class Consumer {
       const auto group1 = CheckRealSize(&ring_->data_[0], cur_prod_head);
       cons_head_next = ring_->next_buffer(cons_head) + group1.raw_size();
 
-      return DataPacket{group0, group1};
+      return DataPacket<T>{group0, group1};
     }
 
     cons_head_next = cons_head + group0.raw_size();
 
-    return DataPacket{group0};
+    return DataPacket<T>{group0};
   }
 
   /**
    * Releases data from the buffer, so that more data can be written in.
    */
-  void Release(const DataPacket& data) const {
+  void Release(const DataPacket<T>& data) const {
     for (auto& group : {data.group0_, data.group1_}) {
       if (!group.raw_size()) continue;
 
-      HeaderPtr pk(group.raw_ptr());
+      HeaderPtr<T> pk(group.raw_ptr());
       const uint8_t* end = group.raw_ptr() + group.raw_size();
       while (pk.get() < end) {
         auto next_pk = pk.next();
-        std::memset(pk->data, 0, align8(pk->reserved_size));
-        pk->reserved_size.store(0, std::memory_order_relaxed);
+        std::memset(pk->data, 0, align_storage<T>(pk->reserved_bytes));
+        pk->reserved_bytes.store(0, std::memory_order_relaxed);
         pk->set_size(0, std::memory_order_release);
         pk = next_pk;
       }
@@ -440,8 +485,8 @@ class Consumer {
   }
 
  private:
-  static PacketGroup CheckRealSize(uint8_t* data, const size_t size, const size_t max_packet_count = 1024) {
-    HeaderPtr pk;
+  static PacketGroup<T> CheckRealSize(uint8_t* data, const size_t size, const size_t max_packet_count = 1024) {
+    HeaderPtr<T> pk;
     size_t count = 0;
     for (pk = data; pk.get() < data + size;) {
       if (!pk->valid(std::memory_order_acquire)) break;
@@ -452,13 +497,13 @@ class Consumer {
       if (count >= max_packet_count) break;
     }
 
-    if (count == 0) return PacketGroup{};
+    if (count == 0) return PacketGroup<T>{};
 
-    return PacketGroup(HeaderPtr(data), count, pk.get() - data);
+    return PacketGroup<T>(HeaderPtr<T>(data), count, pk.get() - data);
   }
   uint32_t cons_head_next = 0;
   uint32_t cons_head = 0;
-  std::shared_ptr<Mq> ring_;
+  std::shared_ptr<Mq<T>> ring_;
 };
 }  // namespace mpsc
 }  // namespace zeroring

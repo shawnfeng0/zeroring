@@ -1,7 +1,7 @@
 include(GoogleTest)
 
 # Find all test source files in the current directory
-file(GLOB TEST_SOURCES "*.cc" "*.cpp")
+file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "*.cc" "*.cpp")
 
 # Create a single executable for all test files found
 set(TEST_TARGET zeroring_tests)

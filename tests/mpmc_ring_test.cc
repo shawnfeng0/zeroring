@@ -10,7 +10,14 @@
 #include <thread>
 #include <vector>
 
-using Mq = zeroring::mpmc::Mq;
+using Mq = zeroring::mpmc::Mq<uint8_t>;
+
+namespace {
+struct TypedMessage {
+  uint32_t id;
+  uint32_t value;
+};
+}  // namespace
 
 // ── Single-threaded basic tests ─────────────────────────────────────────
 
@@ -20,16 +27,39 @@ TEST(MpmcRingTest, basic) {
   Mq::Consumer consumer(umq);
 
   uint8_t data[] = "hello";
-  auto p = producer.Reserve(sizeof(data));
-  ASSERT_NE(p, nullptr);
-  memcpy(p, data, sizeof(data));
-  producer.Commit(p, sizeof(data));
+  auto r = producer.Reserve(sizeof(data));
+  ASSERT_TRUE(r);
+  memcpy(r.data, data, sizeof(data));
+  producer.Commit(r, sizeof(data));
 
   auto rd = consumer.Read();
   ASSERT_TRUE(rd);
   auto pkt = rd.next();
   ASSERT_EQ(pkt.size, sizeof(data));
   ASSERT_EQ(memcmp(pkt.data, data, sizeof(data)), 0);
+  consumer.Release(rd);
+}
+
+TEST(MpmcRingTest, typed_api_struct) {
+  using TypedMq = zeroring::mpmc::Mq<TypedMessage>;
+  const auto umq = TypedMq::Create(64);
+  TypedMq::Producer producer(umq);
+  TypedMq::Consumer consumer(umq);
+
+  auto reservation = producer.Reserve(2);
+  ASSERT_TRUE(reservation);
+  reservation.data[0] = TypedMessage{1, 10};
+  reservation.data[1] = TypedMessage{2, 20};
+  producer.Commit(reservation, 2);
+
+  auto rd = consumer.Read();
+  ASSERT_TRUE(rd);
+  auto pkt = rd.next();
+  ASSERT_EQ(pkt.size, 2u);
+  ASSERT_EQ(pkt.data[0].id, 1u);
+  ASSERT_EQ(pkt.data[0].value, 10u);
+  ASSERT_EQ(pkt.data[1].id, 2u);
+  ASSERT_EQ(pkt.data[1].value, 20u);
   consumer.Release(rd);
 }
 
@@ -40,10 +70,10 @@ TEST(MpmcRingTest, multiple_writes_reads) {
 
   for (int i = 0; i < 50; i++) {
     auto val = static_cast<uint8_t>(i);
-    auto p = producer.Reserve(1);
-    ASSERT_NE(p, nullptr);
-    *p = val;
-    producer.Commit(p, 1);
+    auto r = producer.Reserve(1);
+    ASSERT_TRUE(r);
+    r.data[0] = val;
+    producer.Commit(r, 1);
 
     auto rd = consumer.Read();
     ASSERT_TRUE(rd);
@@ -68,14 +98,13 @@ TEST(MpmcRingTest, queue_full) {
   Mq::Producer producer(umq);
 
   int count = 0;
-  uint8_t* p;
-  while ((p = producer.Reserve(8)) != nullptr) {
-    producer.Commit(p, 8);
+  while (auto r = producer.Reserve(8)) {
+    producer.Commit(r, 8);
     count++;
     if (count > 100) break;
   }
   ASSERT_GT(count, 0);
-  ASSERT_EQ(producer.Reserve(8), nullptr);
+  ASSERT_FALSE(producer.Reserve(8));
 }
 
 TEST(MpmcRingTest, fill_drain_cycle) {
@@ -88,9 +117,9 @@ TEST(MpmcRingTest, fill_drain_cycle) {
 
   for (int cycle = 0; cycle < 10; cycle++) {
     int written = 0;
-    while (auto p = producer.Reserve(sizeof(source))) {
-      memcpy(p, source, sizeof(source));
-      producer.Commit(p, sizeof(source));
+    while (auto r = producer.Reserve(sizeof(source))) {
+      memcpy(r.data, source, sizeof(source));
+      producer.Commit(r, sizeof(source));
       written++;
       if (written > 100) break;
     }
@@ -119,10 +148,10 @@ TEST(MpmcRingTest, varying_packet_sizes) {
 
   std::vector<size_t> sizes = {1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 100, 200};
   for (auto sz : sizes) {
-    auto p = producer.Reserve(sz);
-    ASSERT_NE(p, nullptr) << "Failed to reserve size " << sz;
-    memcpy(p, source, sz);
-    producer.Commit(p, sz);
+    auto r = producer.Reserve(sz);
+    ASSERT_TRUE(r) << "Failed to reserve size " << sz;
+    memcpy(r.data, source, sz);
+    producer.Commit(r, sz);
   }
 
   size_t idx = 0;
@@ -145,19 +174,19 @@ TEST(MpmcRingTest, discard_packet) {
 
   // Normal packet
   auto data1 = producer.Reserve(16);
-  ASSERT_NE(data1, nullptr);
-  std::memset(data1, 0xAA, 16);
+  ASSERT_TRUE(data1);
+  std::memset(data1.data, 0xAA, 16);
   producer.Commit(data1, 16);
 
   // Discarded packet (commit with size 0)
   auto data2 = producer.Reserve(32);
-  ASSERT_NE(data2, nullptr);
+  ASSERT_TRUE(data2);
   producer.Commit(data2, 0);
 
   // Another normal packet
   auto data3 = producer.Reserve(24);
-  ASSERT_NE(data3, nullptr);
-  std::memset(data3, 0xBB, 24);
+  ASSERT_TRUE(data3);
+  std::memset(data3.data, 0xBB, 24);
   producer.Commit(data3, 24);
 
   auto rdata = consumer.Read();
@@ -191,9 +220,8 @@ TEST(MpmcRingTest, reserve_or_wait_unblocks) {
   Mq::Consumer consumer(umq);
 
   // Fill the buffer
-  uint8_t* fill_p;
-  while ((fill_p = producer.Reserve(8)) != nullptr) {
-    producer.Commit(fill_p, 8);
+  while (auto fill_r = producer.Reserve(8)) {
+    producer.Commit(fill_r, 8);
   }
 
   // In a separate thread, consume after a delay
@@ -204,9 +232,9 @@ TEST(MpmcRingTest, reserve_or_wait_unblocks) {
   });
 
   // Should block and then succeed after the consumer releases
-  auto p = producer.ReserveOrWaitFor(8, std::chrono::milliseconds(500));
-  ASSERT_NE(p, nullptr);
-  producer.Commit(p, 8);
+  auto r = producer.ReserveOrWaitFor(8, std::chrono::milliseconds(500));
+  ASSERT_TRUE(r);
+  producer.Commit(r, 8);
 
   releaser.join();
 }
@@ -230,10 +258,10 @@ static void mpmc_stress_test(size_t buffer_size, size_t write_thread_count, size
 
     for (size_t n = 0; n < publish_count_per_thread; n++) {
       size_t sz = dis(gen);
-      auto data = producer.ReserveOrWaitFor(sz, std::chrono::milliseconds(200));
-      if (data == nullptr) continue;
-      memcpy(data, data_source, std::min(sizeof(data_source), sz));
-      producer.Commit(data, sz);
+      auto reservation = producer.ReserveOrWaitFor(sz, std::chrono::milliseconds(200));
+      if (!reservation) continue;
+      memcpy(reservation.data, data_source, std::min(sizeof(data_source), sz));
+      producer.Commit(reservation, sz);
       total_write_size += sz;
       total_write_packets++;
     }

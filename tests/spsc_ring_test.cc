@@ -20,12 +20,13 @@ static void spsc(const uint32_t buffer_size, const uint64_t limit) {
     while (write_count < limit) {
       size_t size = dis(gen);
 
-      decltype(producer.Reserve(size)) data;
-      while ((data = producer.Reserve(size)) == nullptr) {
+      auto reservation = producer.Reserve(size);
+      while (!reservation) {
         std::this_thread::yield();
+        reservation = producer.Reserve(size);
       }
-      for (size_t i = 0; i < size; ++i) data[i] = write_count++;
-      producer.Commit(data, size);
+      for (size_t i = 0; i < size; ++i) reservation.data[i] = write_count++;
+      producer.Commit(reservation, size);
     }
   }};
 

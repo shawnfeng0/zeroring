@@ -1,6 +1,5 @@
 #include <atomic>
 #include <chrono>
-#include <cstring>
 #include <iostream>
 #include <memory>
 #include <thread>
@@ -20,26 +19,26 @@ constexpr int kConsumers = 2;
 constexpr int kTasksPerProducer = 5;
 constexpr int kTotal = kProducers * kTasksPerProducer;
 
-void Produce(std::shared_ptr<zeroring::mpmc::Mq> mq, int producer_id) {
-  zeroring::mpmc::Producer producer(mq);
+using Mq = zeroring::mpmc::Mq<Task>;
+
+void Produce(std::shared_ptr<Mq> mq, int producer_id) {
+  Mq::Producer producer(mq);
   for (int j = 0; j < kTasksPerProducer; ++j) {
-    auto* ptr = producer.ReserveOrWait(sizeof(Task));
-    Task task{producer_id, j};
-    std::memcpy(ptr, &task, sizeof(Task));
-    producer.Commit(ptr, sizeof(Task));
+    auto reservation = producer.ReserveOrWait(1);
+    reservation.data[0] = Task{producer_id, j};
+    producer.Commit(reservation, 1);
   }
 }
 
-void Consume(std::shared_ptr<zeroring::mpmc::Mq> mq, int consumer_id, std::atomic<int>& consumed) {
-  zeroring::mpmc::Consumer consumer(mq);
+void Consume(std::shared_ptr<Mq> mq, int consumer_id, std::atomic<int>& consumed) {
+  Mq::Consumer consumer(mq);
   while (true) {
     auto packet = consumer.ReadOrWait(std::chrono::milliseconds(100),
                                       [&] { return consumed.load(std::memory_order_acquire) >= kTotal; });
     if (!packet) break;
     while (auto chunk = packet.next()) {
-      for (size_t offset = 0; offset + sizeof(Task) <= chunk.size; offset += sizeof(Task)) {
-        Task task;
-        std::memcpy(&task, chunk.data + offset, sizeof(Task));
+      for (size_t i = 0; i < chunk.size; ++i) {
+        const Task& task = chunk.data[i];
         std::cout << "[consumer " << consumer_id << "] producer=" << task.producer_id << " task=" << task.task_id
                   << "\n";
         consumed.fetch_add(1, std::memory_order_release);
@@ -52,7 +51,7 @@ void Consume(std::shared_ptr<zeroring::mpmc::Mq> mq, int consumer_id, std::atomi
 }  // namespace
 
 int main() {
-  auto mq = zeroring::mpmc::Mq::Create(2048 * sizeof(Task));
+  auto mq = Mq::Create(2048);
   std::atomic<int> consumed{0};
   std::vector<std::thread> threads;
 
