@@ -9,6 +9,7 @@
 - **Multiple queue families**:
   - `zeroring::spsc::Mq<T>` for single-producer single-consumer workloads.
   - `zeroring::mpmc::Mq<T>` for multi-producer multi-consumer workloads.
+  - `zeroring::mpmc::SlotMq<T>` for fixed-slot, single-element messages in multi-producer multi-consumer workloads.
   - Both queue families expose the same producer / consumer API: `Reserve*` (returns reservation handle), `Commit`, `Read*`, `Release`, `Flush`.
 - **Modern C++**: Requires C++17 or higher.
 - **CMake package export**: Supports installation and `find_package(zeroring)`.
@@ -102,10 +103,17 @@ The same calling pattern works for `MPMC`; in user code you usually only need to
 ```cpp
 using Queue = zeroring::spsc::Mq<Message>;
 // using Queue = zeroring::mpmc::Mq<Message>;
+// using Queue = zeroring::mpmc::SlotMq<Message>;  // best for one-message-per-reservation workloads
 
 using Producer = Queue::Producer;
 using Consumer = Queue::Consumer;
 ```
+
+### Choosing between `mpmc::Mq` and `mpmc::SlotMq`
+
+- Use `zeroring::mpmc::Mq<T>` when you want variable-size packet batches per reservation.
+- Use `zeroring::mpmc::SlotMq<T>` when every reservation carries exactly one `T` and you want a simpler fixed-slot hot path.
+- Both require `T` to be trivially copyable and keep the same producer / consumer calling pattern.
 
 ## Building Tests
 
@@ -117,6 +125,8 @@ cmake --build .
 # Run tests
 ctest --output-on-failure
 ```
+
+Example binaries are generated in `build/examples/`, including `spsc_example`, `mpmc_example`, and `mpmc_slot_example`.
 
 ## Running Benchmarks
 

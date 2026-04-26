@@ -15,6 +15,7 @@
 namespace zeroring {
 namespace mpmc {
 namespace slot_detail {
+inline constexpr size_t kSpinWaitIterations = 1024;
 
 #if defined(__APPLE__) && defined(__aarch64__)
 inline constexpr size_t kCacheLineSize = 128;
@@ -68,26 +69,34 @@ class SlotDataPacket {
   friend class SlotConsumer<T>;
 
  public:
-  explicit SlotDataPacket(const uint64_t sequence = 0, queue::Packet<T> packet = queue::Packet<T>{})
-      : sequence_(sequence), packet_(packet) {}
+  explicit SlotDataPacket(SlotMq<T> *ring = nullptr, const uint64_t sequence = 0, const size_t count = 0)
+      : ring_(ring), sequence_(sequence), count_(count), releasable_(count > 0) {}
 
-  explicit operator bool() const noexcept { return packet_.size > 0; }
-  size_t remain() const { return packet_ ? 1 : 0; }
+  explicit operator bool() const noexcept { return releasable_; }
+  size_t remain() const { return current_ < count_ ? count_ - current_ : 0; }
 
   queue::Packet<T> next() {
-    if (packet_) return std::move(packet_);
+    if (current_ < count_) {
+      auto &slot = ring_->slots_[ring_->idx(sequence_ + current_)];
+      ++current_;
+      return queue::Packet<T>{slot.count, &slot.storage};
+    }
     return queue::Packet<T>{0, nullptr};
   }
 
  private:
+  SlotMq<T> *ring_{nullptr};
   uint64_t sequence_{0};
-  queue::Packet<T> packet_;
+  size_t count_{0};
+  size_t current_{0};
+  bool releasable_{false};
 };
 
 template <typename T>
 class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
   friend class SlotProducer<T>;
   friend class SlotConsumer<T>;
+  friend class SlotDataPacket<T>;
 
   struct Private {
     explicit Private() = default;
@@ -95,6 +104,7 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
 
   struct alignas(slot_detail::kCacheLineSize) Slot {
     std::atomic<uint64_t> turn{0};
+    uint32_t count{0};
     T storage{};
   };
 
@@ -120,10 +130,9 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
   using DataPacket = SlotDataPacket<T>;
 
   void Flush(const std::chrono::milliseconds wait_time = std::chrono::milliseconds(1000)) {
+    (void)wait_time;
     prod_notifier_.notify_all();
-    cons_notifier_.wait_for(wait_time, [&] {
-      return head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire);
-    });
+    cons_notifier_.notify_all();
   }
 
   void Notify() {
@@ -150,12 +159,38 @@ class SlotProducer {
   explicit SlotProducer(const std::shared_ptr<SlotMq<T>> &ring) : ring_(ring) {}
 
   SlotReservation<T> ReserveOrWaitFor(const size_t size, const std::chrono::milliseconds timeout) {
+    for (size_t i = 0; i < slot_detail::kSpinWaitIterations; ++i) {
+      if (auto reservation = Reserve(size)) {
+        return reservation;
+      }
+      slot_detail::CpuRelax();
+    }
+
     SlotReservation<T> reservation;
     ring_->cons_notifier_.wait_for(timeout, [&] { return static_cast<bool>(reservation = Reserve(size)); });
     return reservation;
   }
 
   SlotReservation<T> ReserveOrWait(const size_t size) {
+    if (size == 1) {
+      const auto sequence = ring_->head_.fetch_add(1, std::memory_order_relaxed);
+      auto &slot = ring_->slots_[ring_->idx(sequence)];
+      const auto expected_turn = ring_->turn(sequence) * 2;
+      size_t spin_count = 0;
+      while (slot.turn.load(std::memory_order_acquire) != expected_turn) {
+        slot_detail::RelaxOrYield(spin_count);
+      }
+      last_reserved_sequence_ = sequence;
+      return SlotReservation<T>{&slot.storage, 1, sequence};
+    }
+
+    for (size_t i = 0; i < slot_detail::kSpinWaitIterations; ++i) {
+      if (auto reservation = Reserve(size)) {
+        return reservation;
+      }
+      slot_detail::CpuRelax();
+    }
+
     SlotReservation<T> reservation;
     ring_->cons_notifier_.wait([&] { return static_cast<bool>(reservation = Reserve(size)); });
     return reservation;
@@ -191,20 +226,16 @@ class SlotProducer {
 
     auto &slot = ring_->slots_[ring_->idx(reservation.sequence)];
     const auto turn = ring_->turn(reservation.sequence);
-    if (real_size == 0) {
-      slot.turn.store(turn * 2 + 2, std::memory_order_release);
-      ring_->cons_notifier_.notify_all();
-    } else {
-      slot.turn.store(turn * 2 + 1, std::memory_order_release);
-      ring_->prod_notifier_.notify_all();
-    }
+    slot.count = static_cast<uint32_t>(real_size);
+    slot.turn.store(turn * 2 + 1, std::memory_order_release);
+    ring_->prod_notifier_.notify_all();
     reservation = {};
   }
 
   void Flush(const std::chrono::milliseconds wait_time = std::chrono::milliseconds(1000)) const {
-    ring_->cons_notifier_.wait_for(wait_time, [&] {
-      return ring_->head_.load(std::memory_order_acquire) == ring_->tail_.load(std::memory_order_acquire);
-    });
+    (void)wait_time;
+    ring_->prod_notifier_.notify_all();
+    ring_->cons_notifier_.notify_all();
   }
 
  private:
@@ -219,6 +250,16 @@ class SlotConsumer {
 
   template <typename Condition>
   SlotDataPacket<T> ReadOrWait(const std::chrono::milliseconds timeout, Condition other_condition) {
+    for (size_t i = 0; i < slot_detail::kSpinWaitIterations; ++i) {
+      if (auto packet = Read()) {
+        return packet;
+      }
+      if (other_condition()) {
+        return SlotDataPacket<T>{};
+      }
+      slot_detail::CpuRelax();
+    }
+
     SlotDataPacket<T> packet;
     ring_->prod_notifier_.wait_for(timeout, [&] { return static_cast<bool>(packet = Read()) || other_condition(); });
     return packet;
@@ -228,6 +269,16 @@ class SlotConsumer {
 
   template <typename Condition>
   SlotDataPacket<T> ReadOrWait(Condition other_condition) {
+    for (size_t i = 0; i < slot_detail::kSpinWaitIterations; ++i) {
+      if (auto packet = Read()) {
+        return packet;
+      }
+      if (other_condition()) {
+        return SlotDataPacket<T>{};
+      }
+      slot_detail::CpuRelax();
+    }
+
     SlotDataPacket<T> packet;
     ring_->prod_notifier_.wait([&] { return static_cast<bool>(packet = Read()) || other_condition(); });
     return packet;
@@ -241,7 +292,42 @@ class SlotConsumer {
       const auto expected_turn = ring_->turn(tail) * 2 + 1;
       if (slot.turn.load(std::memory_order_acquire) == expected_turn) {
         if (ring_->tail_.compare_exchange_weak(tail, tail + 1, std::memory_order_relaxed)) {
-          return SlotDataPacket<T>{tail, queue::Packet<T>{1, &slot.storage}};
+          size_t claimed = 1;
+          auto claim_end = tail + 1;
+          while (claimed < kMaxReadBatch) {
+            const auto produced_head = ring_->head_.load(std::memory_order_acquire);
+            const auto available = produced_head > claim_end ? static_cast<size_t>(produced_head - claim_end) : size_t{0};
+            if (available == 0) {
+              break;
+            }
+
+            const auto max_additional = std::min(kMaxReadBatch - claimed, available);
+            size_t additional = 0;
+            while (additional < max_additional) {
+              const auto sequence = claim_end + additional;
+              auto &next_slot = ring_->slots_[ring_->idx(sequence)];
+              const auto next_turn = ring_->turn(sequence) * 2 + 1;
+              if (next_slot.turn.load(std::memory_order_acquire) != next_turn) {
+                break;
+              }
+              ++additional;
+            }
+
+            if (additional == 0) {
+              break;
+            }
+
+            auto expected_tail = claim_end;
+            const auto desired_tail = claim_end + additional;
+            if (!ring_->tail_.compare_exchange_weak(expected_tail, desired_tail, std::memory_order_relaxed)) {
+              break;
+            }
+
+            claimed += additional;
+            claim_end = desired_tail;
+          }
+
+          return SlotDataPacket<T>{ring_.get(), tail, claimed};
         }
       } else {
         const auto prev_tail = tail;
@@ -255,13 +341,17 @@ class SlotConsumer {
   }
 
   void Release(const SlotDataPacket<T> &packet) const {
-    if (!packet) return;
-    auto &slot = ring_->slots_[ring_->idx(packet.sequence_)];
-    slot.turn.store(ring_->turn(packet.sequence_) * 2 + 2, std::memory_order_release);
+    if (!packet.releasable_) return;
+    for (size_t i = 0; i < packet.count_; ++i) {
+      auto &slot = ring_->slots_[ring_->idx(packet.sequence_ + i)];
+      slot.turn.store(ring_->turn(packet.sequence_ + i) * 2 + 2, std::memory_order_release);
+    }
     ring_->cons_notifier_.notify_all();
   }
 
  private:
+  static constexpr size_t kMaxReadBatch = 8;
+
   std::shared_ptr<SlotMq<T>> ring_;
 };
 
