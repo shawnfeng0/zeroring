@@ -35,6 +35,28 @@ inline void CpuRelax() {
 #endif
 }
 
+struct Backoff {
+  size_t step = 0;
+  static constexpr size_t kMaxSpins = 32;
+  static constexpr size_t kMaxYields = 64;
+
+  void operator()() {
+    if (step < kMaxSpins) {
+      size_t limit = size_t{1} << std::min(step, size_t{6});
+      for (size_t i = 0; i < limit; ++i) {
+        CpuRelax();
+      }
+      ++step;
+    } else if (step < kMaxSpins + kMaxYields) {
+      std::this_thread::yield();
+      ++step;
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  void reset() { step = 0; }
+};
+
 inline void RelaxOrYield(size_t &spin_count) {
   if (spin_count < 64) {
     ++spin_count;
@@ -244,7 +266,7 @@ class SlotProducer {
     if (size != 1) return {};
 
     auto head = ring_->head_.load(std::memory_order_acquire);
-    size_t spin_count = 0;
+    slot_detail::Backoff backoff;
     for (;;) {
       auto &meta = ring_->meta_[ring_->idx(head)];
       auto &data = ring_->data_[ring_->idx(head)];
@@ -261,7 +283,7 @@ class SlotProducer {
           return {};
         }
       }
-      slot_detail::RelaxOrYield(spin_count);
+      backoff();
     }
   }
 
@@ -361,7 +383,7 @@ class SlotConsumer {
 
   SlotDataPacket<T> Read() {
     auto tail = ring_->tail_.load(std::memory_order_acquire);
-    size_t spin_count = 0;
+    slot_detail::Backoff backoff;
     for (;;) {
       auto &meta = ring_->meta_[ring_->idx(tail)];
       const auto expected_turn = ring_->turn(tail) * 2 + 1;
@@ -411,7 +433,7 @@ class SlotConsumer {
           return SlotDataPacket<T>{};
         }
       }
-      slot_detail::RelaxOrYield(spin_count);
+      backoff();
     }
   }
 
