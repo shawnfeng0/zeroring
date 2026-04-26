@@ -112,8 +112,15 @@ using Consumer = Queue::Consumer;
 ### Choosing between `mpmc::Mq` and `mpmc::SlotMq`
 
 - Use `zeroring::mpmc::Mq<T>` when you want variable-size packet batches per reservation.
-- Use `zeroring::mpmc::SlotMq<T>` when every reservation carries exactly one `T` and you want a simpler fixed-slot hot path.
+- Use `zeroring::mpmc::SlotMq<T>` when you want a fixed-slot hot path (default is one `T` per slot).
+- For `SlotMq`, use `CreateWithPayload(slot_count, payload_per_slot)` to raise the max reserve batch while keeping slot metadata capacity fixed by `slot_count`.
+- `SlotMq::Reserve(size)` follows bipbuffer-style wrap semantics: if tail space is not enough for `size`, it publishes a discard gap and wraps so the returned payload pointer remains physically contiguous.
 - Both require `T` to be trivially copyable and keep the same producer / consumer calling pattern.
+
+```cpp
+using SlotQueue = zeroring::mpmc::SlotMq<Message>;
+auto slotmq = SlotQueue::CreateWithPayload(1024, 8);  // up to 8 messages per reserve request
+```
 
 ## Building Tests
 
@@ -137,6 +144,7 @@ cmake --build build -j4
 ```
 
 Benchmark details and options are documented in `bench/README.md`.
+Performance history and update policy are tracked in `bench/PERFORMANCE_LOG.md`.
 
 ## Migration Guide (v1.x to v2.x)
 

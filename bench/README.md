@@ -44,3 +44,14 @@ Example:
 ./build/bench/zeroring_bench --messages=50000 --csv=bench/results.csv
 ```
 
+## SlotMq wrap on/off comparison
+
+This run compares `SlotMq` bipbuffer wrap mode (`wrap_on`) versus partial-tail mode (`wrap_off`) for:
+
+- reserve sizes: `2`, `4`, `8`
+- thread configs: `4x4`, `8x8`
+
+```bash
+./build/bench/slotmq_wrap_compare --messages=120000 --csv=bench/results/slotmq_wrap_compare.csv
+```
+

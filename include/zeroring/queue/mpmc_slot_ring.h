@@ -82,6 +82,7 @@ struct SlotReservation {
   T *data{nullptr};
   size_t capacity{0};
   uint64_t sequence{0};
+  size_t pad{0};
 
   explicit operator bool() const noexcept { return data != nullptr; }
 };
@@ -122,8 +123,11 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
   friend class SlotDataPacket<T>;
 
   struct Private {
-    explicit Private(bool notify) : enable_notify(notify) {}
+    explicit Private(bool notify, size_t payload_per_slot_value, bool wrap)
+        : enable_notify(notify), payload_per_slot(payload_per_slot_value == 0 ? 1 : payload_per_slot_value), enable_wrap(wrap) {}
     bool enable_notify;
+    size_t payload_per_slot;
+    bool enable_wrap;
   };
 
   struct SlotMeta {
@@ -138,11 +142,13 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
       : capacity_(queue::RoundUpPowOfTwo(static_cast<uint32_t>(num_elements < 2 ? 2 : num_elements))),
         mask_(capacity_ - 1),
         shift_(log2_capacity(capacity_)),
+        payload_per_slot_(p.payload_per_slot),
         meta_(new SlotMeta[capacity_]),
         data_(new T[capacity_]),
         head_(0),
         tail_(0),
-        enable_notify_(p.enable_notify) {}
+        enable_notify_(p.enable_notify),
+        enable_wrap_(p.enable_wrap) {}
 
   ~SlotMq() {
     delete[] meta_;
@@ -150,7 +156,12 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
   }
 
   static std::shared_ptr<SlotMq> Create(size_t num_elements, bool enable_notify = true) {
-    return std::make_shared<SlotMq<T>>(num_elements, Private(enable_notify));
+    return std::make_shared<SlotMq<T>>(num_elements, Private(enable_notify, 1, true));
+  }
+
+  static std::shared_ptr<SlotMq> CreateWithPayload(size_t num_slots, size_t payload_per_slot,
+                                                   bool enable_notify = true, bool enable_wrap = true) {
+    return std::make_shared<SlotMq<T>>(num_slots, Private(enable_notify, payload_per_slot, enable_wrap));
   }
 
   using Producer = SlotProducer<T>;
@@ -189,6 +200,7 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
   const uint64_t capacity_;
   const size_t mask_;
   const uint32_t shift_;
+  const size_t payload_per_slot_;
   SlotMeta *meta_;
   T *data_;
   alignas(slot_detail::kCacheLineSize) std::atomic<uint64_t> head_;
@@ -196,6 +208,7 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
   LiteNotifier prod_notifier_;
   LiteNotifier cons_notifier_;
   const bool enable_notify_;
+  const bool enable_wrap_;
 };
 
 template <typename T>
@@ -204,6 +217,10 @@ class SlotProducer {
   explicit SlotProducer(const std::shared_ptr<SlotMq<T>> &ring) : ring_(ring) {}
 
   SlotReservation<T> ReserveOrWaitFor(const size_t size, const std::chrono::milliseconds timeout) {
+    if (size == 0 || size > ring_->payload_per_slot_ || size > ring_->capacity_) {
+      return {};
+    }
+
     for (size_t i = 0; i < slot_detail::kSpinWaitIterations; ++i) {
       if (auto reservation = Reserve(size)) {
         return reservation;
@@ -229,6 +246,10 @@ class SlotProducer {
   }
 
   SlotReservation<T> ReserveOrWait(const size_t size) {
+    if (size == 0 || size > ring_->payload_per_slot_ || size > ring_->capacity_) {
+      return {};
+    }
+
     if (size == 1) {
       const auto sequence = ring_->head_.fetch_add(1, std::memory_order_relaxed);
       auto &meta = ring_->meta_[ring_->idx(sequence)];
@@ -263,38 +284,58 @@ class SlotProducer {
   }
 
   SlotReservation<T> Reserve(const size_t size) {
-    if (size == 0) return {};
+    if (size == 0 || size > ring_->payload_per_slot_ || size > ring_->capacity_) return {};
 
     auto head = ring_->head_.load(std::memory_order_acquire);
     slot_detail::Backoff backoff;
+
+    auto are_slots_ready = [&](uint64_t begin, size_t slots) {
+      for (size_t i = 0; i < slots; ++i) {
+        const auto sequence = begin + i;
+        auto &slot_meta = ring_->meta_[ring_->idx(sequence)];
+        const auto expected = ring_->turn(sequence) * 2;
+        if (slot_meta.turn.load(std::memory_order_acquire) != expected) {
+          return false;
+        }
+      }
+      return true;
+    };
+
     for (;;) {
       const auto idx = ring_->idx(head);
       const auto available_contiguous = ring_->capacity_ - idx;
-      const auto actual_size = size <= available_contiguous ? size : available_contiguous;
 
-      auto &meta = ring_->meta_[idx];
-      auto &data = ring_->data_[idx];
-      const auto expected_turn = ring_->turn(head) * 2;
-
-      bool ready = true;
-      for (size_t i = 0; i < actual_size; ++i) {
-        if (ring_->meta_[idx + i].turn.load(std::memory_order_acquire) != expected_turn) {
-          ready = false;
-          break;
+      if (size <= available_contiguous) {
+        if (are_slots_ready(head, size) && ring_->head_.compare_exchange_weak(head, head + size, std::memory_order_relaxed)) {
+          last_reserved_sequence_ = head;
+          auto &data = ring_->data_[idx];
+          return SlotReservation<T>{&data, size, head, 0};
+        }
+      } else {
+        if (ring_->enable_wrap_) {
+          // BipBuffer-style wrap: discard the tail gap so the requested payload is contiguous at ring start.
+          const auto pad = available_contiguous;
+          const auto claim_size = pad + size;
+          if (are_slots_ready(head, claim_size) && ring_->head_.compare_exchange_weak(head, head + claim_size, std::memory_order_relaxed)) {
+            last_reserved_sequence_ = head;
+            const auto payload_sequence = head + pad;
+            auto &data = ring_->data_[ring_->idx(payload_sequence)];
+            return SlotReservation<T>{&data, size, head, pad};
+          }
+        } else {
+          const auto actual_size = available_contiguous;
+          if (are_slots_ready(head, actual_size) && ring_->head_.compare_exchange_weak(head, head + actual_size, std::memory_order_relaxed)) {
+            last_reserved_sequence_ = head;
+            auto &data = ring_->data_[idx];
+            return SlotReservation<T>{&data, actual_size, head, 0};
+          }
         }
       }
 
-      if (ready) {
-        if (ring_->head_.compare_exchange_weak(head, head + actual_size, std::memory_order_relaxed)) {
-          last_reserved_sequence_ = head;
-          return SlotReservation<T>{&data, actual_size, head};
-        }
-      } else {
-        const auto prev_head = head;
-        head = ring_->head_.load(std::memory_order_acquire);
-        if (head == prev_head) {
-          return {};
-        }
+      const auto prev_head = head;
+      head = ring_->head_.load(std::memory_order_acquire);
+      if (head == prev_head) {
+        return {};
       }
       backoff();
     }
@@ -304,9 +345,19 @@ class SlotProducer {
     if (!reservation) return;
     assert(real_size <= reservation.capacity);
 
-    for (size_t i = 0; i < reservation.capacity; ++i) {
+    // Publish wrap padding as empty packets so consumers can advance tail through the discarded tail region.
+    for (size_t i = 0; i < reservation.pad; ++i) {
       auto &meta = ring_->meta_[ring_->idx(reservation.sequence + i)];
       const auto turn = ring_->turn(reservation.sequence + i);
+      meta.count = 0;
+      meta.turn.store(turn * 2 + 1, std::memory_order_release);
+    }
+
+    const auto payload_base = reservation.sequence + reservation.pad;
+
+    for (size_t i = 0; i < reservation.capacity; ++i) {
+      auto &meta = ring_->meta_[ring_->idx(payload_base + i)];
+      const auto turn = ring_->turn(payload_base + i);
       if (i < real_size) {
         meta.count = 1;
         meta.turn.store(turn * 2 + 1, std::memory_order_release);

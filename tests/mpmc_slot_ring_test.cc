@@ -34,6 +34,119 @@ TEST(MpmcSlotRingTest, reserve_more_than_one_is_unsupported) {
   ASSERT_FALSE(producer.Reserve(2));
 }
 
+TEST(MpmcSlotRingTest, reserve_multiple_payloads_with_custom_layout) {
+  const auto queue = SlotMq::CreateWithPayload(64, 4);
+  SlotMq::Producer producer(queue);
+  SlotMq::Consumer consumer(queue);
+
+  auto reservation = producer.Reserve(3);
+  ASSERT_TRUE(reservation);
+  reservation.data[0] = 10;
+  reservation.data[1] = 11;
+  reservation.data[2] = 12;
+  producer.Commit(reservation, 3);
+
+  auto batch = consumer.Read();
+  ASSERT_TRUE(batch);
+  auto packet0 = batch.next();
+  ASSERT_EQ(packet0.size, 1u);
+  ASSERT_EQ(packet0.data[0], 10u);
+  auto packet1 = batch.next();
+  ASSERT_EQ(packet1.size, 1u);
+  ASSERT_EQ(packet1.data[0], 11u);
+  auto packet2 = batch.next();
+  ASSERT_EQ(packet2.size, 1u);
+  ASSERT_EQ(packet2.data[0], 12u);
+  ASSERT_FALSE(batch.next());
+  consumer.Release(batch);
+}
+
+TEST(MpmcSlotRingTest, reserve_larger_than_capacity_is_rejected) {
+  const auto queue = SlotMq::CreateWithPayload(2, 8);
+  SlotMq::Producer producer(queue);
+  ASSERT_FALSE(producer.Reserve(3));
+}
+
+
+TEST(MpmcSlotRingTest, wrap_reserve_keeps_payload_contiguous_with_padding) {
+  const auto queue = SlotMq::CreateWithPayload(4, 2);
+  SlotMq::Producer producer(queue);
+  SlotMq::Consumer consumer(queue);
+
+  for (uint32_t i = 0; i < 3; ++i) {
+    auto reservation = producer.Reserve(1);
+    ASSERT_TRUE(reservation);
+    reservation.data[0] = 100 + i;
+    producer.Commit(reservation, 1);
+
+    auto batch = consumer.Read();
+    ASSERT_TRUE(batch);
+    auto packet = batch.next();
+    ASSERT_EQ(packet.size, 1u);
+    ASSERT_EQ(packet.data[0], 100u + i);
+    ASSERT_FALSE(batch.next());
+    consumer.Release(batch);
+  }
+
+  auto wrapped = producer.Reserve(2);
+  ASSERT_TRUE(wrapped);
+  wrapped.data[0] = 7;
+  wrapped.data[1] = 8;
+  producer.Commit(wrapped, 2);
+
+  auto batch = consumer.Read();
+  ASSERT_TRUE(batch);
+
+  auto padding_packet = batch.next();
+  ASSERT_EQ(padding_packet.size, 0u);
+
+  auto payload0 = batch.next();
+  ASSERT_EQ(payload0.size, 1u);
+  ASSERT_EQ(payload0.data[0], 7u);
+
+  auto payload1 = batch.next();
+  ASSERT_EQ(payload1.size, 1u);
+  ASSERT_EQ(payload1.data[0], 8u);
+
+  ASSERT_FALSE(batch.next());
+  consumer.Release(batch);
+}
+
+TEST(MpmcSlotRingTest, wrap_disabled_returns_tail_contiguous_only) {
+  const auto queue = SlotMq::CreateWithPayload(4, 4, true, false);
+  SlotMq::Producer producer(queue);
+  SlotMq::Consumer consumer(queue);
+
+  auto first = producer.Reserve(3);
+  ASSERT_TRUE(first);
+  first.data[0] = 1;
+  first.data[1] = 2;
+  first.data[2] = 3;
+  producer.Commit(first, 3);
+
+  auto second = producer.Reserve(2);
+  ASSERT_TRUE(second);
+  ASSERT_EQ(second.capacity, 1u);
+  second.data[0] = 9;
+  producer.Commit(second, 1);
+
+  auto batch = consumer.Read();
+  ASSERT_TRUE(batch);
+  std::vector<uint32_t> values;
+  while (auto packet = batch.next()) {
+    if (packet.size == 1) {
+      values.push_back(packet.data[0]);
+    }
+  }
+  consumer.Release(batch);
+
+  ASSERT_EQ(values.size(), 4u);
+  ASSERT_EQ(values[0], 1u);
+  ASSERT_EQ(values[1], 2u);
+  ASSERT_EQ(values[2], 3u);
+  ASSERT_EQ(values[3], 9u);
+}
+
 TEST(MpmcSlotRingTest, discard_packet_releases_slot) {
   const auto queue = SlotMq::Create(4);
   SlotMq::Producer producer(queue);
