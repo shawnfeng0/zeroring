@@ -57,6 +57,15 @@ struct Backoff {
   void reset() { step = 0; }
 };
 
+inline void RelaxOrYield(size_t &spin_count) {
+  if (spin_count < slot_detail::kSpinWaitIterations) {
+    slot_detail::CpuRelax();
+    ++spin_count;
+  } else {
+    std::this_thread::yield();
+  }
+}
+
 }  // namespace slot_detail
 
 template <typename T = uint8_t>
@@ -254,18 +263,31 @@ class SlotProducer {
   }
 
   SlotReservation<T> Reserve(const size_t size) {
-    if (size != 1) return {};
+    if (size == 0) return {};
 
     auto head = ring_->head_.load(std::memory_order_acquire);
     slot_detail::Backoff backoff;
     for (;;) {
-      auto &meta = ring_->meta_[ring_->idx(head)];
-      auto &data = ring_->data_[ring_->idx(head)];
+      const auto idx = ring_->idx(head);
+      const auto available_contiguous = ring_->capacity_ - idx;
+      const auto actual_size = size <= available_contiguous ? size : available_contiguous;
+
+      auto &meta = ring_->meta_[idx];
+      auto &data = ring_->data_[idx];
       const auto expected_turn = ring_->turn(head) * 2;
-      if (meta.turn.load(std::memory_order_acquire) == expected_turn) {
-        if (ring_->head_.compare_exchange_weak(head, head + 1, std::memory_order_relaxed)) {
+
+      bool ready = true;
+      for (size_t i = 0; i < actual_size; ++i) {
+        if (ring_->meta_[idx + i].turn.load(std::memory_order_acquire) != expected_turn) {
+          ready = false;
+          break;
+        }
+      }
+
+      if (ready) {
+        if (ring_->head_.compare_exchange_weak(head, head + actual_size, std::memory_order_relaxed)) {
           last_reserved_sequence_ = head;
-          return SlotReservation<T>{&data, 1, head};
+          return SlotReservation<T>{&data, actual_size, head};
         }
       } else {
         const auto prev_head = head;
@@ -280,12 +302,20 @@ class SlotProducer {
 
   void Commit(SlotReservation<T> &reservation, const size_t real_size) {
     if (!reservation) return;
-    assert(real_size <= 1);
+    assert(real_size <= reservation.capacity);
 
-    auto &meta = ring_->meta_[ring_->idx(reservation.sequence)];
-    const auto turn = ring_->turn(reservation.sequence);
-    meta.count = static_cast<uint32_t>(real_size);
-    meta.turn.store(turn * 2 + 1, std::memory_order_release);
+    for (size_t i = 0; i < reservation.capacity; ++i) {
+      auto &meta = ring_->meta_[ring_->idx(reservation.sequence + i)];
+      const auto turn = ring_->turn(reservation.sequence + i);
+      if (i < real_size) {
+        meta.count = 1;
+        meta.turn.store(turn * 2 + 1, std::memory_order_release);
+      } else {
+        meta.count = 0;
+        meta.turn.store(turn * 2 + 1, std::memory_order_release);
+      }
+    }
+
     if (ring_->enable_notify_) {
       ring_->prod_notifier_.notify_all();
     }
@@ -378,6 +408,13 @@ class SlotConsumer {
     for (;;) {
       auto &meta = ring_->meta_[ring_->idx(tail)];
       const auto expected_turn = ring_->turn(tail) * 2 + 1;
+
+      // Prevent False Sharing: load head to check if we can read safely beforehand
+      auto head = ring_->head_.load(std::memory_order_acquire);
+      if (tail >= head) {
+        return SlotDataPacket<T>{};
+      }
+
       if (meta.turn.load(std::memory_order_acquire) == expected_turn) {
         if (ring_->tail_.compare_exchange_weak(tail, tail + 1, std::memory_order_relaxed)) {
           size_t claimed = 1;
