@@ -34,3 +34,6 @@ target_include_directories(slotmq_microbench PRIVATE ${rigtorp_mpmc_SOURCE_DIR}/
 add_executable(slotmq_wrap_compare slotmq_wrap_compare.cpp)
 target_link_libraries(slotmq_wrap_compare PRIVATE zeroring)
 
+add_executable(varslot_compare varslot_compare.cpp)
+target_link_libraries(varslot_compare PRIVATE zeroring)
+
