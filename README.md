@@ -10,7 +10,8 @@
   - `zeroring::spsc::Mq<T>` for single-producer single-consumer workloads.
   - `zeroring::mpmc::Mq<T>` for multi-producer multi-consumer workloads.
   - `zeroring::mpmc::SlotMq<T>` for fixed-slot, single-element messages in multi-producer multi-consumer workloads.
-  - Both queue families expose the same producer / consumer API: `Reserve*` (returns reservation handle), `Commit`, `Read*`, `Release`, `Flush`.
+  - `zeroring::mpmc::VarSlotMq<T>` for variable-size payload reservations backed by one shared memory arena.
+  - Queue families expose the same producer / consumer API: `Reserve*` (returns reservation handle), `Commit`, `Read*`, `Release`, `Flush`.
 - **Modern C++**: Requires C++17 or higher.
 - **CMake package export**: Supports installation and `find_package(zeroring)`.
 - **Built-in benchmark runner**: Compare throughput/latency across `SPSC` / `MPMC` under a fixed matrix.
@@ -104,22 +105,27 @@ The same calling pattern works for `MPMC`; in user code you usually only need to
 using Queue = zeroring::spsc::Mq<Message>;
 // using Queue = zeroring::mpmc::Mq<Message>;
 // using Queue = zeroring::mpmc::SlotMq<Message>;  // best for one-message-per-reservation workloads
+// using Queue = zeroring::mpmc::VarSlotMq<Message>;  // best for variable-size per reservation
 
 using Producer = Queue::Producer;
 using Consumer = Queue::Consumer;
 ```
 
-### Choosing between `mpmc::Mq` and `mpmc::SlotMq`
+### Choosing between `mpmc::Mq`, `mpmc::SlotMq`, and `mpmc::VarSlotMq`
 
 - Use `zeroring::mpmc::Mq<T>` when you want variable-size packet batches per reservation.
 - Use `zeroring::mpmc::SlotMq<T>` when you want a fixed-slot hot path (default is one `T` per slot).
 - For `SlotMq`, use `CreateWithPayload(slot_count, payload_per_slot)` to raise the max reserve batch while keeping slot metadata capacity fixed by `slot_count`.
 - `SlotMq::Reserve(size)` follows bipbuffer-style wrap semantics: if tail space is not enough for `size`, it publishes a discard gap and wraps so the returned payload pointer remains physically contiguous.
+- Use `zeroring::mpmc::VarSlotMq<T>` when one reservation should map to one variable-size packet while payload and metadata share one arena (`payload` grows forward, metadata is indexed from tail to head).
 - Both require `T` to be trivially copyable and keep the same producer / consumer calling pattern.
 
 ```cpp
 using SlotQueue = zeroring::mpmc::SlotMq<Message>;
 auto slotmq = SlotQueue::CreateWithPayload(1024, 8);  // up to 8 messages per reserve request
+
+using VarQueue = zeroring::mpmc::VarSlotMq<Message>;
+auto varmq = VarQueue::CreateWithLayout(1024, 4096);  // metadata entries + payload slots
 ```
 
 ## Building Tests
@@ -133,7 +139,7 @@ cmake --build .
 ctest --output-on-failure
 ```
 
-Example binaries are generated in `build/examples/`, including `spsc_example`, `mpmc_example`, and `mpmc_slot_example`.
+Example binaries are generated in `build/examples/`, including `spsc_example`, `mpmc_example`, `mpmc_slot_example`, and `mpmc_varslot_example`.
 
 ## Running Benchmarks
 

@@ -55,3 +55,14 @@ This run compares `SlotMq` bipbuffer wrap mode (`wrap_on`) versus partial-tail m
 ./build/bench/slotmq_wrap_compare --messages=120000 --csv=bench/results/slotmq_wrap_compare.csv
 ```
 
+## VarSlotMq vs SlotMq comparison
+
+This run compares `VarSlotMq` (shared arena + variable-size packet reservation) against `SlotMq` with wrap enabled:
+
+- reserve sizes: `2`, `4`, `8`
+- thread configs: `4x4`, `8x8`
+
+```bash
+./build/bench/varslot_compare --messages=120000 --csv=bench/results/varslot_compare.csv
+```
+

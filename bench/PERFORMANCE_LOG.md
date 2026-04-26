@@ -151,3 +151,75 @@ Each record should include:
   - `wrap_on` is consistently better for `size=4` under contention and remains the default.
   - `size=8` behavior is workload-dependent; if tail-latency is primary in `4x4`, `wrap_off` can be considered.
 
+## 2026-04-27 - VarSlotMq prototype benchmark (vs SlotMq)
+
+- Change:
+  - Added `VarSlotMq` prototype (`payload` forward growth + tail-indexed metadata in one arena).
+  - Added dedicated comparison runner `bench/varslot_compare.cpp`.
+- Scope:
+  - reserve size `2/4/8`
+  - thread configs `4x4` and `8x8`
+  - Throughput and p99 latency
+- Command:
+  - `timeout 180 ./build/bench/varslot_compare --messages=5000 --capacity=65536 --sample-stride=16 --csv=bench/results/varslot_compare_20260427_5000.csv`
+- Result files:
+  - `bench/results/varslot_compare_20260427_5000.csv`
+- Key metrics:
+  - `size=2, 4x4`: `slotmq 5.09M msg/s, p99 44.17 us` vs `varslotmq 0.048M msg/s, p99 414410.62 us`
+  - `size=4, 4x4`: `slotmq 7.58M msg/s, p99 639.08 us` vs `varslotmq 1.21M msg/s, p99 14302.83 us`
+  - `size=8, 8x8`: `slotmq 7.89M msg/s, p99 1230.67 us` vs `varslotmq 0.042M msg/s, p99 938149.04 us`
+- Baseline comparison:
+  - Against current `SlotMq` wrap-on path, this prototype is slower in all tested cases.
+  - Regression is most severe for `size=2` and high contention.
+- Conclusion:
+  - `VarSlotMq` confirms semantic feasibility but is not performance-ready.
+  - Primary bottlenecks are likely reservation serialization and release ordering waits in the prototype path.
+
+## 2026-04-27 - VarSlotMq optimization pass #1 (release/help + lock-free ReserveOrWait)
+
+- Change:
+  - Replaced strict blocking release wait with cooperative release advancement (`released` flag + `release_seq` help loop).
+  - Added producer fast path in `ReserveOrWait`: metadata `fetch_add` claim + payload CAS claim (removed global reservation lock from the hot wait path).
+- Scope:
+  - reserve size `2/4/8`
+  - thread configs `4x4` and `8x8`
+  - Throughput and p99 latency
+- Command:
+  - `timeout 180 ./build/bench/varslot_compare --messages=5000 --capacity=65536 --sample-stride=16 --csv=bench/results/varslot_compare_20260427_5000_opt2.csv`
+- Result files:
+  - `bench/results/varslot_compare_20260427_5000_opt2.csv`
+- Key metrics:
+  - `size=2, 4x4`: `slotmq 5.93M` vs `varslotmq 6.76M msg/s`
+  - `size=4, 8x8`: `slotmq 6.95M` vs `varslotmq 9.92M msg/s`
+  - `size=8, 8x8`: `slotmq 9.08M` vs `varslotmq 15.07M msg/s`
+- Baseline comparison:
+  - vs previous prototype run (`varslot_compare_20260427_5000.csv`), throughput improved by orders of magnitude in the worst cases.
+  - Throughput is now in the same band as `SlotMq` and often higher under this matrix.
+- Conclusion:
+  - The key bottlenecks were synchronization strategy, not data layout.
+  - Next tuning should target p99 for small batches (`size=2`) where `VarSlotMq` latency still trails `SlotMq`.
+
+## 2026-04-27 - VarSlotMq optimization pass #2 (low-latency backoff + tiny-batch ordered path)
+
+- Change:
+  - Tuned backoff to avoid 1ms sleep fallback in hot contention loops.
+  - Added hybrid reservation strategy: `size<=2` uses ordered `Reserve` path to reduce out-of-order claim HOL effects; larger sizes keep lock-free `ReserveOrWait` fast path.
+- Scope:
+  - reserve size `2/4/8`
+  - thread configs `4x4` and `8x8`
+  - Throughput and p99 latency
+- Command:
+  - `timeout 180 ./build/bench/varslot_compare --messages=5000 --capacity=65536 --sample-stride=16 --csv=bench/results/varslot_compare_20260427_5000_opt4.csv`
+- Result files:
+  - `bench/results/varslot_compare_20260427_5000_opt4.csv`
+- Key metrics:
+  - `size=2, 4x4`: `slotmq 6.14M, p99 77.54 us` vs `varslotmq 4.11M, p99 36.33 us`
+  - `size=2, 8x8`: `slotmq 3.65M, p99 127.00 us` vs `varslotmq 3.18M, p99 129.62 us`
+  - `size=8, 8x8`: `slotmq 8.78M, p99 992.08 us` vs `varslotmq 15.97M, p99 1208.00 us`
+- Baseline comparison:
+  - vs pass #1 (`varslot_compare_20260427_5000_opt2.csv`), `size=2` p99 improved significantly while preserving near-slot throughput.
+  - `size=4/8` keeps strong throughput advantage for `VarSlotMq` in contention-heavy configs.
+- Conclusion:
+  - Hybrid path balances latency and throughput better across mixed packet sizes.
+  - `VarSlotMq` now reaches SlotMq-level performance envelope, with workload-dependent trade-offs (small batch latency vs max throughput).
+
