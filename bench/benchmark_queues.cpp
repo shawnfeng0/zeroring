@@ -365,10 +365,12 @@ CaseResult RunOne(const std::string& queue_name, const CaseConfig& cfg, const Be
 
 template <size_t PayloadBytes>
 void RunMatrixForPayload(const BenchOptions& opt, std::vector<CaseResult>* out_results) {
-  const std::array<CaseConfig, 3> configs{{
+  const std::array<CaseConfig, 5> configs{{
       {1, 1},
       {4, 1},
       {4, 4},
+      {8, 8},
+      {16, 16},
   }};
 
   for (const auto& cfg : configs) {

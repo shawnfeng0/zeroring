@@ -57,15 +57,6 @@ struct Backoff {
   void reset() { step = 0; }
 };
 
-inline void RelaxOrYield(size_t &spin_count) {
-  if (spin_count < 64) {
-    ++spin_count;
-    CpuRelax();
-    return;
-  }
-  std::this_thread::yield();
-}
-
 }  // namespace slot_detail
 
 template <typename T = uint8_t>
@@ -214,12 +205,12 @@ class SlotProducer {
     SlotReservation<T> reservation;
     if (!ring_->enable_notify_) {
       auto deadline = std::chrono::steady_clock::now() + timeout;
-      size_t spin_count = 0;
+      slot_detail::Backoff backoff;
       while (!(reservation = Reserve(size))) {
         if (std::chrono::steady_clock::now() > deadline) {
           return SlotReservation<T>{};
         }
-        slot_detail::RelaxOrYield(spin_count);
+        backoff();
       }
       return reservation;
     }
@@ -234,9 +225,9 @@ class SlotProducer {
       auto &meta = ring_->meta_[ring_->idx(sequence)];
       auto &data = ring_->data_[ring_->idx(sequence)];
       const auto expected_turn = ring_->turn(sequence) * 2;
-      size_t spin_count = 0;
+      slot_detail::Backoff backoff;
       while (meta.turn.load(std::memory_order_acquire) != expected_turn) {
-        slot_detail::RelaxOrYield(spin_count);
+        backoff();
       }
       last_reserved_sequence_ = sequence;
       return SlotReservation<T>{&data, 1, sequence};
@@ -251,9 +242,9 @@ class SlotProducer {
 
     SlotReservation<T> reservation;
     if (!ring_->enable_notify_) {
-      size_t spin_count = 0;
+      slot_detail::Backoff backoff;
       while (!(reservation = Reserve(size))) {
-        slot_detail::RelaxOrYield(spin_count);
+        backoff();
       }
       return reservation;
     }
@@ -334,7 +325,7 @@ class SlotConsumer {
     SlotDataPacket<T> packet;
     if (!ring_->enable_notify_) {
       auto deadline = std::chrono::steady_clock::now() + timeout;
-      size_t spin_count = 0;
+      slot_detail::Backoff backoff;
       while (!(packet = Read())) {
         if (other_condition()) {
           return SlotDataPacket<T>{};
@@ -342,7 +333,7 @@ class SlotConsumer {
         if (std::chrono::steady_clock::now() > deadline) {
           return SlotDataPacket<T>{};
         }
-        slot_detail::RelaxOrYield(spin_count);
+        backoff();
       }
       return packet;
     }
@@ -367,12 +358,12 @@ class SlotConsumer {
 
     SlotDataPacket<T> packet;
     if (!ring_->enable_notify_) {
-      size_t spin_count = 0;
+      slot_detail::Backoff backoff;
       while (!(packet = Read())) {
         if (other_condition()) {
           return SlotDataPacket<T>{};
         }
-        slot_detail::RelaxOrYield(spin_count);
+        backoff();
       }
       return packet;
     }
