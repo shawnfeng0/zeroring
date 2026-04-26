@@ -27,3 +27,6 @@ target_link_libraries(zeroring_bench
 )
 target_include_directories(zeroring_bench PRIVATE ${rigtorp_mpmc_SOURCE_DIR}/include)
 target_include_directories(zeroring_bench PRIVATE ${moodycamel_concurrentqueue_SOURCE_DIR})
+add_executable(slotmq_microbench slotmq_microbench.cpp)
+target_link_libraries(slotmq_microbench PRIVATE zeroring)
+target_include_directories(slotmq_microbench PRIVATE ${rigtorp_mpmc_SOURCE_DIR}/include)
