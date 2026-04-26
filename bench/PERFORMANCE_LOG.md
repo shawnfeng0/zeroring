@@ -223,3 +223,65 @@ Each record should include:
   - Hybrid path balances latency and throughput better across mixed packet sizes.
   - `VarSlotMq` now reaches SlotMq-level performance envelope, with workload-dependent trade-offs (small batch latency vs max throughput).
 
+## 2026-04-27 - VarSlotMq optimization pass #3 (size=2 throughput recovery)
+
+- Change:
+  - Narrowed ordered reservation path from `size<=2` to `size==1`.
+  - `size=2` now uses lock-free reserve/claim fast path again.
+- Scope:
+  - reserve size `2/4/8`
+  - thread configs `4x4` and `8x8`
+  - Throughput and p99 latency
+- Command:
+  - `timeout 180 ./build/bench/varslot_compare --messages=5000 --capacity=65536 --sample-stride=16 --csv=bench/results/varslot_compare_20260427_5000_opt5.csv`
+- Result files:
+  - `bench/results/varslot_compare_20260427_5000_opt5.csv`
+- Key metrics:
+  - `size=2, 4x4`: `slotmq 6.61M` vs `varslotmq 6.99M msg/s`
+  - `size=2, 8x8`: `slotmq 3.93M` vs `varslotmq 5.67M msg/s`
+  - `size=4, 8x8`: `slotmq 6.40M` vs `varslotmq 9.37M msg/s`
+- Baseline comparison:
+  - vs pass #2 (`opt4`), `size=2` throughput improved substantially and stays in/above SlotMq band.
+  - trade-off remains on p99 for very small batches where SlotMq is still lower latency.
+- Conclusion:
+  - This pass meets the primary goal of pushing VarSlotMq throughput to SlotMq-level (and often above) across the tested matrix.
+  - Next steps should target small-batch p99 specifically without regressing current throughput gains.
+
+## 2026-04-27 - VarSlotMq p99 optimization pass #4 (ordered tiny-batch reservation)
+
+- Change:
+  - Changed tiny-batch producer wait path from `size==1` ordered reservation to `size<=2` ordered reservation in `ReserveOrWait` / `ReserveOrWaitFor`.
+  - Goal: reduce tail-latency spikes caused by out-of-order sequence claims under contention for 2-element reservations.
+- Scope:
+  - reserve size `2/4/8`
+  - thread configs `4x4` and `8x8`
+  - Throughput and p99 latency
+- Command:
+  - `timeout 180 ./build/bench/varslot_compare --messages=5000 --capacity=65536 --sample-stride=16 --csv=bench/results/current_runs/varslot_current_after_p99_opt.csv`
+  - `timeout 180 ./build/bench/varslot_compare --messages=5000 --capacity=65536 --sample-stride=16 --csv=bench/results/current_runs/varslot_current_after_p99_opt_run2.csv`
+  - `timeout 180 ./build/bench/varslot_compare --messages=5000 --capacity=65536 --sample-stride=16 --csv=bench/results/current_runs/varslot_current_after_p99_opt_run3.csv`
+- Result files:
+  - Baseline: `bench/results/current_runs/varslot_current_latest.csv`
+  - Post-change: `bench/results/current_runs/varslot_current_after_p99_opt.csv`
+  - Post-change: `bench/results/current_runs/varslot_current_after_p99_opt_run2.csv`
+  - Post-change: `bench/results/current_runs/varslot_current_after_p99_opt_run3.csv`
+- Key metrics (size=2 p99 focus):
+  - Baseline (`varslotmq`):
+    - `2, 4x4`: `1193.96 us`
+    - `2, 8x8`: `2980.67 us`
+  - Post-change run #1 (`varslot_current_after_p99_opt.csv`):
+    - `2, 4x4`: `84.71 us`
+    - `2, 8x8`: `822.46 us`
+  - Post-change run #2 (`varslot_current_after_p99_opt_run2.csv`):
+    - `2, 4x4`: `26.83 us`
+    - `2, 8x8`: `356.54 us`
+  - Post-change run #3 (`varslot_current_after_p99_opt_run3.csv`):
+    - `2, 4x4`: `579.54 us`
+    - `2, 8x8`: `507.62 us`
+- Baseline comparison:
+  - `size=2` p99 improved across all three post-change runs versus baseline.
+  - Throughput impact is workload-dependent; p99 improvement is traded against some small-batch throughput in parts of the matrix.
+- Conclusion:
+  - Ordered reservation for `size<=2` effectively reduces worst-case tail latency for tiny-batch VarSlot workloads.
+  - For latency-sensitive tiny batches, this trade-off is favorable; further tuning should recover part of the `size=2` throughput loss.
+

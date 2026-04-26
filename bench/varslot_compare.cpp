@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,6 +25,10 @@ struct BenchOptions {
   size_t messages_per_producer = 120000;
   size_t queue_capacity = 65536;
   size_t sample_stride = 32;
+  size_t reserve_min = 0;
+  size_t reserve_max = 0;
+  size_t reserve_step = 1;
+  std::string config_filter;
 };
 
 struct CaseConfig {
@@ -211,6 +216,53 @@ void PrintCsv(std::ostream &os, const std::vector<CaseResult> &results) {
   }
 }
 
+std::vector<size_t> BuildReserveSizes(const BenchOptions &opt) {
+  if (opt.reserve_min != 0 && opt.reserve_max != 0) {
+    std::vector<size_t> sizes;
+    sizes.reserve(((opt.reserve_max - opt.reserve_min) / std::max<size_t>(1, opt.reserve_step)) + 1);
+    for (size_t size = opt.reserve_min; size <= opt.reserve_max; size += std::max<size_t>(1, opt.reserve_step)) {
+      sizes.push_back(size);
+      if (size > opt.reserve_max - std::max<size_t>(1, opt.reserve_step)) {
+        break;
+      }
+    }
+    return sizes;
+  }
+
+  return {1, 2, 4, 8, 16, 32, 64, 128};
+}
+
+std::vector<CaseConfig> BuildConfigs(const BenchOptions &opt) {
+  if (opt.config_filter.empty()) {
+    return {{4, 1}, {4, 4}, {8, 1}, {8, 8}};
+  }
+
+  std::vector<CaseConfig> configs;
+  std::stringstream ss(opt.config_filter);
+  std::string token;
+  while (std::getline(ss, token, ',')) {
+    const auto pos = token.find('x');
+    if (pos == std::string::npos) {
+      std::cerr << "Invalid config token: " << token << " (expected PxC, e.g. 8x8)\n";
+      std::exit(2);
+    }
+
+    const auto producers = static_cast<size_t>(std::stoull(token.substr(0, pos)));
+    const auto consumers = static_cast<size_t>(std::stoull(token.substr(pos + 1)));
+    if (producers == 0 || consumers == 0) {
+      std::cerr << "Invalid config token: " << token << " (producer/consumer counts must be > 0)\n";
+      std::exit(2);
+    }
+    configs.push_back({producers, consumers});
+  }
+
+  if (configs.empty()) {
+    std::cerr << "No valid configs parsed from --configs\n";
+    std::exit(2);
+  }
+  return configs;
+}
+
 BenchOptions ParseArgs(const int argc, char **argv, std::string *csv_out) {
   BenchOptions opt;
   for (int i = 1; i < argc; ++i) {
@@ -222,6 +274,15 @@ BenchOptions ParseArgs(const int argc, char **argv, std::string *csv_out) {
     } else if (arg.rfind("--sample-stride=", 0) == 0) {
       opt.sample_stride = static_cast<size_t>(std::stoull(arg.substr(std::string("--sample-stride=").size())));
       if (opt.sample_stride == 0) opt.sample_stride = 1;
+    } else if (arg.rfind("--reserve-min=", 0) == 0) {
+      opt.reserve_min = static_cast<size_t>(std::stoull(arg.substr(std::string("--reserve-min=").size())));
+    } else if (arg.rfind("--reserve-max=", 0) == 0) {
+      opt.reserve_max = static_cast<size_t>(std::stoull(arg.substr(std::string("--reserve-max=").size())));
+    } else if (arg.rfind("--reserve-step=", 0) == 0) {
+      opt.reserve_step = static_cast<size_t>(std::stoull(arg.substr(std::string("--reserve-step=").size())));
+      if (opt.reserve_step == 0) opt.reserve_step = 1;
+    } else if (arg.rfind("--configs=", 0) == 0) {
+      opt.config_filter = arg.substr(std::string("--configs=").size());
     } else if (arg.rfind("--csv=", 0) == 0) {
       *csv_out = arg.substr(std::string("--csv=").size());
     } else if (arg == "--help") {
@@ -229,9 +290,22 @@ BenchOptions ParseArgs(const int argc, char **argv, std::string *csv_out) {
                 << "  --messages=<N>      messages per producer (default: 120000)\n"
                 << "  --capacity=<N>      queue capacity in payload elements (default: 65536)\n"
                 << "  --sample-stride=<N> sample one latency every N messages (default: 32)\n"
+                << "  --reserve-min=<N>   minimum reserve size for linear sweep\n"
+                << "  --reserve-max=<N>   maximum reserve size for linear sweep\n"
+                << "  --reserve-step=<N>  reserve size step for linear sweep (default: 1)\n"
+                << "  --configs=<PxC,...> benchmark configs, e.g. 4x1,8x8\n"
                 << "  --csv=<path>        optional csv output path\n";
       std::exit(0);
     }
+  }
+
+  if ((opt.reserve_min == 0) != (opt.reserve_max == 0)) {
+    std::cerr << "--reserve-min and --reserve-max must be provided together\n";
+    std::exit(2);
+  }
+  if (opt.reserve_min != 0 && opt.reserve_min > opt.reserve_max) {
+    std::cerr << "--reserve-min must be <= --reserve-max\n";
+    std::exit(2);
   }
   return opt;
 }
@@ -243,11 +317,8 @@ int main(int argc, char **argv) {
   const auto opt = ParseArgs(argc, argv, &csv_out);
 
   using Message = BenchMessage<64>;
-  const std::array<size_t, 3> reserve_sizes{{2, 4, 8}};
-  const std::array<CaseConfig, 2> configs{{
-      {4, 4},
-      {8, 8},
-  }};
+  const auto reserve_sizes = BuildReserveSizes(opt);
+  const auto configs = BuildConfigs(opt);
 
   std::vector<CaseResult> results;
   results.reserve(reserve_sizes.size() * configs.size() * 2);

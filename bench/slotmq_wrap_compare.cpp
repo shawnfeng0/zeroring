@@ -208,7 +208,7 @@ int main(int argc, char** argv) {
 
   using Message = BenchMessage<64>;
 
-  const std::array<size_t, 3> reserve_sizes{{2, 4, 8}};
+  const std::array<size_t, 7> reserve_sizes{{2, 4, 8, 16, 32, 64, 128}};
   const std::array<CaseConfig, 2> configs{{
       {4, 4},
       {8, 8},

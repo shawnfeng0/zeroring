@@ -5,10 +5,155 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 using VarSlotMq = zeroring::mpmc::VarSlotMq<uint32_t>;
+
+// ─── Stress helpers ──────────────────────────────────────────────────────────
+
+// varslot_mpmc_stress_test: count-only (backward compat)
+static void varslot_mpmc_stress_test(uint32_t producer_count,
+                                     uint32_t consumer_count,
+                                     uint32_t reservations_per_producer,
+                                     uint32_t metadata_slots,
+                                     uint32_t payload_slots) {
+  const auto queue = VarSlotMq::CreateWithLayout(metadata_slots, payload_slots);
+
+  std::atomic<uint32_t> produced_payload_count{0};
+  std::atomic<uint32_t> consumed_payload_count{0};
+  std::vector<std::thread> producers;
+  std::vector<std::thread> consumers;
+
+  producers.reserve(producer_count);
+  consumers.reserve(consumer_count);
+
+  for (uint32_t i = 0; i < consumer_count; ++i) {
+    consumers.emplace_back([&] {
+      VarSlotMq::Consumer consumer(queue);
+      const auto target = producer_count * reservations_per_producer * 2;
+      while (consumed_payload_count.load(std::memory_order_acquire) < target) {
+        auto batch = consumer.ReadOrWait(std::chrono::milliseconds(20), [&] {
+          return produced_payload_count.load(std::memory_order_acquire) == target;
+        });
+        if (!batch) {
+          continue;
+        }
+        auto packet = batch.next();
+        ASSERT_TRUE(packet);
+        ASSERT_EQ(packet.size, 2u);
+        consumed_payload_count.fetch_add(static_cast<uint32_t>(packet.size), std::memory_order_relaxed);
+        ASSERT_FALSE(batch.next());
+        consumer.Release(batch);
+      }
+    });
+  }
+
+  for (uint32_t producer_id = 0; producer_id < producer_count; ++producer_id) {
+    producers.emplace_back([&, producer_id] {
+      VarSlotMq::Producer producer(queue);
+      for (uint32_t i = 0; i < reservations_per_producer; ++i) {
+        auto reservation = producer.ReserveOrWait(2);
+        ASSERT_TRUE(reservation);
+        reservation.data[0] = producer_id;
+        reservation.data[1] = i;
+        producer.Commit(reservation, 2);
+        produced_payload_count.fetch_add(2, std::memory_order_release);
+      }
+      producer.Flush();
+    });
+  }
+
+  for (auto &producer : producers) {
+    producer.join();
+  }
+  queue->Notify();
+  for (auto &consumer : consumers) {
+    consumer.join();
+  }
+
+  ASSERT_EQ(consumed_payload_count.load(std::memory_order_relaxed), producer_count * reservations_per_producer * 2);
+}
+
+// varslot_mpmc_integrity_test: data-integrity + large reserve_size
+// Each producer embeds a unique monotonic token; consumers collect all tokens
+// and verify the full set was received exactly once (no duplicates, no drops).
+static void varslot_mpmc_integrity_test(uint32_t producer_count,
+                                        uint32_t consumer_count,
+                                        uint32_t reservations_per_producer,
+                                        uint32_t reserve_size,
+                                        uint32_t metadata_slots,
+                                        uint32_t payload_slots) {
+  // Token layout: high 16 bits = producer_id, low 16 bits = reservation index.
+  // Each slot gets (token << 8 | element_offset) so every element is unique.
+  const uint32_t total_elements = producer_count * reservations_per_producer * reserve_size;
+
+  const auto queue = VarSlotMq::CreateWithLayout(metadata_slots, payload_slots,
+                                                 /*enable_notify=*/false,
+                                                 /*enable_wrap=*/true);
+
+  std::atomic<uint32_t> produced_count{0};
+  std::atomic<uint32_t> consumed_count{0};
+
+  // Use a mutex-protected set to verify uniqueness.
+  std::mutex set_mutex;
+  std::unordered_set<uint32_t> received_tokens;
+  received_tokens.reserve(total_elements);
+
+  std::vector<std::thread> producers;
+  std::vector<std::thread> consumers;
+  producers.reserve(producer_count);
+  consumers.reserve(consumer_count);
+
+  for (uint32_t c = 0; c < consumer_count; ++c) {
+    consumers.emplace_back([&] {
+      VarSlotMq::Consumer consumer(queue);
+      while (consumed_count.load(std::memory_order_acquire) < total_elements) {
+        auto batch = consumer.ReadOrWait(std::chrono::milliseconds(50), [&] {
+          return produced_count.load(std::memory_order_acquire) == total_elements;
+        });
+        if (!batch) continue;
+        while (auto packet = batch.next()) {
+          std::lock_guard<std::mutex> lk(set_mutex);
+          for (size_t e = 0; e < packet.size; ++e) {
+            ASSERT_TRUE(received_tokens.insert(packet.data[e]).second)
+                << "Duplicate token: " << packet.data[e];
+          }
+          consumed_count.fetch_add(static_cast<uint32_t>(packet.size), std::memory_order_relaxed);
+        }
+        consumer.Release(batch);
+      }
+    });
+  }
+
+  for (uint32_t p = 0; p < producer_count; ++p) {
+    producers.emplace_back([&, p] {
+      VarSlotMq::Producer producer(queue);
+      for (uint32_t r = 0; r < reservations_per_producer; ++r) {
+        auto reservation = producer.ReserveOrWait(reserve_size);
+        ASSERT_TRUE(reservation);
+        const uint32_t base_token = (p << 16) | (r & 0xFFFF);
+        for (uint32_t e = 0; e < reserve_size && e < static_cast<uint32_t>(reservation.capacity); ++e) {
+          reservation.data[e] = (base_token << 8) | e;
+        }
+        const size_t real = std::min<size_t>(reserve_size, reservation.capacity);
+        producer.Commit(reservation, real);
+        produced_count.fetch_add(static_cast<uint32_t>(real), std::memory_order_release);
+      }
+      producer.Flush();
+    });
+  }
+
+  for (auto &t : producers) t.join();
+  queue->Notify();
+  for (auto &t : consumers) t.join();
+
+  ASSERT_EQ(consumed_count.load(std::memory_order_relaxed), total_elements);
+}
+
+// ─── Original tests ───────────────────────────────────────────────────────────
 
 TEST(MpmcVarSlotRingTest, basic_round_trip_variable_packet) {
   const auto queue = VarSlotMq::CreateWithLayout(16, 64);
@@ -108,67 +253,7 @@ TEST(MpmcVarSlotRingTest, wrap_off_returns_tail_contiguous_only) {
   consumer.Release(batch1);
 }
 
-static void varslot_mpmc_stress_test(uint32_t producer_count,
-                                     uint32_t consumer_count,
-                                     uint32_t reservations_per_producer,
-                                     uint32_t metadata_slots,
-                                     uint32_t payload_slots) {
-  const auto queue = VarSlotMq::CreateWithLayout(metadata_slots, payload_slots);
-
-  std::atomic<uint32_t> produced_payload_count{0};
-  std::atomic<uint32_t> consumed_payload_count{0};
-  std::vector<std::thread> producers;
-  std::vector<std::thread> consumers;
-
-  producers.reserve(producer_count);
-  consumers.reserve(consumer_count);
-
-  for (uint32_t i = 0; i < consumer_count; ++i) {
-    consumers.emplace_back([&] {
-      VarSlotMq::Consumer consumer(queue);
-      const auto target = producer_count * reservations_per_producer * 2;
-      while (consumed_payload_count.load(std::memory_order_acquire) < target) {
-        auto batch = consumer.ReadOrWait(std::chrono::milliseconds(20), [&] {
-          return produced_payload_count.load(std::memory_order_acquire) == target;
-        });
-        if (!batch) {
-          continue;
-        }
-        auto packet = batch.next();
-        ASSERT_TRUE(packet);
-        ASSERT_EQ(packet.size, 2u);
-        consumed_payload_count.fetch_add(static_cast<uint32_t>(packet.size), std::memory_order_relaxed);
-        ASSERT_FALSE(batch.next());
-        consumer.Release(batch);
-      }
-    });
-  }
-
-  for (uint32_t producer_id = 0; producer_id < producer_count; ++producer_id) {
-    producers.emplace_back([&, producer_id] {
-      VarSlotMq::Producer producer(queue);
-      for (uint32_t i = 0; i < reservations_per_producer; ++i) {
-        auto reservation = producer.ReserveOrWait(2);
-        ASSERT_TRUE(reservation);
-        reservation.data[0] = producer_id;
-        reservation.data[1] = i;
-        producer.Commit(reservation, 2);
-        produced_payload_count.fetch_add(2, std::memory_order_release);
-      }
-      producer.Flush();
-    });
-  }
-
-  for (auto &producer : producers) {
-    producer.join();
-  }
-  queue->Notify();
-  for (auto &consumer : consumers) {
-    consumer.join();
-  }
-
-  ASSERT_EQ(consumed_payload_count.load(std::memory_order_relaxed), producer_count * reservations_per_producer * 2);
-}
+// ─── Count-based stress tests ─────────────────────────────────────────────────
 
 TEST(MpmcVarSlotRingTest, mpmc_2x2_variable_packets) {
   varslot_mpmc_stress_test(2, 2, 1000, 1024, 4096);
@@ -178,3 +263,44 @@ TEST(MpmcVarSlotRingTest, mpmc_8x8_variable_packets) {
   varslot_mpmc_stress_test(8, 8, 600, 4096, 16384);
 }
 
+// ─── Data-integrity stress tests (catch sequence ownership races) ─────────────
+
+// reserve_size=1 — single-element reservation, baseline correctness
+TEST(MpmcVarSlotRingTest, mpmc_integrity_8x8_reserve1) {
+  varslot_mpmc_integrity_test(8, 8, 1000, /*reserve_size=*/1, 2048, 65536);
+}
+
+// reserve_size=1 with a single consumer — MPSC-like release path
+TEST(MpmcVarSlotRingTest, mpmc_integrity_8x1_reserve1) {
+  varslot_mpmc_integrity_test(8, 1, 1500, /*reserve_size=*/1, 2048, 65536);
+}
+
+// reserve_size=4 (> 2, previously entered the fetch_add high-contention path)
+TEST(MpmcVarSlotRingTest, mpmc_integrity_4x4_reserve4) {
+  varslot_mpmc_integrity_test(4, 4, 800, /*reserve_size=*/4, 1024, 16384);
+}
+
+// reserve_size=8, high producer count
+TEST(MpmcVarSlotRingTest, mpmc_integrity_8x8_reserve8) {
+  varslot_mpmc_integrity_test(8, 8, 500, /*reserve_size=*/8, 2048, 65536);
+}
+
+// reserve_size=16 — previously deadlocked due to fetch_add race
+TEST(MpmcVarSlotRingTest, mpmc_integrity_8x8_reserve16) {
+  varslot_mpmc_integrity_test(8, 8, 400, /*reserve_size=*/16, 2048, 131072);
+}
+
+// reserve_size=32, squeeze the queue hard (small metadata ring)
+TEST(MpmcVarSlotRingTest, mpmc_integrity_8x4_reserve32_tight) {
+  varslot_mpmc_integrity_test(8, 4, 300, /*reserve_size=*/32, 64, 65536);
+}
+
+// reserve_size=32 with a single consumer — large-batch MPSC-style contention
+TEST(MpmcVarSlotRingTest, mpmc_integrity_8x1_reserve32) {
+  varslot_mpmc_integrity_test(8, 1, 400, /*reserve_size=*/32, 256, 65536);
+}
+
+// 16 producers × 8 consumers — maximum contention on reserve_lock_
+TEST(MpmcVarSlotRingTest, mpmc_integrity_16x8_reserve8_high_contention) {
+  varslot_mpmc_integrity_test(16, 8, 300, /*reserve_size=*/8, 4096, 131072);
+}

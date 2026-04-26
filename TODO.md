@@ -60,3 +60,17 @@
 **根因**: 虽然 `LiteNotifier` 内部有一层判断，但在热路径和高吞吐 (无真实等待) 情况下，多余的内存屏障、原子变量读取或是 CondVar 获取仍会带来不可忽视的无用开销。
 **建议方案**: 引入细粒度或启发式的唤醒避免策略。可以暴露参数让高吞吐场景只依赖 Spin/Yield，或是仅在观测到 `waiters > 0` 且跨越状态边界时去触发真正的 notify。
 **验收标准**: Microbench 测试中，在 P99 Latency 不退化的前提下，空转唤醒导致的吞吐损耗显著降低。
+<<<<<<< HEAD
+**建议方案**: 分别基于 `VarSlotMq` 和 `zeroring::mpmc::Mq` 编写日志库风格 benchmark 用例，模拟多线程持续写日志；消息大小覆盖 `64B`、`128B`、`256B`（必要时可加入随机混合分布），输出吞吐、`p50/p99` 延迟及不同生产者/消费者配置下的对比结果。
+**验收标准**: 产出可重复执行的专项 benchmark 与结果报告，明确 `VarSlotMq` 和 `mpmc` 在日志写入场景（`64B`~`256B`）下的性能差距与适用建议。
+
+## 15. `VarSlotMq`：去锁化 Reservation 协议探索实施与优化
+**背景**: 当前 `VarSlotMq::Reserve()` 使用 ticket-lock 串行化，形成全局竞争点。在经历上一阶段的 Relacy 模型验证后，我们已经确定了一套由 `FREE -> RESERVED -> PUBLISHED / CANCELLED` 组成的安全去锁状态机。
+**根因**: 必须用无锁协议彻底平替 ticket-lock，并在实现中处理 payload capacity 分配失败情况下的 CANCELLED 中止回滚，保证按序消费不受影响。
+**建议方案**: 移除 `TryAcquireReserveLock`，修改 `turn` 状态的表示（状态粒度 × 4）；以 `CAS(prod_seq_)` 判断 queue_full 来分配 sequence，随后 `CAS(payload_head_)` 分配数据区。如果数据区由于碎片化或用尽而分配失败，把 meta 改为 CANCELLED 从而避免阻塞后续 sequence。
+**验收标准**: 运行 `./build/tests/zeroring_tests` 并保证 `mpmc_varslot_ring_test` 正常通过，性能不退化并且去除 ticket-lock。
+**已完成结果 (2026-04-28)**: 
+- 实现了 O(1) 的 AdvanceRelease (Fail-fast CAS)。
+- VarSlotMq 在去锁后 4x1/4x4 场景吞吐超过 14.5M ops/s (16 Bytes)，达到无锁变长 MPMC 极高水准。
+
+>>>>>>> 63746aa (perf(varslotmq): finalize lock-free reservation path)

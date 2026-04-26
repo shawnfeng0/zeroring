@@ -18,7 +18,11 @@ struct ModelConfig {
 template <typename Test>
 bool RunModel(const ModelConfig& cfg) {
   rl::test_params params;
-  params.search_type = rl::sched_bound;
+  if (cfg.context_bound == 0) {
+      params.search_type = rl::sched_random;
+  } else {
+      params.search_type = rl::sched_bound;
+  }
   params.context_bound = cfg.context_bound;
   params.iteration_count = cfg.iteration_count;
   params.execution_depth_limit = cfg.execution_depth_limit;
@@ -449,10 +453,340 @@ struct VarSlotMqMCTest : rl::test_suite<VarSlotMqMCTest, 3> {
   }
 };
 
+// Lock-free protocol exploration model for VarSlotMq:
+// - Producer claims sequence via fetch_add
+// - Descriptor transitions FREE -> RESERVED -> PUBLISHED
+// - Payload space is claimed separately via payload_head CAS
+// - Consumer advances strictly in sequence order and releases payload_tail
+struct VarSlotLockFreeReservePublishModel : rl::test_suite<VarSlotLockFreeReservePublishModel, 3> {
+  static constexpr size_t kMaxSeq = 2;
+  static constexpr size_t kPayloadCapacity = 2;
+
+  std::atomic<size_t> prod_seq;
+  std::atomic<size_t> cons_seq;
+  std::atomic<size_t> payload_head;
+  std::atomic<size_t> payload_tail;
+
+  // 0=FREE, 1=RESERVED, 2=PUBLISHED
+  std::atomic<int> descriptor_state[kMaxSeq];
+  std::atomic<int> descriptor_claimed[kMaxSeq];
+  std::atomic<int> descriptor_token[kMaxSeq];
+
+  // Publication history for post-run overlap checks.
+  std::atomic<int> published_begin[kMaxSeq];
+  std::atomic<int> published_end[kMaxSeq];
+  std::atomic<int> was_published[kMaxSeq];
+
+  std::atomic<uint32_t> produced_mask;
+  std::atomic<uint32_t> consumed_mask;
+  std::atomic<uint32_t> bad_observation;
+
+  void before() {
+	prod_seq.store(0, std::memory_order_relaxed);
+	cons_seq.store(0, std::memory_order_relaxed);
+	payload_head.store(0, std::memory_order_relaxed);
+	payload_tail.store(0, std::memory_order_relaxed);
+
+	for (size_t i = 0; i < kMaxSeq; ++i) {
+	  descriptor_state[i].store(0, std::memory_order_relaxed);
+	  descriptor_claimed[i].store(0, std::memory_order_relaxed);
+	  descriptor_token[i].store(0, std::memory_order_relaxed);
+	  published_begin[i].store(-1, std::memory_order_relaxed);
+	  published_end[i].store(-1, std::memory_order_relaxed);
+	  was_published[i].store(0, std::memory_order_relaxed);
+	}
+
+	produced_mask.store(0, std::memory_order_relaxed);
+	consumed_mask.store(0, std::memory_order_relaxed);
+	bad_observation.store(0, std::memory_order_relaxed);
+  }
+
+  void thread(unsigned thread_index) {
+	if (thread_index < 2) {
+	  const int token = thread_index == 0 ? 0x11 : 0x22;
+
+	  const auto sequence = prod_seq.fetch_add(1, std::memory_order_acq_rel);
+	  RL_ASSERT(sequence < kMaxSeq);
+
+	  int expected = 0;
+	  RL_ASSERT(descriptor_state[sequence].compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+																   std::memory_order_acquire));
+
+	  bool published = false;
+	  for (int attempt = 0; attempt < 3; ++attempt) {
+		auto head = payload_head.load(std::memory_order_acquire);
+		const auto tail = payload_tail.load(std::memory_order_acquire);
+		const auto used = head - tail;
+		if (used >= kPayloadCapacity) {
+		  std::this_thread::yield();
+		  continue;
+		}
+
+		if (payload_head.compare_exchange_weak(head, head + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+		  descriptor_claimed[sequence].store(1, std::memory_order_relaxed);
+		  descriptor_token[sequence].store(token, std::memory_order_relaxed);
+		  published_begin[sequence].store(static_cast<int>(head), std::memory_order_relaxed);
+		  published_end[sequence].store(static_cast<int>(head + 1), std::memory_order_relaxed);
+		  was_published[sequence].store(1, std::memory_order_relaxed);
+		  descriptor_state[sequence].store(2, std::memory_order_release);
+		  produced_mask.fetch_or(static_cast<uint32_t>(token), std::memory_order_release);
+		  published = true;
+		  break;
+		}
+	  }
+
+	  if (!published) {
+		// Cancellation path: sequence was claimed but publish failed. Keep state reusable.
+		descriptor_state[sequence].store(0, std::memory_order_release);
+	  }
+	  return;
+	}
+
+	for (int attempt = 0; attempt < 6; ++attempt) {
+	  auto sequence = cons_seq.load(std::memory_order_acquire);
+	  const auto produced = prod_seq.load(std::memory_order_acquire);
+	  if (sequence >= produced) {
+		std::this_thread::yield();
+		continue;
+	  }
+
+	  if (descriptor_state[sequence].load(std::memory_order_acquire) != 2) {
+		// In-order consumer cannot skip unpublished reserved descriptors.
+		std::this_thread::yield();
+		continue;
+	  }
+
+	  auto expected = sequence;
+	  if (!cons_seq.compare_exchange_weak(expected, sequence + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+		continue;
+	  }
+
+	  const int token = descriptor_token[sequence].load(std::memory_order_relaxed);
+	  if (token != 0x11 && token != 0x22) {
+		bad_observation.store(1, std::memory_order_relaxed);
+	  } else {
+		consumed_mask.fetch_or(static_cast<uint32_t>(token), std::memory_order_release);
+	  }
+
+	  const int claimed = descriptor_claimed[sequence].load(std::memory_order_relaxed);
+	  if (claimed <= 0) {
+		bad_observation.store(1, std::memory_order_relaxed);
+	  } else {
+		payload_tail.fetch_add(static_cast<size_t>(claimed), std::memory_order_release);
+	  }
+	  descriptor_state[sequence].store(0, std::memory_order_release);
+	}
+  }
+
+  void after() {
+	RL_ASSERT(bad_observation.load(std::memory_order_relaxed) == 0);
+
+	const auto produced = produced_mask.load(std::memory_order_acquire);
+	const auto consumed = consumed_mask.load(std::memory_order_acquire);
+	RL_ASSERT((produced & ~(0x11u | 0x22u)) == 0);
+	RL_ASSERT((consumed & ~(0x11u | 0x22u)) == 0);
+	// Consumer must never fabricate tokens.
+	RL_ASSERT((consumed & ~produced) == 0);
+
+	// Payload release must never run ahead of payload claim.
+	RL_ASSERT(payload_tail.load(std::memory_order_acquire) <= payload_head.load(std::memory_order_acquire));
+
+	// Any two published payload spans must be disjoint.
+	for (size_t i = 0; i < kMaxSeq; ++i) {
+	  if (!was_published[i].load(std::memory_order_relaxed)) continue;
+	  const int b1 = published_begin[i].load(std::memory_order_relaxed);
+	  const int e1 = published_end[i].load(std::memory_order_relaxed);
+	  RL_ASSERT(b1 >= 0 && e1 > b1);
+	  for (size_t j = i + 1; j < kMaxSeq; ++j) {
+		if (!was_published[j].load(std::memory_order_relaxed)) continue;
+		const int b2 = published_begin[j].load(std::memory_order_relaxed);
+		const int e2 = published_end[j].load(std::memory_order_relaxed);
+		RL_ASSERT(e1 <= b2 || e2 <= b1);
+	  }
+	}
+  }
+};
+
+// HOL model: sequence 0 stays RESERVED while sequence 1 is already PUBLISHED.
+// In-order consumer must not skip 0 to consume 1.
+struct VarSlotLockFreeHolBlockingModel : rl::test_suite<VarSlotLockFreeHolBlockingModel, 1> {
+  static constexpr size_t kMaxSeq = 2;
+
+  std::atomic<size_t> prod_seq;
+  std::atomic<size_t> cons_seq;
+  std::atomic<int> descriptor_state[kMaxSeq];  // 0=FREE, 1=RESERVED, 2=PUBLISHED
+  std::atomic<int> descriptor_token[kMaxSeq];
+  std::atomic<uint32_t> consumed_mask;
+
+  void before() {
+	// Producer-side observable frontier already reached 2 descriptors.
+	prod_seq.store(2, std::memory_order_relaxed);
+	cons_seq.store(0, std::memory_order_relaxed);
+
+	// seq0 is stuck in RESERVED, seq1 is already published.
+	descriptor_state[0].store(1, std::memory_order_relaxed);
+	descriptor_state[1].store(2, std::memory_order_relaxed);
+	descriptor_token[0].store(0, std::memory_order_relaxed);
+	descriptor_token[1].store(0x33, std::memory_order_relaxed);
+
+	consumed_mask.store(0, std::memory_order_relaxed);
+  }
+
+  void thread(unsigned) {
+	for (int attempt = 0; attempt < 6; ++attempt) {
+	  auto sequence = cons_seq.load(std::memory_order_acquire);
+	  const auto produced = prod_seq.load(std::memory_order_acquire);
+	  if (sequence >= produced) {
+		std::this_thread::yield();
+		continue;
+	  }
+
+	  if (descriptor_state[sequence].load(std::memory_order_acquire) != 2) {
+		// Must not skip seq0 while it is RESERVED.
+		std::this_thread::yield();
+		continue;
+	  }
+
+	  auto expected = sequence;
+	  if (!cons_seq.compare_exchange_weak(expected, sequence + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+		continue;
+	  }
+
+	  consumed_mask.fetch_or(static_cast<uint32_t>(descriptor_token[sequence].load(std::memory_order_relaxed)),
+							 std::memory_order_release);
+	}
+  }
+
+  void after() {
+	// Consumer must stay blocked at seq0; consuming seq1 would violate in-order semantics.
+	RL_ASSERT(cons_seq.load(std::memory_order_acquire) == 0);
+	RL_ASSERT(consumed_mask.load(std::memory_order_acquire) == 0);
+  }
+};
+
+// Cancellation recovery model:
+// - seq0 is reserved then cancelled (payload claim fails)
+// - seq1 is successfully published
+// - consumer must advance past cancelled seq0 and still consume seq1
+struct VarSlotLockFreeCancelRecoveryModel : rl::test_suite<VarSlotLockFreeCancelRecoveryModel, 2> {
+  static constexpr size_t kMaxSeq = 2;
+
+  std::atomic<size_t> prod_seq;
+  std::atomic<size_t> cons_seq;
+  std::atomic<size_t> payload_head;
+  std::atomic<size_t> payload_tail;
+
+  // 0=FREE, 1=RESERVED, 2=PUBLISHED, 3=CANCELLED
+  std::atomic<int> descriptor_state[kMaxSeq];
+  std::atomic<int> descriptor_claimed[kMaxSeq];
+  std::atomic<int> descriptor_token[kMaxSeq];
+
+  std::atomic<uint32_t> consumed_mask;
+  std::atomic<uint32_t> bad_observation;
+
+  void before() {
+	prod_seq.store(0, std::memory_order_relaxed);
+	cons_seq.store(0, std::memory_order_relaxed);
+	payload_head.store(0, std::memory_order_relaxed);
+	payload_tail.store(0, std::memory_order_relaxed);
+
+	for (size_t i = 0; i < kMaxSeq; ++i) {
+	  descriptor_state[i].store(0, std::memory_order_relaxed);
+	  descriptor_claimed[i].store(0, std::memory_order_relaxed);
+	  descriptor_token[i].store(0, std::memory_order_relaxed);
+	}
+
+	consumed_mask.store(0, std::memory_order_relaxed);
+	bad_observation.store(0, std::memory_order_relaxed);
+  }
+
+  void thread(unsigned thread_index) {
+	if (thread_index == 0) {
+	  // seq0: claim then cancel.
+	  const auto seq0 = prod_seq.fetch_add(1, std::memory_order_acq_rel);
+	  RL_ASSERT(seq0 == 0);
+	  int expected = 0;
+	  RL_ASSERT(descriptor_state[seq0].compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+										   std::memory_order_acquire));
+	  descriptor_state[seq0].store(3, std::memory_order_release);
+
+	  // seq1: normal reserve/publish path.
+	  const auto seq1 = prod_seq.fetch_add(1, std::memory_order_acq_rel);
+	  RL_ASSERT(seq1 == 1);
+	  expected = 0;
+	  RL_ASSERT(descriptor_state[seq1].compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+										   std::memory_order_acquire));
+	  auto head = payload_head.load(std::memory_order_acquire);
+	  RL_ASSERT(payload_head.compare_exchange_strong(head, head + 1, std::memory_order_acq_rel,
+									  std::memory_order_acquire));
+	  descriptor_claimed[seq1].store(1, std::memory_order_relaxed);
+	  descriptor_token[seq1].store(0x44, std::memory_order_relaxed);
+	  descriptor_state[seq1].store(2, std::memory_order_release);
+	  return;
+	}
+
+	for (int attempt = 0; attempt < 10; ++attempt) {
+	  const auto sequence = cons_seq.load(std::memory_order_acquire);
+	  const auto produced = prod_seq.load(std::memory_order_acquire);
+	  if (sequence >= produced) {
+		std::this_thread::yield();
+		continue;
+	  }
+
+	  const int state = descriptor_state[sequence].load(std::memory_order_acquire);
+	  if (state == 3) {
+		// Drain cancelled reservations in-order to avoid HOL deadlock.
+		auto expected = sequence;
+		if (cons_seq.compare_exchange_weak(expected, sequence + 1, std::memory_order_acq_rel,
+									  std::memory_order_acquire)) {
+		  descriptor_state[sequence].store(0, std::memory_order_release);
+		}
+		continue;
+	  }
+	  if (state != 2) {
+		std::this_thread::yield();
+		continue;
+	  }
+
+	  auto expected = sequence;
+	  if (!cons_seq.compare_exchange_weak(expected, sequence + 1, std::memory_order_acq_rel,
+								   std::memory_order_acquire)) {
+		continue;
+	  }
+
+	  const int token = descriptor_token[sequence].load(std::memory_order_relaxed);
+	  if (token != 0x44) {
+		bad_observation.store(1, std::memory_order_relaxed);
+	  } else {
+		consumed_mask.fetch_or(0x44u, std::memory_order_release);
+	  }
+	  const int claimed = descriptor_claimed[sequence].load(std::memory_order_relaxed);
+	  if (claimed != 1) {
+		bad_observation.store(1, std::memory_order_relaxed);
+	  } else {
+		payload_tail.fetch_add(1, std::memory_order_release);
+	  }
+	  descriptor_state[sequence].store(0, std::memory_order_release);
+	}
+  }
+
+  void after() {
+	RL_ASSERT(bad_observation.load(std::memory_order_relaxed) == 0);
+	RL_ASSERT(consumed_mask.load(std::memory_order_acquire) == 0x44u);
+	RL_ASSERT(cons_seq.load(std::memory_order_acquire) == 2);
+	RL_ASSERT(payload_tail.load(std::memory_order_acquire) == 1);
+	RL_ASSERT(payload_tail.load(std::memory_order_acquire) <= payload_head.load(std::memory_order_acquire));
+	for (size_t i = 0; i < kMaxSeq; ++i) {
+	  RL_ASSERT(descriptor_state[i].load(std::memory_order_acquire) == 0);
+	}
+  }
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
   ModelConfig cfg{300, 2, 600};
+  bool lockfree_only = false;
   if (argc >= 2) {
 	const std::string_view mode(argv[1]);
 	if (mode == "--mode=strict") {
@@ -461,22 +795,43 @@ int main(int argc, char** argv) {
 	  cfg.iteration_count = 2000;
 	  cfg.context_bound = 4;
 	  cfg.execution_depth_limit = 1500;
+  } else if (mode == "--mode=lockfree-fast") {
+	// Quick iteration loop for lock-free protocol exploration models.
+	cfg.iteration_count = 500;
+	cfg.context_bound = 2;
+	cfg.execution_depth_limit = 400;
+	lockfree_only = true;
+  } else if (mode == "--mode=strict-lockfree") {
+	cfg.iteration_count = 2000;
+	cfg.context_bound = 4;
+	cfg.execution_depth_limit = 1500;
+	lockfree_only = true;
+  } else if (mode == "--mode=random-lockfree") {
+	cfg.iteration_count = 5000000;
+	cfg.context_bound = 0;
+	cfg.execution_depth_limit = 1000;
+	lockfree_only = true;
 	} else if (mode != "--mode=smoke") {
 	  return 2;
 	}
   }
 
   bool ok = true;
-  // Single-producer / single-consumer baselines
-  ok = ok && RunModel<SpscPacketIntegrityTest>(cfg);
-  ok = ok && RunModel<SlotSingleMessageTest>(cfg);
-  ok = ok && RunModel<VarSlotSinglePacketTest>(cfg);
-  // Multi-producer / single-consumer
-  ok = ok && RunModel<MpmcDistinctValuesTest>(cfg);
-  // Full MPMC: 2 producers + 2 consumers (concurrent Read/Release)
-  ok = ok && RunModel<MpmcMCTest>(cfg);
-  ok = ok && RunModel<SlotMqMCTest>(cfg);
-  ok = ok && RunModel<VarSlotMqMCTest>(cfg);
+  if (!lockfree_only) {
+	// Single-producer / single-consumer baselines
+	ok = ok && RunModel<SpscPacketIntegrityTest>(cfg);
+	ok = ok && RunModel<SlotSingleMessageTest>(cfg);
+	ok = ok && RunModel<VarSlotSinglePacketTest>(cfg);
+	// Multi-producer / single-consumer
+	ok = ok && RunModel<MpmcDistinctValuesTest>(cfg);
+	// Full MPMC: 2 producers + 2 consumers (concurrent Read/Release)
+	ok = ok && RunModel<MpmcMCTest>(cfg);
+	ok = ok && RunModel<SlotMqMCTest>(cfg);
+	ok = ok && RunModel<VarSlotMqMCTest>(cfg);
+  }
+  ok = ok && RunModel<VarSlotLockFreeReservePublishModel>(cfg);
+  ok = ok && RunModel<VarSlotLockFreeHolBlockingModel>(cfg);
+  ok = ok && RunModel<VarSlotLockFreeCancelRecoveryModel>(cfg);
   return ok ? 0 : 1;
 }
 
