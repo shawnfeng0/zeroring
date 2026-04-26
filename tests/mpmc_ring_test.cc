@@ -93,6 +93,15 @@ TEST(MpmcRingTest, empty_queue) {
   ASSERT_EQ(rd.remain(), 0u);
 }
 
+TEST(MpmcRingTest, cacheline_policy_is_sane) {
+#if defined(__APPLE__) && defined(__aarch64__)
+  ASSERT_EQ(Mq::cacheline_size, size_t{128});
+#else
+  ASSERT_GE(Mq::cacheline_size, size_t{64});
+#endif
+  ASSERT_EQ(Mq::cacheline_size % 64, size_t{0});
+}
+
 TEST(MpmcRingTest, queue_full) {
   const auto umq = Mq::Create(32);
   Mq::Producer producer(umq);
@@ -106,6 +115,28 @@ TEST(MpmcRingTest, queue_full) {
   ASSERT_GT(count, 0);
   ASSERT_FALSE(producer.Reserve(8));
 }
+
+TEST(MpmcRingTest, descriptor_turn_wrap_preserves_order) {
+  const auto umq = Mq::Create(8);
+  Mq::Producer producer(umq);
+  Mq::Consumer consumer(umq);
+
+  for (uint8_t expected = 0; expected < 64; ++expected) {
+    auto reservation = producer.Reserve(1);
+    ASSERT_TRUE(reservation);
+    reservation.data[0] = expected;
+    producer.Commit(reservation, 1);
+
+    auto rd = consumer.Read();
+    ASSERT_TRUE(rd);
+    auto pkt = rd.next();
+    ASSERT_EQ(pkt.size, 1u);
+    ASSERT_EQ(pkt.data[0], expected);
+    ASSERT_FALSE(rd.next());
+    consumer.Release(rd);
+  }
+}
+
 
 TEST(MpmcRingTest, fill_drain_cycle) {
   const auto umq = Mq::Create(256);
