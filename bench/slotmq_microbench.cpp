@@ -53,7 +53,7 @@ int main() {
         // SlotMq
         double slot_tp = RunQ<zeroring::mpmc::SlotMq<Msg>>(
             "mpmc_slot", cap, messages,
-            [](size_t c){ return zeroring::mpmc::SlotMq<Msg>::Create(c); },
+            [](size_t c){ return zeroring::mpmc::SlotMq<Msg>::Create(c, false); },
             [](auto q){ return zeroring::mpmc::SlotMq<Msg>::Producer(q); },
             [](auto q){ return zeroring::mpmc::SlotMq<Msg>::Consumer(q); },
             [](auto& p, size_t s){ return p.ReserveOrWait(s); },
