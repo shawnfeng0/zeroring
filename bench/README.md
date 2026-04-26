@@ -1,6 +1,12 @@
 # zeroring benchmark
 
-This benchmark compares `SPSC`, `MPSC`, and `MPMC` queue families under a fixed matrix:
+This benchmark compares these queues under a fixed matrix:
+
+- `zeroring::spsc::Mq`
+- `zeroring::mpmc::Mq`
+- `zeroring::mpmc::SlotMq` (fixed-slot, single-element optimized)
+- `rigtorp::MPMCQueue`
+- `moodycamel::BlockingConcurrentQueue` (`concurrentqueue`)
 
 - payload sizes: `16`, `64`, `256` bytes
 - thread configs: `1x1`, `4x1`, `4x4` (`producers x consumers`)
@@ -8,7 +14,7 @@ This benchmark compares `SPSC`, `MPSC`, and `MPMC` queue families under a fixed 
 Notes:
 
 - `SPSC` only supports `1x1`, so other configs are reported as `SKIP_UNSUPPORTED_CONFIG`.
-- `MPSC` supports single-consumer configs (`1x1`, `4x1`).
+- External baselines are included as control groups; they are excellent real-world references even if their internals are not identical to `zeroring`.
 
 ## Build
 
@@ -29,6 +35,8 @@ Optional arguments:
 - `--capacity=<N>` queue capacity in elements (default: `65536`)
 - `--sample-stride=<N>` sample one latency every `N` messages (default: `64`)
 - `--csv=<path>` write results to CSV file
+
+`bench/run_bench.sh` also generates a Markdown comparison table next to the CSV via `bench/format_bench_results.py`.
 
 Example:
 

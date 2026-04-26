@@ -1,7 +1,29 @@
+include(FetchContent)
+
+FetchContent_Declare(
+  rigtorp_mpmc
+  GIT_REPOSITORY https://github.com/rigtorp/MPMCQueue.git
+  GIT_TAG        master
+)
+
+FetchContent_Declare(
+  moodycamel_concurrentqueue
+  GIT_REPOSITORY https://github.com/cameron314/concurrentqueue.git
+  GIT_TAG        master
+)
+
+FetchContent_MakeAvailable(rigtorp_mpmc)
+FetchContent_GetProperties(rigtorp_mpmc)
+FetchContent_GetProperties(moodycamel_concurrentqueue)
+if(NOT moodycamel_concurrentqueue_POPULATED)
+  FetchContent_Populate(moodycamel_concurrentqueue)
+endif()
+
 add_executable(zeroring_bench benchmark_queues.cpp)
 
 target_link_libraries(zeroring_bench
     PRIVATE
         zeroring
 )
-
+target_include_directories(zeroring_bench PRIVATE ${rigtorp_mpmc_SOURCE_DIR}/include)
+target_include_directories(zeroring_bench PRIVATE ${moodycamel_concurrentqueue_SOURCE_DIR})

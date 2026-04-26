@@ -5,6 +5,7 @@ import sys
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 
 def fmt_num(value: float) -> str:
@@ -13,7 +14,7 @@ def fmt_num(value: float) -> str:
     return f"{value:,.2f}"
 
 
-def fmt_delta(value: float | None) -> str:
+def fmt_delta(value: Optional[float]) -> str:
     if value is None:
         return "-"
     if math.isnan(value):
@@ -141,4 +142,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 

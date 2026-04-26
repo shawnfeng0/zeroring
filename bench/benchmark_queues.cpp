@@ -1,5 +1,12 @@
 #include "zeroring/queue/mpmc_ring.h"
+#include "zeroring/queue/mpmc_slot_ring.h"
 #include "zeroring/queue/spsc_ring.h"
+
+// Rigtorp's MPMCQueue
+#include <rigtorp/MPMCQueue.h>
+
+// moodycamel concurrentqueue
+#include <concurrentqueue.h>
 
 #include <algorithm>
 #include <array>
@@ -75,6 +82,180 @@ void MergeSamples(const std::vector<std::vector<uint64_t>>& local_samples, std::
     merged->insert(merged->end(), s.begin(), s.end());
   }
 }
+
+// Wrapper for rigtorp::MPMCQueue to fit our benchmark API
+template <typename T>
+struct RigtorpWrapper {
+    rigtorp::MPMCQueue<T> queue_;
+
+    explicit RigtorpWrapper(size_t capacity) : queue_(capacity) {}
+
+    static std::shared_ptr<RigtorpWrapper> Create(size_t cap) {
+        return std::make_shared<RigtorpWrapper>(cap);
+    }
+
+    void Notify() {} // rigtorp handles thread wait/wake by itself or doesn't need to be flushed manually in our test
+
+    struct Reservation {
+        T data[1]; // simplified layout
+        explicit operator bool() const noexcept { return true; }
+    };
+
+    struct DataPacket {
+        T data[1];
+        size_t size = 1;
+        explicit operator bool() const noexcept { return size > 0; }
+
+        struct PacketInfo {
+            size_t size;
+            T* data;
+
+            explicit operator bool() const noexcept { return size > 0; }
+        };
+
+        PacketInfo next() {
+            if (size == 0) return {0, nullptr};
+            size = 0;
+            return {1, data};
+        }
+    };
+
+    struct Producer {
+        std::shared_ptr<RigtorpWrapper> q;
+        explicit Producer(std::shared_ptr<RigtorpWrapper> q) : q(std::move(q)) {}
+
+        Reservation ReserveOrWait(size_t /* size */) {
+            return Reservation{};
+        }
+
+        void Commit(Reservation& res, size_t /* real_size */) {
+            q->queue_.push(res.data[0]);
+        }
+
+        void Flush() {}
+    };
+
+    struct Consumer {
+        std::shared_ptr<RigtorpWrapper> q;
+        explicit Consumer(std::shared_ptr<RigtorpWrapper> q) : q(std::move(q)) {}
+
+        template <typename F>
+        DataPacket ReadOrWait(std::chrono::milliseconds /* timeout */, F condition) {
+            DataPacket pkt;
+            auto try_read = [&]() {
+                T val;
+                if (q->queue_.try_pop(val)) {
+                    pkt.data[0] = val;
+                    return true;
+                }
+                return false;
+            };
+
+            while (!try_read()) {
+                if (condition()) {
+                    pkt.size = 0;
+                    return pkt;
+                }
+                std::this_thread::yield();
+            }
+            pkt.size = 1;
+            return pkt;
+        }
+
+        void Release(const DataPacket& /* pkt */) {}
+    };
+};
+
+// Wrapper for moodycamel::BlockingConcurrentQueue to fit our benchmark API
+template <typename T>
+struct MoodycamelWrapper {
+    static constexpr size_t kBatchSize = 32;
+
+    moodycamel::ConcurrentQueue<T> queue_;
+
+    explicit MoodycamelWrapper(size_t capacity) : queue_(capacity) {}
+
+    static std::shared_ptr<MoodycamelWrapper> Create(size_t cap) {
+        return std::make_shared<MoodycamelWrapper>(cap);
+    }
+
+    void Notify() {}
+
+    struct Reservation {
+        T data[1];
+        explicit operator bool() const noexcept { return true; }
+    };
+
+    struct DataPacket {
+        std::array<T, kBatchSize> data{};
+        size_t size = 0;
+        explicit operator bool() const noexcept { return size > 0; }
+
+        struct PacketInfo {
+            size_t size;
+            T* data;
+
+            explicit operator bool() const noexcept { return size > 0; }
+        };
+
+        PacketInfo next() {
+            if (size == 0) return {0, nullptr};
+            const auto packet_size = size;
+            size = 0;
+            return {packet_size, data.data()};
+        }
+    };
+
+    struct Producer {
+        std::shared_ptr<MoodycamelWrapper> q;
+        moodycamel::ProducerToken token;
+
+        explicit Producer(std::shared_ptr<MoodycamelWrapper> q) : q(std::move(q)), token(this->q->queue_) {}
+
+        Reservation ReserveOrWait(size_t /* size */) {
+            return Reservation{};
+        }
+
+        void Commit(Reservation& res, size_t /* real_size */) {
+            q->queue_.enqueue(token, res.data[0]);
+        }
+
+        void Flush() {}
+    };
+
+    struct Consumer {
+        std::shared_ptr<MoodycamelWrapper> q;
+        moodycamel::ConsumerToken token;
+
+        explicit Consumer(std::shared_ptr<MoodycamelWrapper> q) : q(std::move(q)), token(this->q->queue_) {}
+
+        template <typename F>
+        DataPacket ReadOrWait(std::chrono::milliseconds timeout, F condition) {
+            DataPacket pkt;
+            const auto deadline = Clock::now() + timeout;
+
+            while (true) {
+                pkt.size = q->queue_.try_dequeue_bulk(token, pkt.data.data(), kBatchSize);
+                if (pkt.size > 0) {
+                    return pkt;
+                }
+
+                if (condition()) {
+                    pkt.size = 0;
+                    return pkt;
+                }
+
+                if (Clock::now() >= deadline) {
+                    return pkt;
+                }
+
+                std::this_thread::yield();
+            }
+        }
+
+        void Release(const DataPacket& /* pkt */) {}
+    };
+};
 
 template <typename QueueType, size_t PayloadBytes>
 CaseResult RunOne(const std::string& queue_name, const CaseConfig& cfg, const BenchOptions& opt, const bool valid_config) {
@@ -197,6 +378,15 @@ void RunMatrixForPayload(const BenchOptions& opt, std::vector<CaseResult>* out_r
 
     out_results->push_back(RunOne<zeroring::mpmc::Mq<BenchMessage<PayloadBytes>>, PayloadBytes>(
         "mpmc", cfg, opt, true));
+
+    out_results->push_back(RunOne<zeroring::mpmc::SlotMq<BenchMessage<PayloadBytes>>, PayloadBytes>(
+        "mpmc_slot", cfg, opt, true));
+
+    out_results->push_back(RunOne<RigtorpWrapper<BenchMessage<PayloadBytes>>, PayloadBytes>(
+        "rigtorp", cfg, opt, true));
+
+    out_results->push_back(RunOne<MoodycamelWrapper<BenchMessage<PayloadBytes>>, PayloadBytes>(
+        "concurrentqueue", cfg, opt, true));
   }
 }
 
@@ -241,7 +431,7 @@ int main(int argc, char** argv) {
   const auto opt = ParseArgs(argc, argv, &csv_out);
 
   std::vector<CaseResult> results;
-  results.reserve(27);
+  results.reserve(45);
 
   RunMatrixForPayload<16>(opt, &results);
   RunMatrixForPayload<64>(opt, &results);
