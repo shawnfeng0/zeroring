@@ -104,7 +104,7 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
     bool enable_notify;
   };
 
-  struct alignas(slot_detail::kCacheLineSize) SlotMeta {
+  struct SlotMeta {
     std::atomic<uint64_t> turn{0};
     uint32_t count{0};
   };
@@ -115,6 +115,7 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
   explicit SlotMq(size_t num_elements, Private p)
       : capacity_(queue::RoundUpPowOfTwo(static_cast<uint32_t>(num_elements < 2 ? 2 : num_elements))),
         mask_(capacity_ - 1),
+        shift_(log2_capacity(capacity_)),
         meta_(new SlotMeta[capacity_]),
         data_(new T[capacity_]),
         head_(0),
@@ -151,11 +152,21 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
   }
 
  private:
+  static uint32_t log2_capacity(uint64_t capacity) {
+    uint32_t shift = 0;
+    while (capacity > 1) {
+      capacity >>= 1;
+      ++shift;
+    }
+    return shift;
+  }
+
   size_t idx(const uint64_t sequence) const { return static_cast<size_t>(sequence) & mask_; }
-  uint64_t turn(const uint64_t sequence) const { return sequence / capacity_; }
+  uint64_t turn(const uint64_t sequence) const { return sequence >> shift_; }
 
   const uint64_t capacity_;
   const size_t mask_;
+  const uint32_t shift_;
   SlotMeta *meta_;
   T *data_;
   alignas(slot_detail::kCacheLineSize) std::atomic<uint64_t> head_;
