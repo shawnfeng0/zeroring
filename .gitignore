@@ -238,4 +238,5 @@ http-client.private.env.json
 .idea
 .sisyphus
 build_tsan/
+build_*_verify/
 bench/results/

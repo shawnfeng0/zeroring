@@ -23,6 +23,11 @@ endif()
 option(ZERORING_BUILD_TESTS "Build zeroring tests" ${ZERORING_TOP_LEVEL})
 option(ZERORING_BUILD_EXAMPLES "Build zeroring examples" ${ZERORING_TOP_LEVEL})
 option(ZERORING_BUILD_BENCHMARKS "Build zeroring benchmarks" ${ZERORING_TOP_LEVEL})
+option(ZERORING_BUILD_RELACY "Build Relacy model checks" OFF)
+option(ZERORING_RELACY_PATCH_MACOS_ARM64_UCONTEXT "Patch Relacy platform backend on macOS arm64 to avoid runtime crashes" ON)
+set(ZERORING_RELACY_PATH "" CACHE PATH "Path to Relacy repository root")
+set(ZERORING_RELACY_GIT_REPOSITORY "https://github.com/dvyukov/relacy.git" CACHE STRING "Relacy git repository used for auto-fetch")
+set(ZERORING_RELACY_GIT_TAG "master" CACHE STRING "Relacy git tag/branch used for auto-fetch")
 
 
 # Library Target (Header-only library)
@@ -68,6 +73,57 @@ endif()
 
 if(ZERORING_BUILD_BENCHMARKS)
     add_subdirectory(bench)
+endif()
+
+if(ZERORING_BUILD_RELACY)
+    set(ZERORING_RELACY_ROOT "${ZERORING_RELACY_PATH}")
+
+    if(NOT EXISTS "${ZERORING_RELACY_ROOT}/relacy/relacy_std.hpp")
+        include(FetchContent)
+        message(STATUS "ZERORING_RELACY_PATH is empty or invalid, auto-fetching Relacy from ${ZERORING_RELACY_GIT_REPOSITORY} (${ZERORING_RELACY_GIT_TAG})")
+
+        FetchContent_Declare(
+            zeroring_relacy_dep
+            GIT_REPOSITORY ${ZERORING_RELACY_GIT_REPOSITORY}
+            GIT_TAG ${ZERORING_RELACY_GIT_TAG}
+            GIT_SHALLOW TRUE
+            EXCLUDE_FROM_ALL
+        )
+
+        FetchContent_GetProperties(zeroring_relacy_dep)
+        if(NOT zeroring_relacy_dep_POPULATED)
+            cmake_policy(PUSH)
+            if(POLICY CMP0169)
+                cmake_policy(SET CMP0169 OLD)
+            endif()
+            FetchContent_Populate(zeroring_relacy_dep)
+            cmake_policy(POP)
+        endif()
+
+        set(ZERORING_RELACY_ROOT "${zeroring_relacy_dep_SOURCE_DIR}")
+    endif()
+
+    if(NOT EXISTS "${ZERORING_RELACY_ROOT}/relacy/relacy_std.hpp")
+        message(FATAL_ERROR "Relacy headers not found. ZERORING_RELACY_PATH='${ZERORING_RELACY_PATH}', resolved root='${ZERORING_RELACY_ROOT}'")
+    endif()
+
+    if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND ZERORING_RELACY_PATCH_MACOS_ARM64_UCONTEXT)
+        set(_zr_relacy_platform "${ZERORING_RELACY_ROOT}/relacy/platform.hpp")
+        if(EXISTS "${_zr_relacy_platform}")
+            file(READ "${_zr_relacy_platform}" _zr_relacy_platform_src)
+            string(REGEX REPLACE "#if[ \t]+0([\r\n]+[\r\n]*typedef ucontext_t fiber_t;)"
+                                 "#if 1\\1"
+                                 _zr_relacy_platform_patched
+                                 "${_zr_relacy_platform_src}")
+            if(NOT _zr_relacy_platform_patched STREQUAL _zr_relacy_platform_src)
+                file(WRITE "${_zr_relacy_platform}" "${_zr_relacy_platform_patched}")
+                message(STATUS "Applied macOS arm64 Relacy backend patch: ${_zr_relacy_platform}")
+            endif()
+        endif()
+    endif()
+
+    set(ZERORING_RELACY_PATH "${ZERORING_RELACY_ROOT}" CACHE PATH "Path to Relacy repository root" FORCE)
+    add_subdirectory(relacy)
 endif()
 
 # Installation rules

@@ -4,8 +4,11 @@
 
 #pragma once
 #include <atomic>
+#include <chrono>
+#ifndef ZERORING_RELACY_MODE
 #include <condition_variable>
 #include <mutex>
+#endif
 
 namespace zeroring {
 
@@ -15,6 +18,20 @@ namespace zeroring {
  */
 class LiteNotifier {
  public:
+#ifdef ZERORING_RELACY_MODE
+  template <typename Predicate>
+  void wait(Predicate pred) {
+    (void)pred;
+  }
+
+  template <typename Timeout, typename Predicate>
+  bool wait_for(const Timeout&, Predicate pred) {
+    return pred();
+  }
+
+  void notify_all() {}
+
+#else
   template <typename Predicate>
   void wait(Predicate pred) {
     WaitImpl(pred, [&](std::unique_lock<std::mutex>& lk) { cv_.wait(lk, pred); });
@@ -52,6 +69,7 @@ class LiteNotifier {
   std::atomic<int> waiters_{0};
   std::mutex mutex_;
   std::condition_variable cv_;
+#endif
 };
 
 }  // namespace zeroring

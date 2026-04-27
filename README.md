@@ -141,6 +141,29 @@ ctest --output-on-failure
 
 Example binaries are generated in `build/examples/`, including `spsc_example`, `mpmc_example`, `mpmc_slot_example`, and `mpmc_varslot_example`.
 
+## Running Relacy Model Checks (Optional)
+
+`zeroring` ships an optional Relacy model-check target to sanity-check core lock-free queue invariants under bounded schedule exploration.
+
+```bash
+cmake -S . -B build_relacy \
+  -DZERORING_BUILD_TESTS=ON \
+  -DZERORING_BUILD_RELACY=ON
+cmake --build build_relacy -j4
+ctest --test-dir build_relacy -R zeroring_relacy_models_smoke --output-on-failure
+ctest --test-dir build_relacy -R zeroring_relacy_models_strict --output-on-failure
+```
+
+`zeroring_relacy_models_smoke` is optimized for quick local checks.
+`zeroring_relacy_models_strict` runs higher iteration/depth bounds for deeper exploration.
+
+If `ZERORING_RELACY_PATH` is not provided (or invalid), CMake will auto-fetch Relacy via `FetchContent`.
+You can override the fetch source with `ZERORING_RELACY_GIT_REPOSITORY` and `ZERORING_RELACY_GIT_TAG`.
+
+The Relacy harness source is `relacy/relacy_queue_models.cpp`.
+
+On macOS arm64, CMake applies a compatibility patch to Relacy's `relacy/platform.hpp` by default (`ZERORING_RELACY_PATCH_MACOS_ARM64_UCONTEXT=ON`) so `zeroring_relacy_models` can run locally.
+
 ## Running Benchmarks
 
 ```bash

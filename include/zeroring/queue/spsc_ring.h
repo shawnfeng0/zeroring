@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -121,13 +122,13 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
   [[maybe_unused]] uint8_t pad0[64]{};  // Using cache line filling technology can improve performance by 15%
 
   // for reader thread
-  std::atomic_uint32_t out_;
+  std::atomic<uint32_t> out_;
 
   [[maybe_unused]] uint8_t pad1[64]{};
 
   // for writer thread
-  std::atomic_uint32_t in_;
-  std::atomic_uint32_t last_;
+  std::atomic<uint32_t> in_;
+  std::atomic<uint32_t> last_;
 
   [[maybe_unused]] uint8_t pad2[64]{};
   LiteNotifier prod_notifier_;
@@ -264,7 +265,7 @@ class Consumer {
     const auto out = ring_->out_.load(std::memory_order_relaxed);
 
     if (out == in) {
-      return DataPacket<T>{out};
+      return DataPacket<T>{static_cast<uint32_t>(out)};
     }
 
     const auto cur_in = in & ring_->mask();
@@ -272,21 +273,21 @@ class Consumer {
 
     // read and write are still in the same block
     if (cur_out < cur_in) {
-      return DataPacket<T>{in, queue::Packet<T>(in - out, &ring_->data_[cur_out])};
+      return DataPacket<T>{static_cast<uint32_t>(in), queue::Packet<T>(in - out, &ring_->data_[cur_out])};
     }
 
     // read and write are in different blocks, read the current remaining data
     if (out != last) {
       queue::Packet<T> group0{last - out, &ring_->data_[cur_out]};
       queue::Packet<T> group1{cur_in, cur_in != 0 ? &ring_->data_[0] : nullptr};
-      return DataPacket<T>{in, group0, group1};
+      return DataPacket<T>{static_cast<uint32_t>(in), group0, group1};
     }
 
     if (cur_in == 0) {
-      return DataPacket<T>{in};
+      return DataPacket<T>{static_cast<uint32_t>(in)};
     }
 
-    return DataPacket<T>{in, queue::Packet<T>{cur_in, &ring_->data_[0]}};
+    return DataPacket<T>{static_cast<uint32_t>(in), queue::Packet<T>{cur_in, &ring_->data_[0]}};
   }
 
   void Release(const DataPacket<T>& data) {
