@@ -179,28 +179,29 @@ TEST(MpmcSlotRingTest, discard_packet_releases_slot) {
   ASSERT_TRUE(saw_payload);
 }
 
-TEST(MpmcSlotRingTest, mpmc_4x4) {
-  const auto queue = SlotMq::Create(1024);
-  constexpr uint32_t kProducerCount = 4;
-  constexpr uint32_t kConsumerCount = 4;
-  constexpr uint32_t kMessagesPerProducer = 2000;
+static void slot_mpmc_stress_test(uint32_t producer_count,
+                                  uint32_t consumer_count,
+                                  uint32_t messages_per_producer,
+                                  size_t queue_capacity) {
+  const auto queue = SlotMq::Create(queue_capacity);
 
   std::atomic<uint32_t> produced{0};
   std::atomic<uint32_t> consumed{0};
   std::vector<std::thread> producers;
   std::vector<std::thread> consumers;
-  producers.reserve(kProducerCount);
-  consumers.reserve(kConsumerCount);
+  producers.reserve(producer_count);
+  consumers.reserve(consumer_count);
 
-  for (uint32_t i = 0; i < kConsumerCount; ++i) {
+  for (uint32_t i = 0; i < consumer_count; ++i) {
     consumers.emplace_back([&] {
       SlotMq::Consumer consumer(queue);
-      while (consumed.load(std::memory_order_acquire) < kProducerCount * kMessagesPerProducer) {
+      const auto total_target = producer_count * messages_per_producer;
+      while (consumed.load(std::memory_order_acquire) < total_target) {
         auto batch = consumer.ReadOrWait(std::chrono::milliseconds(50), [&] {
-          return produced.load(std::memory_order_acquire) == kProducerCount * kMessagesPerProducer;
+          return produced.load(std::memory_order_acquire) == total_target;
         });
         if (!batch) {
-          if (produced.load(std::memory_order_acquire) == kProducerCount * kMessagesPerProducer) {
+          if (produced.load(std::memory_order_acquire) == total_target) {
             break;
           }
           continue;
@@ -214,13 +215,13 @@ TEST(MpmcSlotRingTest, mpmc_4x4) {
     });
   }
 
-  for (uint32_t producer_id = 0; producer_id < kProducerCount; ++producer_id) {
+  for (uint32_t producer_id = 0; producer_id < producer_count; ++producer_id) {
     producers.emplace_back([&, producer_id] {
       SlotMq::Producer producer(queue);
-      for (uint32_t i = 0; i < kMessagesPerProducer; ++i) {
+      for (uint32_t i = 0; i < messages_per_producer; ++i) {
         auto reservation = producer.ReserveOrWait(1);
         ASSERT_TRUE(reservation);
-        reservation.data[0] = producer_id * kMessagesPerProducer + i;
+        reservation.data[0] = producer_id * messages_per_producer + i;
         producer.Commit(reservation, 1);
         produced.fetch_add(1, std::memory_order_release);
       }
@@ -232,6 +233,10 @@ TEST(MpmcSlotRingTest, mpmc_4x4) {
   queue->Notify();
   for (auto &consumer : consumers) consumer.join();
 
-  ASSERT_EQ(consumed.load(std::memory_order_relaxed), kProducerCount * kMessagesPerProducer);
+  ASSERT_EQ(consumed.load(std::memory_order_relaxed), producer_count * messages_per_producer);
 }
+
+TEST(MpmcSlotRingTest, mpmc_4x4) { slot_mpmc_stress_test(4, 4, 2000, 1024); }
+
+TEST(MpmcSlotRingTest, mpmc_8x8) { slot_mpmc_stress_test(8, 8, 1000, 4096); }
 

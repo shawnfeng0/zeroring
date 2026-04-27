@@ -108,25 +108,25 @@ TEST(MpmcVarSlotRingTest, wrap_off_returns_tail_contiguous_only) {
   consumer.Release(batch1);
 }
 
-TEST(MpmcVarSlotRingTest, mpmc_2x2_variable_packets) {
-  const auto queue = VarSlotMq::CreateWithLayout(1024, 4096);
-
-  constexpr uint32_t kProducerCount = 2;
-  constexpr uint32_t kConsumerCount = 2;
-  constexpr uint32_t kReservationsPerProducer = 1000;
+static void varslot_mpmc_stress_test(uint32_t producer_count,
+                                     uint32_t consumer_count,
+                                     uint32_t reservations_per_producer,
+                                     uint32_t metadata_slots,
+                                     uint32_t payload_slots) {
+  const auto queue = VarSlotMq::CreateWithLayout(metadata_slots, payload_slots);
 
   std::atomic<uint32_t> produced_payload_count{0};
   std::atomic<uint32_t> consumed_payload_count{0};
   std::vector<std::thread> producers;
   std::vector<std::thread> consumers;
 
-  producers.reserve(kProducerCount);
-  consumers.reserve(kConsumerCount);
+  producers.reserve(producer_count);
+  consumers.reserve(consumer_count);
 
-  for (uint32_t i = 0; i < kConsumerCount; ++i) {
+  for (uint32_t i = 0; i < consumer_count; ++i) {
     consumers.emplace_back([&] {
       VarSlotMq::Consumer consumer(queue);
-      const auto target = kProducerCount * kReservationsPerProducer * 2;
+      const auto target = producer_count * reservations_per_producer * 2;
       while (consumed_payload_count.load(std::memory_order_acquire) < target) {
         auto batch = consumer.ReadOrWait(std::chrono::milliseconds(20), [&] {
           return produced_payload_count.load(std::memory_order_acquire) == target;
@@ -144,10 +144,10 @@ TEST(MpmcVarSlotRingTest, mpmc_2x2_variable_packets) {
     });
   }
 
-  for (uint32_t producer_id = 0; producer_id < kProducerCount; ++producer_id) {
+  for (uint32_t producer_id = 0; producer_id < producer_count; ++producer_id) {
     producers.emplace_back([&, producer_id] {
       VarSlotMq::Producer producer(queue);
-      for (uint32_t i = 0; i < kReservationsPerProducer; ++i) {
+      for (uint32_t i = 0; i < reservations_per_producer; ++i) {
         auto reservation = producer.ReserveOrWait(2);
         ASSERT_TRUE(reservation);
         reservation.data[0] = producer_id;
@@ -167,6 +167,14 @@ TEST(MpmcVarSlotRingTest, mpmc_2x2_variable_packets) {
     consumer.join();
   }
 
-  ASSERT_EQ(consumed_payload_count.load(std::memory_order_relaxed), kProducerCount * kReservationsPerProducer * 2);
+  ASSERT_EQ(consumed_payload_count.load(std::memory_order_relaxed), producer_count * reservations_per_producer * 2);
+}
+
+TEST(MpmcVarSlotRingTest, mpmc_2x2_variable_packets) {
+  varslot_mpmc_stress_test(2, 2, 1000, 1024, 4096);
+}
+
+TEST(MpmcVarSlotRingTest, mpmc_8x8_variable_packets) {
+  varslot_mpmc_stress_test(8, 8, 600, 4096, 16384);
 }
 

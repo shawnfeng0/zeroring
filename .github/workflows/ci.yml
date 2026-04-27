@@ -41,6 +41,10 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
 
+      - name: "Gate: required 8x8 MPMC scenarios"
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -R "mpmc_8x8|mpmc_8x8_variable_packets"
+
       - name: Test
         run: ctest --test-dir build --output-on-failure --parallel
 
@@ -68,6 +72,13 @@ jobs:
 
       - name: Build
         run: cmake --build build --parallel
+
+      - name: "Gate: required 8x8 MPMC scenarios"
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -R "mpmc_8x8|mpmc_8x8_variable_packets"
 
       - name: Test
         env:
@@ -139,6 +150,12 @@ jobs:
 
       - name: Build
         run: cmake --build build --parallel
+
+      - name: "Gate: required 8x8 MPMC scenarios"
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -R "mpmc_8x8|mpmc_8x8_variable_packets"
 
       - name: Test
         env:

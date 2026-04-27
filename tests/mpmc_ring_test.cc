@@ -333,5 +333,6 @@ TEST(MpmcRingTest, spmc_2_consumers) { mpmc_stress_test(8192, 1, 5000, 2); }
 TEST(MpmcRingTest, spmc_4_consumers) { mpmc_stress_test(16384, 1, 5000, 4); }
 TEST(MpmcRingTest, mpmc_2x2) { mpmc_stress_test(8192, 2, 5000, 2); }
 TEST(MpmcRingTest, mpmc_4x4) { mpmc_stress_test(16384, 4, 2000, 4); }
+TEST(MpmcRingTest, mpmc_8x8) { mpmc_stress_test(32768, 8, 1000, 8); }
 TEST(MpmcRingTest, mpmc_heavy_contention) { mpmc_stress_test(4096, 8, 1000, 4); }
 TEST(MpmcRingTest, small_buffer_mpmc) { mpmc_stress_test(128, 2, 2000, 2); }
