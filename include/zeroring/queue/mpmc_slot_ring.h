@@ -362,6 +362,7 @@ class SlotProducer {
   void Commit(SlotReservation<T> &reservation, const size_t real_size) {
     if (!reservation) return;
     assert(real_size <= reservation.capacity);
+    const auto published_sequence = reservation.sequence;
 
     // Publish wrap padding as empty packets so consumers can advance tail through the discarded tail region.
     for (size_t i = 0; i < reservation.pad; ++i) {
@@ -385,7 +386,7 @@ class SlotProducer {
       }
     }
 
-    if (ring_->enable_notify_) {
+    if (ring_->enable_notify_ && ring_->tail_.load(std::memory_order_acquire) == published_sequence) {
       ring_->prod_notifier_.notify_all();
     }
     reservation = {};

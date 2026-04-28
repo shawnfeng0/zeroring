@@ -432,6 +432,7 @@ class VarSlotProducer {
       return;
     }
     assert(real_size <= reservation.capacity);
+    const auto published_sequence = reservation.sequence;
 
     auto &meta = ring_->meta_for(reservation.sequence);
     meta.payload_offset = reservation.payload_offset;
@@ -441,7 +442,7 @@ class VarSlotProducer {
     meta.released.store(0, std::memory_order_relaxed);
     meta.turn.store(ring_->meta_turn(reservation.sequence) * 4 + 2, std::memory_order_release); // Mark PUBLISHED
 
-    if (ring_->enable_notify_) {
+    if (ring_->enable_notify_ && ring_->cons_seq_.load(std::memory_order_acquire) == published_sequence) {
       ring_->prod_notifier_.notify_all();
     }
 
