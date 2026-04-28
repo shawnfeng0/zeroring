@@ -66,3 +66,26 @@ This run compares `VarSlotMq` (shared arena + variable-size packet reservation) 
 ./build/bench/varslot_compare --messages=120000 --csv=bench/results/varslot_compare.csv
 ```
 
+## Focused notify optimization comparison
+
+When changing queue wakeup policy, the full matrix can be noisy. This helper script repeatedly runs two
+`zeroring_bench` binaries and reports averaged results only for:
+
+- queues: `mpmc_slot`, `mpmc_varslot`
+- payloads: `16`, `64`, `256`
+- thread configs: `4x4`, `8x8`, `16x16`
+
+Example:
+
+```bash
+python3 bench/compare_notify_focus.py \
+  --before-bin=/tmp/zeroring_perf_head/build/bench/zeroring_bench \
+  --after-bin=./build/bench/zeroring_bench \
+  --messages=50000 \
+  --sample-stride=50000 \
+  --repetitions=3 \
+  --csv=bench/results/notify_focus_compare.csv
+```
+
+This is intended for before/after comparisons of wakeup and wait-strategy changes without modifying the main benchmark executable.
+
