@@ -6,6 +6,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 
 namespace zeroring {
 namespace queue {
@@ -36,7 +38,8 @@ static inline constexpr bool is_power_of_2(T x) {
 
 template <typename T>
 static inline auto RoundPowOfTwo(T n) -> decltype(n) {
-  uint64_t value = n;
+  using UnsignedT = std::make_unsigned_t<T>;
+  UnsignedT value = static_cast<UnsignedT>(n);
 
   // Fill 1
   value |= value >> 1U;
@@ -44,14 +47,16 @@ static inline auto RoundPowOfTwo(T n) -> decltype(n) {
   value |= value >> 4U;
   value |= value >> 8U;
   value |= value >> 16U;
-  value |= value >> 32U;
+  if constexpr (std::numeric_limits<UnsignedT>::digits > 32) {
+    value |= value >> 32U;
+  }
 
   // Unable to round-up, take the value of round-down
-  if (decltype(n)(value + 1) == 0) {
+  if (static_cast<UnsignedT>(value + 1) == 0) {
     value >>= 1U;
   }
 
-  return value + 1;
+  return static_cast<T>(value + 1);
 }
 
 static inline auto RoundUpPowOfTwo(uint32_t n) -> decltype(n) {

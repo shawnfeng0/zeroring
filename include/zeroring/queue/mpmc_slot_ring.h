@@ -82,7 +82,7 @@ template <typename T>
 struct SlotReservation {
   T *data{nullptr};
   size_t capacity{0};
-  uint64_t sequence{0};
+  uint32_t sequence{0};
   size_t pad{0};
 
   explicit operator bool() const noexcept { return data != nullptr; }
@@ -93,7 +93,7 @@ class SlotDataPacket {
   friend class SlotConsumer<T>;
 
  public:
-  explicit SlotDataPacket(SlotMq<T> *ring = nullptr, const uint64_t sequence = 0, const size_t count = 0)
+  explicit SlotDataPacket(SlotMq<T> *ring = nullptr, const uint32_t sequence = 0, const size_t count = 0)
       : ring_(ring), sequence_(sequence), count_(count), releasable_(count > 0) {}
 
   explicit operator bool() const noexcept { return releasable_; }
@@ -111,7 +111,7 @@ class SlotDataPacket {
 
  private:
   SlotMq<T> *ring_{nullptr};
-  uint64_t sequence_{0};
+  uint32_t sequence_{0};
   size_t count_{0};
   size_t current_{0};
   bool releasable_{false};
@@ -132,7 +132,7 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
   };
 
   struct SlotMeta {
-    std::atomic<uint64_t> turn{0};
+    std::atomic<uint32_t> turn{0};
     uint32_t count{0};
   };
 
@@ -149,7 +149,11 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
         head_(0),
         tail_(0),
         enable_notify_(p.enable_notify),
-        enable_wrap_(p.enable_wrap) {}
+        enable_wrap_(p.enable_wrap) {
+    for (size_t i = 0; i < capacity_; ++i) {
+      meta_[i].turn.store(turn(static_cast<uint32_t>(i)), std::memory_order_relaxed);
+    }
+  }
 
   ~SlotMq() {
     delete[] meta_;
@@ -186,7 +190,7 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
   }
 
  private:
-  static uint32_t log2_capacity(uint64_t capacity) {
+  static uint32_t log2_capacity(uint32_t capacity) {
     uint32_t shift = 0;
     while (capacity > 1) {
       capacity >>= 1;
@@ -195,17 +199,17 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
     return shift;
   }
 
-  size_t idx(const uint64_t sequence) const { return static_cast<size_t>(sequence) & mask_; }
-  uint64_t turn(const uint64_t sequence) const { return sequence >> shift_; }
+  size_t idx(const uint32_t sequence) const { return static_cast<size_t>(sequence) & mask_; }
+  uint32_t turn(const uint32_t sequence) const { return sequence << 1; }
 
-  const uint64_t capacity_;
+  const uint32_t capacity_;
   const size_t mask_;
   const uint32_t shift_;
   const size_t payload_per_slot_;
   SlotMeta *meta_;
   T *data_;
-  alignas(slot_detail::kCacheLineSize) std::atomic<uint64_t> head_;
-  alignas(slot_detail::kCacheLineSize) std::atomic<uint64_t> tail_;
+  alignas(slot_detail::kCacheLineSize) std::atomic<uint32_t> head_;
+  alignas(slot_detail::kCacheLineSize) std::atomic<uint32_t> tail_;
   LiteNotifier prod_notifier_;
   LiteNotifier cons_notifier_;
   const bool enable_notify_;
@@ -255,7 +259,7 @@ class SlotProducer {
       const auto sequence = ring_->head_.fetch_add(1, std::memory_order_relaxed);
       auto &meta = ring_->meta_[ring_->idx(sequence)];
       auto &data = ring_->data_[ring_->idx(sequence)];
-      const auto expected_turn = ring_->turn(sequence) * 2;
+      const auto expected_turn = ring_->turn(sequence);
       slot_detail::Backoff backoff;
       while (meta.turn.load(std::memory_order_acquire) != expected_turn) {
         backoff();
@@ -290,11 +294,11 @@ class SlotProducer {
     auto head = ring_->head_.load(std::memory_order_acquire);
     slot_detail::Backoff backoff;
 
-    auto are_slots_ready = [&](uint64_t begin, size_t slots) {
+    auto are_slots_ready = [&](uint32_t begin, size_t slots) {
       for (size_t i = 0; i < slots; ++i) {
         const auto sequence = begin + i;
         auto &slot_meta = ring_->meta_[ring_->idx(sequence)];
-        const auto expected = ring_->turn(sequence) * 2;
+        const auto expected = ring_->turn(sequence);
         if (slot_meta.turn.load(std::memory_order_acquire) != expected) {
           return false;
         }
@@ -351,7 +355,7 @@ class SlotProducer {
       auto &meta = ring_->meta_[ring_->idx(reservation.sequence + i)];
       const auto turn = ring_->turn(reservation.sequence + i);
       meta.count = 0;
-      meta.turn.store(turn * 2 + 1, std::memory_order_release);
+      meta.turn.store(turn + 1, std::memory_order_release);
     }
 
     const auto payload_base = reservation.sequence + reservation.pad;
@@ -361,10 +365,10 @@ class SlotProducer {
       const auto turn = ring_->turn(payload_base + i);
       if (i < real_size) {
         meta.count = 1;
-        meta.turn.store(turn * 2 + 1, std::memory_order_release);
+        meta.turn.store(turn + 1, std::memory_order_release);
       } else {
         meta.count = 0;
-        meta.turn.store(turn * 2 + 1, std::memory_order_release);
+        meta.turn.store(turn + 1, std::memory_order_release);
       }
     }
 
@@ -384,7 +388,7 @@ class SlotProducer {
 
  private:
   std::shared_ptr<SlotMq<T>> ring_;
-  uint64_t last_reserved_sequence_{0};
+  uint32_t last_reserved_sequence_{0};
 };
 
 template <typename T>
@@ -459,7 +463,7 @@ class SlotConsumer {
     slot_detail::Backoff backoff;
     for (;;) {
       auto &meta = ring_->meta_[ring_->idx(tail)];
-      const auto expected_turn = ring_->turn(tail) * 2 + 1;
+      const auto expected_turn = ring_->turn(tail) + 1;
 
       // Prevent False Sharing: load head to check if we can read safely beforehand
       auto head = ring_->head_.load(std::memory_order_acquire);
@@ -483,7 +487,7 @@ class SlotConsumer {
             while (additional < max_additional) {
               const auto sequence = claim_end + additional;
               auto &next_meta = ring_->meta_[ring_->idx(sequence)];
-              const auto next_turn = ring_->turn(sequence) * 2 + 1;
+              const auto next_turn = ring_->turn(sequence) + 1;
               if (next_meta.turn.load(std::memory_order_acquire) != next_turn) {
                 break;
               }
@@ -521,7 +525,7 @@ class SlotConsumer {
     if (!packet.releasable_) return;
     for (size_t i = 0; i < packet.count_; ++i) {
       auto &meta = ring_->meta_[ring_->idx(packet.sequence_ + i)];
-      meta.turn.store(ring_->turn(packet.sequence_ + i) * 2 + 2, std::memory_order_release);
+      meta.turn.store(ring_->turn(packet.sequence_ + i + ring_->capacity_) + 0, std::memory_order_release);
     }
     if (ring_->enable_notify_) {
       ring_->cons_notifier_.notify_all();

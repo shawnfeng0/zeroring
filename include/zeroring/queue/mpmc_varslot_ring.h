@@ -74,7 +74,7 @@ template <typename T>
 struct VarSlotReservation {
   T *data{nullptr};
   size_t capacity{0};
-  uint64_t sequence{0};
+  uint32_t sequence{0};
   uint32_t payload_offset{0};
   uint32_t pad{0};
   uint32_t claimed{0};
@@ -87,7 +87,7 @@ class VarSlotDataPacket {
   friend class VarSlotConsumer<T>;
 
  public:
-  explicit VarSlotDataPacket(VarSlotMq<T> *ring = nullptr, const uint64_t sequence = 0, const size_t count = 0)
+  explicit VarSlotDataPacket(VarSlotMq<T> *ring = nullptr, const uint32_t sequence = 0, const size_t count = 0)
       : ring_(ring), sequence_(sequence), count_(count), releasable_(count > 0) {}
 
   explicit operator bool() const noexcept { return releasable_; }
@@ -96,7 +96,7 @@ class VarSlotDataPacket {
 
  private:
   VarSlotMq<T> *ring_{nullptr};
-  uint64_t sequence_{0};
+  uint32_t sequence_{0};
   size_t count_{0};
   size_t current_{0};
   bool releasable_{false};
@@ -115,7 +115,7 @@ class VarSlotMq : public std::enable_shared_from_this<VarSlotMq<T>> {
   };
 
   struct SlotMeta {
-    std::atomic<uint64_t> turn{0};
+    std::atomic<uint32_t> turn{0};
     uint32_t payload_offset{0};
     uint32_t size{0};
     uint32_t pad{0};
@@ -159,6 +159,7 @@ class VarSlotMq : public std::enable_shared_from_this<VarSlotMq<T>> {
     }
     for (size_t i = 0; i < meta_capacity_; ++i) {
       new (&meta_[i]) SlotMeta();
+      meta_[i].turn.store(0, std::memory_order_relaxed);
     }
   }
 
@@ -203,7 +204,7 @@ class VarSlotMq : public std::enable_shared_from_this<VarSlotMq<T>> {
     return (value + alignment - 1) & ~(alignment - 1);
   }
 
-  static uint32_t log2_capacity(uint64_t capacity) {
+  static uint32_t log2_capacity(uint32_t capacity) {
     uint32_t shift = 0;
     while (capacity > 1) {
       capacity >>= 1;
@@ -212,18 +213,18 @@ class VarSlotMq : public std::enable_shared_from_this<VarSlotMq<T>> {
     return shift;
   }
 
-  size_t payload_idx(uint64_t sequence) const { return static_cast<size_t>(sequence) & payload_mask_; }
-  size_t meta_slot_idx(uint64_t sequence) const {
+  size_t payload_idx(uint32_t sequence) const { return static_cast<size_t>(sequence) & payload_mask_; }
+  size_t meta_slot_idx(uint32_t sequence) const {
     const size_t raw = static_cast<size_t>(sequence) & meta_mask_;
     return (meta_capacity_ - 1) - raw;
   }
-  uint64_t meta_turn(uint64_t sequence) const { return sequence >> meta_shift_; }
+  uint32_t meta_turn(uint32_t sequence) const { return sequence >> meta_shift_; }
 
-  SlotMeta &meta_for(uint64_t sequence) { return meta_[meta_slot_idx(sequence)]; }
-  const SlotMeta &meta_for(uint64_t sequence) const { return meta_[meta_slot_idx(sequence)]; }
+  SlotMeta &meta_for(uint32_t sequence) { return meta_[meta_slot_idx(sequence)]; }
+  const SlotMeta &meta_for(uint32_t sequence) const { return meta_[meta_slot_idx(sequence)]; }
 
-  const uint64_t meta_capacity_;
-  const uint64_t payload_capacity_;
+  const uint32_t meta_capacity_;
+  const uint32_t payload_capacity_;
   const size_t meta_mask_;
   const size_t payload_mask_;
   const uint32_t meta_shift_;
@@ -232,11 +233,11 @@ class VarSlotMq : public std::enable_shared_from_this<VarSlotMq<T>> {
   T *payload_;
   void *arena_;
 
-  alignas(varslot_detail::kCacheLineSize) std::atomic<uint64_t> prod_seq_;
-  alignas(varslot_detail::kCacheLineSize) std::atomic<uint64_t> cons_seq_;
-  alignas(varslot_detail::kCacheLineSize) std::atomic<uint64_t> release_seq_;
-  alignas(varslot_detail::kCacheLineSize) std::atomic<uint64_t> payload_head_;
-  alignas(varslot_detail::kCacheLineSize) std::atomic<uint64_t> payload_tail_;
+  alignas(varslot_detail::kCacheLineSize) std::atomic<uint32_t> prod_seq_;
+  alignas(varslot_detail::kCacheLineSize) std::atomic<uint32_t> cons_seq_;
+  alignas(varslot_detail::kCacheLineSize) std::atomic<uint32_t> release_seq_;
+  alignas(varslot_detail::kCacheLineSize) std::atomic<uint32_t> payload_head_;
+  alignas(varslot_detail::kCacheLineSize) std::atomic<uint32_t> payload_tail_;
 
   LiteNotifier prod_notifier_;
   LiteNotifier cons_notifier_;
@@ -322,7 +323,7 @@ class VarSlotProducer {
       return {};
     }
 
-    uint64_t sequence;
+    uint32_t sequence;
     for (;;) {
       sequence = ring_->prod_seq_.load(std::memory_order_acquire);
       auto &meta = ring_->meta_for(sequence);
@@ -366,9 +367,9 @@ class VarSlotProducer {
       const auto offset = static_cast<uint32_t>(ring_->payload_idx(payload_head));
       const auto to_end = ring_->payload_capacity_ - offset;
 
-      uint64_t new_payload_head = payload_head;
+      uint32_t new_payload_head = payload_head;
       if (size <= to_end) {
-        actual = static_cast<uint32_t>(std::min<uint64_t>(size, free_space));
+        actual = static_cast<uint32_t>(std::min<uint32_t>(size, free_space));
         if (actual == 0) {
            varslot_detail::CpuRelax();
            continue;
@@ -388,7 +389,7 @@ class VarSlotProducer {
         claimed = static_cast<uint32_t>(claim);
         new_payload_head = payload_head + claim;
       } else {
-        actual = static_cast<uint32_t>(std::min<uint64_t>(size, std::min<uint64_t>(to_end, free_space)));
+        actual = static_cast<uint32_t>(std::min<uint32_t>(size, std::min<uint32_t>(to_end, free_space)));
         if (actual == 0) {
            varslot_detail::CpuRelax();
            continue;
@@ -559,7 +560,7 @@ class VarSlotConsumer {
 
       ring->payload_tail_.fetch_add(meta.claimed, std::memory_order_release);
       meta.released.store(0, std::memory_order_relaxed);
-      meta.turn.store((ring->meta_turn(sequence) + 1) * 4 + 0, std::memory_order_release);
+      meta.turn.store(ring->meta_turn(sequence + ring->meta_capacity_) * 4 + 0, std::memory_order_release);
     }
   }
 

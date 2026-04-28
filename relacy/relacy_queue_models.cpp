@@ -1,6 +1,5 @@
 #include "relacy/relacy_std.hpp"
 
-#include "zeroring/queue/mpmc_ring.h"
 #include "zeroring/queue/mpmc_slot_ring.h"
 #include "zeroring/queue/mpmc_varslot_ring.h"
 #include "zeroring/queue/spsc_ring.h"
@@ -103,132 +102,6 @@ struct SpscPacketIntegrityTest : rl::test_suite<SpscPacketIntegrityTest, 2> {
 	if (mask != 0) {
 	  RL_ASSERT(produced_ok.load(std::memory_order_acquire) == 1);
 	}
-  }
-};
-
-struct MpmcDistinctValuesTest : rl::test_suite<MpmcDistinctValuesTest, 3> {
-  std::shared_ptr<zeroring::mpmc::Mq<uint32_t>> q;
-  std::atomic<uint32_t> produced_mask;
-  std::atomic<uint32_t> consumed_mask;
-  std::atomic<uint32_t> bad_observation;
-
-  void before() {
-	q = zeroring::mpmc::Mq<uint32_t>::Create(32);
-	produced_mask.store(0, std::memory_order_relaxed);
-	consumed_mask.store(0, std::memory_order_relaxed);
-	bad_observation.store(0, std::memory_order_relaxed);
-  }
-
-  void thread(unsigned thread_index) {
-	if (thread_index < 2) {
-	  const uint32_t value = thread_index == 0 ? 0xB1u : 0xB2u;
-	  const uint32_t bit = thread_index == 0 ? 0x1u : 0x2u;
-	  zeroring::mpmc::Mq<uint32_t>::Producer prod(q);
-	  const bool ok = ReserveCommitBounded<zeroring::mpmc::Mq<uint32_t>::Producer,
-										   zeroring::mpmc::Mq<uint32_t>::Reservation>(
-		  prod, 1, 1, [&](auto& r) { r.data[0] = value; });
-	  if (ok) produced_mask.fetch_or(bit, std::memory_order_release);
-	  return;
-	}
-
-	zeroring::mpmc::Mq<uint32_t>::Consumer cons(q);
-	for (int attempt = 0; attempt < 6; ++attempt) {
-	  auto data = cons.Read();
-	  if (!data) {
-		std::this_thread::yield();
-		continue;
-	  }
-
-	  uint32_t local_mask = 0;
-	  while (auto pkt = data.next()) {
-		for (size_t i = 0; i < pkt.size; ++i) {
-		  const uint32_t v = pkt.data[i];
-		  if (v == 0xB1u) {
-			local_mask |= 0x1u;
-		  } else if (v == 0xB2u) {
-			local_mask |= 0x2u;
-		  } else {
-			bad_observation.store(1, std::memory_order_relaxed);
-		  }
-		}
-	  }
-	  consumed_mask.store(consumed_mask.load(std::memory_order_relaxed) | local_mask, std::memory_order_relaxed);
-	  cons.Release(data);
-	  return;
-	}
-  }
-
-  void after() {
-	RL_ASSERT(bad_observation.load(std::memory_order_relaxed) == 0);
-	const auto p = produced_mask.load(std::memory_order_acquire);
-	const auto c = consumed_mask.load(std::memory_order_relaxed);
-	RL_ASSERT((p & ~0x3u) == 0);
-	RL_ASSERT((c & ~0x3u) == 0);
-	// consumed values must be a strict subset of produced values:
-	// a buggy queue that fabricates data would be caught here.
-	RL_ASSERT((c & ~p) == 0);
-  }
-};
-
-// MpmcMCTest: 1 producer + 2 consumers — concurrent consumer race scenario.
-// Two consumers concurrently call Read(), racing on descriptor_state_.head CAS.
-// Verifies that at most one consumer claims each message and no fabrication occurs.
-struct MpmcMCTest : rl::test_suite<MpmcMCTest, 3> {
-  std::shared_ptr<zeroring::mpmc::Mq<uint32_t>> q;
-  std::atomic<uint32_t> produced_ok;
-  std::atomic<uint32_t> consumed_mask;
-  std::atomic<uint32_t> bad_observation;
-
-  void before() {
-	q = zeroring::mpmc::Mq<uint32_t>::Create(32);
-	produced_ok.store(0, std::memory_order_relaxed);
-	consumed_mask.store(0, std::memory_order_relaxed);
-	bad_observation.store(0, std::memory_order_relaxed);
-  }
-
-  void thread(unsigned thread_index) {
-	if (thread_index == 0) {
-	  zeroring::mpmc::Mq<uint32_t>::Producer prod(q);
-	  const bool ok = ReserveCommitBounded<zeroring::mpmc::Mq<uint32_t>::Producer,
-										   zeroring::mpmc::Mq<uint32_t>::Reservation>(
-		  prod, 1, 1, [](auto& r) { r.data[0] = 0xF1u; });
-	  if (ok) produced_ok.store(1, std::memory_order_release);
-	  return;
-	}
-
-	// Consumers 1 and 2 race to Read(); at most one will claim the descriptor.
-	zeroring::mpmc::Mq<uint32_t>::Consumer cons(q);
-	for (int attempt = 0; attempt < 6; ++attempt) {
-	  auto data = cons.Read();
-	  if (!data) {
-		std::this_thread::yield();
-		continue;
-	  }
-
-	  uint32_t local_mask = 0;
-	  while (auto pkt = data.next()) {
-		for (size_t i = 0; i < pkt.size; ++i) {
-		  const uint32_t v = pkt.data[i];
-		  if (v == 0xF1u) {
-			local_mask |= 0x1u;
-		  } else {
-			bad_observation.store(1, std::memory_order_relaxed);
-		  }
-		}
-	  }
-	  consumed_mask.fetch_or(local_mask, std::memory_order_release);
-	  cons.Release(data);
-	  return;
-	}
-  }
-
-  void after() {
-	RL_ASSERT(bad_observation.load(std::memory_order_relaxed) == 0);
-	const auto p = produced_ok.load(std::memory_order_acquire);
-	const auto c = consumed_mask.load(std::memory_order_acquire);
-	RL_ASSERT((c & ~0x1u) == 0);
-	// consumed must be a subset of what was actually produced
-	if (c) RL_ASSERT(p == 1);
   }
 };
 
@@ -822,10 +695,6 @@ int main(int argc, char** argv) {
 	ok = ok && RunModel<SpscPacketIntegrityTest>(cfg);
 	ok = ok && RunModel<SlotSingleMessageTest>(cfg);
 	ok = ok && RunModel<VarSlotSinglePacketTest>(cfg);
-	// Multi-producer / single-consumer
-	ok = ok && RunModel<MpmcDistinctValuesTest>(cfg);
-	// Full MPMC: 2 producers + 2 consumers (concurrent Read/Release)
-	ok = ok && RunModel<MpmcMCTest>(cfg);
 	ok = ok && RunModel<SlotMqMCTest>(cfg);
 	ok = ok && RunModel<VarSlotMqMCTest>(cfg);
   }

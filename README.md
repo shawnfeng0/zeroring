@@ -1,6 +1,6 @@
 # zeroring
 
-`zeroring` is a high-performance, lock-free queue library written in C++17. It provides SPSC and MPMC queues for inter-thread communication.
+`zeroring` is a high-performance, lock-free queue library written in C++17. It provides SPSC and specialized MPMC queues for inter-thread communication.
 
 ## Features
 
@@ -8,7 +8,6 @@
 - **Lock-free**: High performance with minimal contention.
 - **Multiple queue families**:
   - `zeroring::spsc::Mq<T>` for single-producer single-consumer workloads.
-  - `zeroring::mpmc::Mq<T>` for multi-producer multi-consumer workloads.
   - `zeroring::mpmc::SlotMq<T>` for fixed-slot, single-element messages in multi-producer multi-consumer workloads.
   - `zeroring::mpmc::VarSlotMq<T>` for variable-size payload reservations backed by one shared memory arena.
   - Queue families expose the same producer / consumer API: `Reserve*` (returns reservation handle), `Commit`, `Read*`, `Release`, `Flush`.
@@ -99,11 +98,10 @@ int main() {
 }
 ```
 
-The same calling pattern works for `MPMC`; in user code you usually only need to change the queue type alias:
+The same calling pattern works for the MPMC queue families; in user code you usually only need to change the queue type alias:
 
 ```cpp
 using Queue = zeroring::spsc::Mq<Message>;
-// using Queue = zeroring::mpmc::Mq<Message>;
 // using Queue = zeroring::mpmc::SlotMq<Message>;  // best for one-message-per-reservation workloads
 // using Queue = zeroring::mpmc::VarSlotMq<Message>;  // best for variable-size per reservation
 
@@ -111,9 +109,8 @@ using Producer = Queue::Producer;
 using Consumer = Queue::Consumer;
 ```
 
-### Choosing between `mpmc::Mq`, `mpmc::SlotMq`, and `mpmc::VarSlotMq`
+### Choosing between `mpmc::SlotMq` and `mpmc::VarSlotMq`
 
-- Use `zeroring::mpmc::Mq<T>` when you want variable-size packet batches per reservation.
 - Use `zeroring::mpmc::SlotMq<T>` when you want a fixed-slot hot path (default is one `T` per slot).
 - For `SlotMq`, use `CreateWithPayload(slot_count, payload_per_slot)` to raise the max reserve batch while keeping slot metadata capacity fixed by `slot_count`.
 - `SlotMq::Reserve(size)` follows bipbuffer-style wrap semantics: if tail space is not enough for `size`, it publishes a discard gap and wraps so the returned payload pointer remains physically contiguous.
@@ -139,7 +136,7 @@ cmake --build .
 ctest --output-on-failure
 ```
 
-Example binaries are generated in `build/examples/`, including `spsc_example`, `mpmc_example`, `mpmc_slot_example`, and `mpmc_varslot_example`.
+Example binaries are generated in `build/examples/`, including `spsc_example`, `mpmc_slot_example`, and `mpmc_varslot_example`.
 
 ## Running Relacy Model Checks (Optional)
 

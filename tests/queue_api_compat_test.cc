@@ -1,5 +1,5 @@
-#include "zeroring/queue/mpmc_ring.h"
 #include "zeroring/queue/mpmc_slot_ring.h"
+#include "zeroring/queue/mpmc_varslot_ring.h"
 #include "zeroring/queue/spsc_ring.h"
 
 #include <gtest/gtest.h>
@@ -19,7 +19,8 @@ struct Message {
 template <typename Queue>
 class QueueApiCompatTest : public ::testing::Test {};
 
-using QueueTypes = ::testing::Types<zeroring::spsc::Mq<Message>, zeroring::mpmc::Mq<Message>, zeroring::mpmc::SlotMq<Message>>;
+using QueueTypes =
+    ::testing::Types<zeroring::spsc::Mq<Message>, zeroring::mpmc::SlotMq<Message>, zeroring::mpmc::VarSlotMq<Message>>;
 TYPED_TEST_SUITE(QueueApiCompatTest, QueueTypes);
 
 TYPED_TEST(QueueApiCompatTest, switch_queue_type_only) {

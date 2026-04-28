@@ -3,8 +3,8 @@
 This benchmark compares these queues under a fixed matrix:
 
 - `zeroring::spsc::Mq`
-- `zeroring::mpmc::Mq`
 - `zeroring::mpmc::SlotMq` (fixed-slot, single-element optimized)
+- `zeroring::mpmc::VarSlotMq` (shared-arena, variable-size packet optimized)
 - `rigtorp::MPMCQueue`
 - `moodycamel::BlockingConcurrentQueue` (`concurrentqueue`)
 

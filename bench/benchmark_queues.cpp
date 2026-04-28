@@ -1,5 +1,5 @@
-#include "zeroring/queue/mpmc_ring.h"
 #include "zeroring/queue/mpmc_slot_ring.h"
+#include "zeroring/queue/mpmc_varslot_ring.h"
 #include "zeroring/queue/spsc_ring.h"
 
 // Rigtorp's MPMCQueue
@@ -378,11 +378,11 @@ void RunMatrixForPayload(const BenchOptions& opt, std::vector<CaseResult>* out_r
         "spsc", cfg, opt, cfg.producers == 1 && cfg.consumers == 1));
 
 
-    out_results->push_back(RunOne<zeroring::mpmc::Mq<BenchMessage<PayloadBytes>>, PayloadBytes>(
-        "mpmc", cfg, opt, true));
-
     out_results->push_back(RunOne<zeroring::mpmc::SlotMq<BenchMessage<PayloadBytes>>, PayloadBytes>(
         "mpmc_slot", cfg, opt, true));
+
+    out_results->push_back(RunOne<zeroring::mpmc::VarSlotMq<BenchMessage<PayloadBytes>>, PayloadBytes>(
+        "mpmc_varslot", cfg, opt, true));
 
     out_results->push_back(RunOne<RigtorpWrapper<BenchMessage<PayloadBytes>>, PayloadBytes>(
         "rigtorp", cfg, opt, true));
