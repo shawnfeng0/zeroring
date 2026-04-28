@@ -117,6 +117,18 @@ using Consumer = Queue::Consumer;
 - Use `zeroring::mpmc::VarSlotMq<T>` when one reservation should map to one variable-size packet while payload and metadata share one arena (`payload` grows forward, metadata is indexed from tail to head).
 - Both require `T` to be trivially copyable and keep the same producer / consumer calling pattern.
 
+Practical selection guidance from the current benchmark set:
+
+- Default to `zeroring::mpmc::SlotMq<T>` for fixed-size, one-message-per-reservation workloads.
+  - In the general matrix (`ReserveOrWait(1)`), `SlotMq` is consistently faster than `VarSlotMq` across `16/64/256B` payloads and `4x1/4x4/8x8/16x16` contention levels.
+  - `SlotMq` is also the safer choice when tail latency matters more than maximum aggregate throughput.
+- Prefer `zeroring::mpmc::VarSlotMq<T>` when producers regularly reserve batches (`size >= 2`) or naturally emit bursty / packet-like payload groups.
+  - In the dedicated `bench/varslot_compare` run, `VarSlotMq` starts to overtake `SlotMq` once reserve size reaches roughly `2~4`, especially under `4x4` and `8x8` contention.
+  - This throughput advantage usually comes with a less predictable `p99` than `SlotMq`.
+- A good rule of thumb:
+  - `ReserveOrWait(1)` most of the time → `SlotMq`
+  - frequent `ReserveOrWait(2..8)` bursts and throughput-first tuning → evaluate `VarSlotMq`
+
 ```cpp
 using SlotQueue = zeroring::mpmc::SlotMq<Message>;
 auto slotmq = SlotQueue::CreateWithPayload(1024, 8);  // up to 8 messages per reserve request

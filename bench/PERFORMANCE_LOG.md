@@ -285,3 +285,39 @@ Each record should include:
   - Ordered reservation for `size<=2` effectively reduces worst-case tail latency for tiny-batch VarSlot workloads.
   - For latency-sensitive tiny batches, this trade-off is favorable; further tuning should recover part of the `size=2` throughput loss.
 
+## 2026-04-28 - Current `SlotMq` vs `VarSlotMq` selection snapshot and notify benchmark helper
+
+- Change:
+  - Added a focused notify-comparison helper script: `bench/compare_notify_focus.py`.
+  - Captured a fresh comparison between the current `SlotMq` and `VarSlotMq` implementations under both the general one-message benchmark matrix and the dedicated multi-reservation comparison runner.
+- Scope:
+  - General matrix: payload `16/64/256B`, configs `1x1/4x1/4x4/8x8/16x16`, one message per reservation.
+  - Dedicated comparison: reserve size `1..8`, configs `4x4` and `8x8`, fixed `64B` message type, notifications disabled for queue-core throughput comparison.
+  - Notify helper artifact: averaged before/after comparison for the commit-side read wakeup optimization.
+- Command:
+  - `timeout 60 ./build/bench/zeroring_bench --messages=20000 --sample-stride=20000 --csv=bench/results/slot_vs_varslot_matrix_20260428.csv`
+  - `timeout 120 ./build/bench/varslot_compare --messages=15000 --capacity=65536 --sample-stride=256 --configs=4x4,8x8 --reserve-min=1 --reserve-max=8 --reserve-step=1 --csv=bench/results/varslot_compare_20260428.csv`
+  - `python3 ./bench/compare_notify_focus.py --before-bin=/tmp/zeroring_perf_head/build/bench/zeroring_bench --after-bin=./build/bench/zeroring_bench --messages=5000 --sample-stride=5000 --repetitions=2 --csv=bench/results/notify_focus_compare_20260428.csv`
+- Result files:
+  - `bench/results/slot_vs_varslot_matrix_20260428.csv`
+  - `bench/results/varslot_compare_20260428.csv`
+  - `bench/results/notify_focus_compare_20260428.csv`
+- Key metrics:
+  - General matrix (`ReserveOrWait(1)`): `SlotMq` remains the stronger default queue.
+    - `16B 4x4`: `slot 8.88M msg/s` vs `varslot 4.91M`
+    - `64B 8x8`: `slot 10.42M msg/s` vs `varslot 3.46M`
+    - `256B 16x16`: `slot 9.63M msg/s` vs `varslot 2.42M`
+  - Dedicated multi-reservation comparison (`64B`, notify disabled): `VarSlotMq` overtakes `SlotMq` once reserve sizes become truly batched.
+    - `4x4, size=1`: `slot 7.36M` vs `varslot 4.58M`
+    - `4x4, size=4`: `slot 12.33M` vs `varslot 17.42M`
+    - `8x8, size=2`: `slot 5.30M` vs `varslot 7.93M`
+    - `8x8, size=6`: `slot 11.62M` vs `varslot 15.54M`
+  - Focused notify helper: the previously landed commit-side read wakeup optimization remains directionally positive for `SlotMq` under high contention, while release-side follow-up experiments did not show a stable enough gain to keep.
+- Baseline comparison:
+  - Relative to the project’s current mainline behavior, the fresh comparison clarifies the queue-family split:
+    - `SlotMq` is the best default for fixed-size, single-message workloads.
+    - `VarSlotMq` becomes attractive when the workload can consistently amortize reservation cost across batches (`size >= 2~4`).
+- Conclusion:
+  - Treat `SlotMq` as the general-purpose MPMC choice.
+  - Switch to `VarSlotMq` when your producers naturally emit bursts / packets / batched reservations and you are optimizing for throughput more than for the cleanest `p99`.
+
