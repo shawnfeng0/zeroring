@@ -41,11 +41,13 @@ static void varslot_mpmc_stress_test(uint32_t producer_count,
         if (!batch) {
           continue;
         }
-        auto packet = batch.next();
-        ASSERT_TRUE(packet);
-        ASSERT_EQ(packet.size, 2u);
-        consumed_payload_count.fetch_add(static_cast<uint32_t>(packet.size), std::memory_order_relaxed);
-        ASSERT_FALSE(batch.next());
+        uint32_t batch_payloads = 0;
+        while (auto packet = batch.next()) {
+          ASSERT_EQ(packet.size, 2u);
+          batch_payloads += static_cast<uint32_t>(packet.size);
+        }
+        ASSERT_GT(batch_payloads, 0u);
+        consumed_payload_count.fetch_add(batch_payloads, std::memory_order_relaxed);
         consumer.Release(batch);
       }
     });
@@ -252,6 +254,86 @@ TEST(MpmcVarSlotRingTest, wrap_off_returns_tail_contiguous_only) {
   ASSERT_FALSE(batch1.next());
   consumer.Release(batch1);
 }
+
+TEST(MpmcVarSlotRingTest, read_batches_adjacent_published_descriptors) {
+  const auto queue = VarSlotMq::CreateWithLayout(16, 32);
+  VarSlotMq::Producer producer(queue);
+  VarSlotMq::Consumer consumer(queue);
+
+  auto first = producer.Reserve(2);
+  ASSERT_TRUE(first);
+  first.data[0] = 10;
+  first.data[1] = 11;
+  producer.Commit(first, 2);
+
+  auto second = producer.Reserve(3);
+  ASSERT_TRUE(second);
+  second.data[0] = 20;
+  second.data[1] = 21;
+  second.data[2] = 22;
+  producer.Commit(second, 3);
+
+  auto third = producer.Reserve(1);
+  ASSERT_TRUE(third);
+  third.data[0] = 30;
+  producer.Commit(third, 1);
+
+  auto batch = consumer.Read();
+  ASSERT_TRUE(batch);
+
+  auto packet0 = batch.next();
+  ASSERT_TRUE(packet0);
+  ASSERT_EQ(packet0.size, 2u);
+  ASSERT_EQ(packet0.data[0], 10u);
+  ASSERT_EQ(packet0.data[1], 11u);
+
+  auto packet1 = batch.next();
+  ASSERT_TRUE(packet1);
+  ASSERT_EQ(packet1.size, 3u);
+  ASSERT_EQ(packet1.data[0], 20u);
+  ASSERT_EQ(packet1.data[1], 21u);
+  ASSERT_EQ(packet1.data[2], 22u);
+
+  auto packet2 = batch.next();
+  ASSERT_TRUE(packet2);
+  ASSERT_EQ(packet2.size, 1u);
+  ASSERT_EQ(packet2.data[0], 30u);
+  ASSERT_FALSE(batch.next());
+
+  consumer.Release(batch);
+}
+
+TEST(MpmcVarSlotRingTest, batched_release_recycles_payload_and_descriptors) {
+  const auto queue = VarSlotMq::CreateWithLayout(4, 8, true, true);
+  VarSlotMq::Producer producer(queue);
+  VarSlotMq::Consumer consumer(queue);
+
+  auto first = producer.Reserve(3);
+  ASSERT_TRUE(first);
+  first.data[0] = 1;
+  first.data[1] = 2;
+  first.data[2] = 3;
+  producer.Commit(first, 3);
+
+  auto second = producer.Reserve(3);
+  ASSERT_TRUE(second);
+  second.data[0] = 4;
+  second.data[1] = 5;
+  second.data[2] = 6;
+  producer.Commit(second, 3);
+
+  auto batch = consumer.Read();
+  ASSERT_TRUE(batch);
+  ASSERT_TRUE(batch.next());
+  ASSERT_TRUE(batch.next());
+  ASSERT_FALSE(batch.next());
+  consumer.Release(batch);
+
+  auto recycled = producer.Reserve(6);
+  ASSERT_TRUE(recycled);
+  ASSERT_EQ(recycled.capacity, 6u);
+}
+
 
 // ─── Count-based stress tests ─────────────────────────────────────────────────
 

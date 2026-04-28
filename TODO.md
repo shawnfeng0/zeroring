@@ -61,3 +61,44 @@
 **建议方案**: 引入细粒度或启发式的唤醒避免策略。可以暴露参数让高吞吐场景只依赖 Spin/Yield，或是仅在观测到 `waiters > 0` 且跨越状态边界时去触发真正的 notify。
 **验收标准**: Microbench 测试中，在 P99 Latency 不退化的前提下，空转唤醒导致的吞吐损耗显著降低。
 
+## 10. `SlotMq/SpscMq`: 引入底层 CPU 预取指令 (Hardware Prefetching)
+**背景**: 在现在的基准测试中，我们已经解耦了元数据 `turn` 和 `data`，极大地提高了缓存命中率。但对于极高吞吐下的延迟要求，CPU 仍然需要串行等待数据加载。
+**根因**: 当 Consumer 检查到 `turn` 就绪时，接着才去读取 `data`，这两步访问内存是强依赖且异地的（SoA结构）。在内存级并行度 (MLP) 上，没有给硬件足够的时间去提前把 `data` Cache Line 抓取过来。
+**建议方案**: 在 Producer 计算出预留的目标 `head`、和 Consumer 刚探测到当前 `tail` 仍属于己方管辖时，立即调用 `__builtin_prefetch(&data[head + lookahead], 1, 1)` 等软件预取指令。
+**验收标准**: P99 延迟在高吞吐 `1x1` 或 `4x4` 模型下发生进一步右移或下降，吞吐在 `256B` 时有进一步提升。
+
+## 11. 支持泛型的对象生命周期管理与非 Trivially Copyable 支持
+**背景**: 当前无论是 `mpmc` 还是优化的 `mpmc_slot` 以及 `spsc`，都限制存取的对象必须是可平凡复制的 (`static_assert(std::is_trivially_copyable_v<T>)`)。
+**根因**: 出于性能极致压榨的考虑，目前系统完全围绕着连续数组指针的偏移或直接引用暴露（Data Packet），且没有分离对象的 Construction 和 Destruction。
+**建议方案**: 提供一个高阶 API 包装层或者在 Storage 内部改用 Placement New / 显式析构管理。可以使用 RingBuffer 作为 Object Pool，Producer 获取未初始化或已析构的内存，Consumer 负责就地消费并调用析构。
+**验收标准**: 能够向队列中 push 和 pop 包含 `std::string` 或 `std::shared_ptr` 的复杂对象且 Valgrind/Asan 内存泄漏检测通过。
+
+## 12. SPSC 专属特优版 (本地缓存/降级元数据)
+**背景**: Single Producer Single Consumer (SPSC) 是最快的拓扑模型，但现有的底层机制为了兼容多核抢占，依然留有较多的防御和原子开销。
+**根因**: 现在的 `mpmc_slot` 的确可以跑 1x1，原生 `spsc` 虽然没有 CAS 但仍在频读原子变量。SPSC 场景本质上不需要 CAS 和复杂的 turn 仲裁，因为数据生产消费天然存在单向独立性。
+**建议方案**: 为单收单发模型编写高度定制的影子缓存指针 (Shadow Head/Tail)。Producer 缓存 consumer_tail 以减少对读核的跨向窃听，Consumer 同理。甚至结合 SoA 可以把同步开销降到纳秒级别。
+**验收标准**: `spsc` 单核通信测试吞吐量达到理论物理内存带宽极限。
+
+## 13. API 傻瓜化语法糖与向后兼容接口
+**背景**: 追求极致性能导致系统暴露了过于底层的 `Reserve`-`Commit` / `Read`-`Release` 两段式内存分配 API，普通业务开发者使用起来学习曲线稍陡，容易因为忘记 `Commit` 造成阻塞死循环。
+**根因**: 队列专注于“零拷贝”内存块发放。
+**建议方案**: 在顶层或 `Producer/Consumer` 层包装一层 `Push(const T&)` / `TryPush(T&&)` 以及 `Pop(T&)` / `TryPop(T&)` 的兼容层，把底层两段式内存获取和赋值细节自动封装好。
+**验收标准**: 开发者可以零负担地将现有的普通线程安全队列无缝迁移至 `zeroring`，且 `queue_api_compat_test.cc` 支持这种简单调用的集成测试。
+
+## 14. `VarSlotMq` / `SlotMq` 日志库场景专项基准
+**背景**: 当前通用 benchmark 已覆盖固定 payload 和线程矩阵，但还没有贴近日志库真实写入模式的专项压测。日志系统通常会持续写入中等大小消息，单条日志负载常落在 `64B` 到 `256B` 区间。
+**根因**: 现有跑分更偏通用队列能力评估，无法直接回答“在日志库场景下，`VarSlotMq` 和 `SlotMq` 哪个更合适、差距多大”。
+**建议方案**: 分别基于 `VarSlotMq` 和 `zeroring::mpmc::SlotMq` 编写日志库风格 benchmark 用例，模拟多线程持续写日志；消息大小覆盖 `64B`、`128B`、`256B`（必要时可加入随机混合分布），输出吞吐、`p50/p99` 延迟及不同生产者/消费者配置下的对比结果。
+**验收标准**: 产出可重复执行的专项 benchmark 与结果报告，明确 `VarSlotMq` 和 `SlotMq` 在日志写入场景（`64B`~`256B`）下的性能差距与适用建议。
+
+
+## 16. `VarSlotMq`：Producer 热点分散（`prod_seq_` / `payload_head_` / `payload_tail_`）
+**背景**: 当前 producer 每次 `Reserve()` 至少都会竞争 `prod_seq_` 与 `payload_head_`，并频繁读取跨核更新的 `payload_tail_`。在 burst producer 或高 producer 数量下，这些全局原子仍是明显热点。
+**根因**: descriptor claim、payload claim 与 free-space 观测全部集中在少数全局原子上，多 producer 会反复对同一 cacheline 做 CAS / load，放大 cacheline 抖动与重试成本。
+**建议方案**: 分两阶段推进：
+- 第一阶段（已完成，2026-04-29）：引入 producer 侧 `cached_payload_tail` / shadow tail；仅在局部判断空间不足时刷新真实 `payload_tail_`，并把优化限定在 `size >= 3` 的 reservation 上，避免干扰 tiny-batch 特例。
+- 第二阶段（待完成）：评估 per-producer quota / chunked claim，让 producer 一次领取一段 descriptor 或 payload 预算，再从本地 quota 中切分多个小 reservation，减少全局 CAS 频率。
+  - 2026-04-29 实验记录：尝试过 payload-side local quota + `Flush()` 时 synthetic `CANCELLED` 回收尾巴，但在 `4x1/4x4/8x8 reserve_size=2..8` 的交错 benchmark 中结果明显 mixed，存在多处吞吐回退，暂不保留；后续更优先考虑更保守的 quota / chunked-claim 形式。
+**验收标准**: 阶段一要求 `4x1`、`4x4`、`8x8` 场景下 `reserve_size=2..8` 的专项 benchmark 整体呈现可重复正收益，且单元测试 / 回归测试继续通过，不引入 payload span 重叠或 descriptor 配对错误；阶段二在此基础上继续提升高 producer contention 吞吐。
+
+
