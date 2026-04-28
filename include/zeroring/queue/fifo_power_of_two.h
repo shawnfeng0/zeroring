@@ -42,9 +42,12 @@ class FifoPowerOfTwo {
 
     // round up to the next power of 2, since our 'let the indices wrap'
     // technique works only in this case.
-    num_elements = queue::RoundUpPowOfTwo(num_elements);
+    num_elements = queue::CheckedRoundUpPowOfTwo(num_elements, uint32_t{1} << 31,
+                                                 "zeroring::FifoPowerOfTwo capacity exceeds 32-bit index space");
 
-    data_ = new unsigned char[num_elements * element_size_];
+    const auto total_bytes = queue::CheckedSizeMul(num_elements, element_size_,
+                                                   "zeroring::FifoPowerOfTwo backing allocation exceeds size_t");
+    data_ = new unsigned char[total_bytes];
 
     if (!data_) {
       mask_ = 0;

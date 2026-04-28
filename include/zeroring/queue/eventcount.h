@@ -45,7 +45,7 @@ class Eventcount {
   void wait(Predicate pred) {
     while (true) {
       if (pred()) return;
-      const uint64_t e = epoch_.load(std::memory_order_acquire);
+      const uint32_t e = epoch_.load(std::memory_order_acquire);
       if (pred()) return;
 
       std::unique_lock<std::mutex> lock(mutex_);
@@ -63,7 +63,7 @@ class Eventcount {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true) {
       if (pred()) return true;
-      const uint64_t e = epoch_.load(std::memory_order_acquire);
+      const uint32_t e = epoch_.load(std::memory_order_acquire);
       if (pred()) return true;
 
       std::unique_lock<std::mutex> lock(mutex_);
@@ -90,7 +90,7 @@ class Eventcount {
   }
 
  private:
-  std::atomic<uint64_t> epoch_{0};
+  std::atomic<uint32_t> epoch_{0};
   std::atomic<int> waiters_{0};
   std::mutex mutex_;
   std::condition_variable cv_;

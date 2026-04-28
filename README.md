@@ -125,6 +125,32 @@ using VarQueue = zeroring::mpmc::VarSlotMq<Message>;
 auto varmq = VarQueue::CreateWithLayout(1024, 4096);  // metadata entries + payload slots
 ```
 
+### 32-bit architecture notes
+
+The current queue families are designed to run without requiring 64-bit atomics, but they now enforce explicit 32-bit index-space limits at construction time.
+
+- `zeroring::spsc::Mq<T>`
+  - maximum capacity: `2^31` elements
+- `zeroring::mpmc::SlotMq<T>`
+  - maximum slot capacity: `2^30`
+  - the tighter bound comes from the 32-bit `turn` encoding used for slot ownership/state transitions
+- `zeroring::mpmc::VarSlotMq<T>`
+  - maximum metadata capacity: `2^31`
+  - maximum payload capacity: `2^31`
+
+If a requested queue size exceeds the supported 32-bit range, construction now throws `std::overflow_error` instead of silently truncating or wrapping the capacity.
+
+For large element types, `zeroring` also checks total allocation size (`capacity * sizeof(T)` and arena layout sums) and rejects configurations that overflow `size_t` on the current platform.
+
+Local validation note:
+
+- On modern macOS arm64 hosts, AppleClang does not provide a usable `-m32` target, so a real 32-bit build cannot be validated locally with the stock toolchain.
+- Verified symptoms on this repository:
+  - a direct `clang++ -m32` smoke link can fail with `ld: unknown/unsupported architecture name`
+  - even when a CMake build appears to succeed, the produced binary may still be `Mach-O 64-bit executable arm64`
+- On macOS arm64, always verify the output with `file` / `otool -hv` before treating a `-m32` build as a real 32-bit validation.
+- For true 32-bit validation, use a toolchain that actually supports a 32-bit target ABI (for example Linux `i686`, ARMv7, or a dedicated cross-compiler/sysroot setup).
+
 ## Building Tests
 
 ```bash

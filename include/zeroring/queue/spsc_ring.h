@@ -71,15 +71,12 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
 
  public:
   static_assert(std::is_trivially_copyable_v<T>, "zeroring::spsc::Mq<T> requires trivially copyable T");
+  static constexpr uint32_t kMaxCapacity = uint32_t{1} << 31;
 
   explicit Mq(size_t num_elements, Private) : out_(0), in_(0), last_(0) {
-    if (num_elements < 2)
-      num_elements = 2;
-    else {
-      // round up to the next power of 2, since our 'let the indices wrap'
-      // technique works only in this case.
-      num_elements = queue::RoundUpPowOfTwo(num_elements);
-    }
+    num_elements = queue::CheckedRoundUpPowOfTwo(num_elements < 2 ? size_t{2} : num_elements, kMaxCapacity,
+                                                 "zeroring::spsc::Mq capacity exceeds 32-bit index space");
+    (void)queue::CheckedSizeMul(sizeof(T), num_elements, "zeroring::spsc::Mq backing allocation exceeds size_t");
     mask_ = num_elements - 1;
     data_ = new T[num_elements];
   }

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <type_traits>
 
 namespace zeroring {
@@ -67,6 +68,28 @@ static inline auto RoundUpPowOfTwo(uint32_t n) -> decltype(n) {
 }
 
 static inline auto RoundDownPowOfTwo(uint32_t n) -> decltype(n) { return RoundPowOfTwo<decltype(n)>(n >> 1U); }
+
+static inline uint32_t CheckedRoundUpPowOfTwo(size_t n, uint32_t max_input, const char* what) {
+  if (n == 0) return 1;
+  if (n > static_cast<size_t>(max_input)) {
+    throw std::overflow_error(what);
+  }
+  return RoundUpPowOfTwo(static_cast<uint32_t>(n));
+}
+
+static inline size_t CheckedSizeMul(size_t lhs, size_t rhs, const char* what) {
+  if (lhs != 0 && rhs > (std::numeric_limits<size_t>::max() / lhs)) {
+    throw std::overflow_error(what);
+  }
+  return lhs * rhs;
+}
+
+static inline size_t CheckedSizeAdd(size_t lhs, size_t rhs, const char* what) {
+  if (rhs > (std::numeric_limits<size_t>::max() - lhs)) {
+    throw std::overflow_error(what);
+  }
+  return lhs + rhs;
+}
 
 /**
  * @brief Check if the tail has passed the head, considering the wraparound case when tail < head (overflow)

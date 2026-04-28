@@ -12,6 +12,12 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND CMAKE_CXX_FLAGS MATCHES "(^| )-m32($| )")
+    message(WARNING
+        "Detected '-m32' in CMAKE_CXX_FLAGS on macOS arm64. AppleClang does not provide a reliable local 32-bit target here; "
+        "the build may still produce arm64 binaries. Verify outputs with 'file' or use a real 32-bit-capable toolchain/sysroot.")
+endif()
+
 
 set(ZERORING_TOP_LEVEL OFF)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

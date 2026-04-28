@@ -101,6 +101,7 @@ dkms.conf
 build/
 Build/
 build-*/
+build_relacy/
 
 # CMake generated files
 CMakeFiles/
@@ -114,6 +115,8 @@ compile_commands.json
 *.tmp
 *.log
 *.bak
+*.orig
+*.rej
 *.swp
 
 # vcpkg

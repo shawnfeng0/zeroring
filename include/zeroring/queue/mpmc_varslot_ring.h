@@ -126,10 +126,14 @@ class VarSlotMq : public std::enable_shared_from_this<VarSlotMq<T>> {
  public:
   static_assert(std::is_trivially_copyable_v<T>, "zeroring::mpmc::VarSlotMq<T> requires trivially copyable T");
   static_assert(std::is_default_constructible_v<T>, "zeroring::mpmc::VarSlotMq<T> requires default constructible T");
+  static constexpr uint32_t kMaxMetaCapacity = uint32_t{1} << 31;
+  static constexpr uint32_t kMaxPayloadCapacity = uint32_t{1} << 31;
 
   explicit VarSlotMq(size_t meta_slots, size_t payload_slots, Private p)
-      : meta_capacity_(queue::RoundUpPowOfTwo(static_cast<uint32_t>(meta_slots < 2 ? 2 : meta_slots))),
-        payload_capacity_(queue::RoundUpPowOfTwo(static_cast<uint32_t>(payload_slots < 2 ? 2 : payload_slots))),
+      : meta_capacity_(queue::CheckedRoundUpPowOfTwo(meta_slots < 2 ? size_t{2} : meta_slots, kMaxMetaCapacity,
+                                                     "zeroring::mpmc::VarSlotMq metadata capacity exceeds 32-bit index space")),
+        payload_capacity_(queue::CheckedRoundUpPowOfTwo(payload_slots < 2 ? size_t{2} : payload_slots, kMaxPayloadCapacity,
+                                                        "zeroring::mpmc::VarSlotMq payload capacity exceeds 32-bit index space")),
         meta_mask_(meta_capacity_ - 1),
         payload_mask_(payload_capacity_ - 1),
         meta_shift_(log2_capacity(meta_capacity_)),
@@ -144,10 +148,13 @@ class VarSlotMq : public std::enable_shared_from_this<VarSlotMq<T>> {
         enable_notify_(p.enable_notify),
         enable_wrap_(p.enable_wrap) {
     const size_t alignment = std::max(alignof(T), alignof(SlotMeta));
-    const size_t payload_bytes = sizeof(T) * payload_capacity_;
+    const size_t payload_bytes = queue::CheckedSizeMul(sizeof(T), payload_capacity_,
+                                                       "zeroring::mpmc::VarSlotMq payload arena size overflows size_t");
     const size_t payload_aligned = round_up(payload_bytes, alignof(SlotMeta));
-    const size_t meta_bytes = sizeof(SlotMeta) * meta_capacity_;
-    const size_t total_bytes = payload_aligned + meta_bytes;
+    const size_t meta_bytes = queue::CheckedSizeMul(sizeof(SlotMeta), meta_capacity_,
+                                                    "zeroring::mpmc::VarSlotMq metadata arena size overflows size_t");
+    const size_t total_bytes = queue::CheckedSizeAdd(payload_aligned, meta_bytes,
+                                                     "zeroring::mpmc::VarSlotMq total arena size overflows size_t");
 
     arena_ = ::operator new(total_bytes, std::align_val_t(alignment));
     auto *base = static_cast<unsigned char *>(arena_);
@@ -201,7 +208,9 @@ class VarSlotMq : public std::enable_shared_from_this<VarSlotMq<T>> {
 
  private:
   static size_t round_up(size_t value, size_t alignment) {
-    return (value + alignment - 1) & ~(alignment - 1);
+    const auto rounded_input = queue::CheckedSizeAdd(value, alignment - 1,
+                                                     "zeroring::mpmc::VarSlotMq aligned arena size overflows size_t");
+    return rounded_input & ~(alignment - 1);
   }
 
   static uint32_t log2_capacity(uint32_t capacity) {

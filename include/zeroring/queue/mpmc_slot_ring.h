@@ -136,16 +136,29 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
     uint32_t count{0};
   };
 
+  static SlotMeta* AllocateMeta(uint32_t capacity) {
+    (void)queue::CheckedSizeMul(sizeof(SlotMeta), capacity,
+                                "zeroring::mpmc::SlotMq metadata allocation exceeds size_t");
+    return new SlotMeta[capacity];
+  }
+
+  static T* AllocateData(uint32_t capacity) {
+    (void)queue::CheckedSizeMul(sizeof(T), capacity, "zeroring::mpmc::SlotMq payload allocation exceeds size_t");
+    return new T[capacity];
+  }
+
  public:
   static_assert(std::is_trivially_copyable_v<T>, "zeroring::mpmc::SlotMq<T> requires trivially copyable T");
+  static constexpr uint32_t kMaxCapacity = uint32_t{1} << 30;
 
   explicit SlotMq(size_t num_elements, Private p)
-      : capacity_(queue::RoundUpPowOfTwo(static_cast<uint32_t>(num_elements < 2 ? 2 : num_elements))),
+      : capacity_(queue::CheckedRoundUpPowOfTwo(num_elements < 2 ? size_t{2} : num_elements, kMaxCapacity,
+                                                "zeroring::mpmc::SlotMq capacity exceeds 32-bit turn space")),
         mask_(capacity_ - 1),
         shift_(log2_capacity(capacity_)),
         payload_per_slot_(p.payload_per_slot),
-        meta_(new SlotMeta[capacity_]),
-        data_(new T[capacity_]),
+        meta_(AllocateMeta(capacity_)),
+        data_(AllocateData(capacity_)),
         head_(0),
         tail_(0),
         enable_notify_(p.enable_notify),
