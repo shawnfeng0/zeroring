@@ -468,3 +468,29 @@ Each record should include:
   - For a more realistic “logs are usually around 128 bytes, occasionally larger” workload, `SlotMq` is still the safer throughput default.
   - `VarSlotMq` remains worth considering only when low-contention producer layouts and byte-precise reservation are more important than sustained producer-heavy throughput.
 
+## 2026-04-29 - VarSlotMq metadata packing (`SlotMeta 24B -> 16B`)
+
+- Change:
+  - Removed the unused `pad` field from `VarSlotMq::SlotMeta`.
+  - Folded the `released` flag into the high bit of `payload_offset`.
+  - Resulting metadata size changed from `24B` to `16B` per descriptor.
+- Scope:
+  - Logging-style variable-size workloads with producer-heavy layouts.
+  - Follow-up focused on the previously discussed small-buffer cases (`32KB` / `64KB`).
+- Command:
+  - Interactive current-vs-baseline comparison using `Release` `logging_variable_compare` binaries from the main working tree and a clean `HEAD` worktree.
+  - Representative reproduction commands are captured in `docs/varslot_meta_pack_20260429.md`.
+- Result files:
+  - `docs/varslot_meta_pack_20260429.md`
+- Key metrics:
+  - Longer verification runs for `varslotmq` showed small positive throughput deltas in the representative producer-heavy cases:
+    - `smallheavy_32kb`: about `+3.84%` average (`16x1`, `32x1`)
+    - `128center_32kb`: about `+2.62%` average (`16x1`, `32x1`)
+    - `128center_64kb`: about `+1.46%` average (`16x1`, `32x1`)
+  - Main/TSAN validation in the same session remained green (`43/43` tests passed in both builds).
+- Baseline comparison:
+  - Against the clean pre-change `HEAD`, no stable throughput regression was reproduced.
+  - A short full matrix showed noticeable noise, so the conclusion is based primarily on the longer reruns.
+- Conclusion:
+  - This metadata packing pass appears to be a net win: materially lower metadata footprint, preserved correctness, and throughput that is roughly flat to modestly improved (`~+1%` to `+4%`) in the targeted logging-style small-buffer scenarios.
+

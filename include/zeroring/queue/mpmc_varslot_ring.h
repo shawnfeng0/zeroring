@@ -22,6 +22,8 @@ inline constexpr size_t kSpinWaitIterations = 1024;
 inline constexpr size_t kMaxConsumerClaimBatchDescriptors = 32;
 inline constexpr size_t kMaxConsumerReleaseBatchDescriptors = 64;
 inline constexpr size_t kMinCachedTailReserveSize = 3;
+inline constexpr uint32_t kReleasedPayloadOffsetBit = uint32_t{1} << 31;
+inline constexpr uint32_t kPayloadOffsetMask = ~kReleasedPayloadOffsetBit;
 
 #if defined(__APPLE__) && defined(__aarch64__)
 inline constexpr size_t kCacheLineSize = 128;
@@ -80,7 +82,6 @@ struct VarSlotReservation {
   size_t capacity{0};
   uint32_t sequence{0};
   uint32_t payload_offset{0};
-  uint32_t pad{0};
   uint32_t claimed{0};
 
   explicit operator bool() const noexcept { return data != nullptr; }
@@ -122,10 +123,11 @@ class VarSlotMq : public std::enable_shared_from_this<VarSlotMq<T>> {
     std::atomic<uint32_t> turn{0};
     std::atomic<uint32_t> payload_offset{0};
     std::atomic<uint32_t> size{0};
-    std::atomic<uint32_t> pad{0};
     std::atomic<uint32_t> claimed{0};
-    std::atomic<uint8_t> released{0};
   };
+
+  static_assert(sizeof(SlotMeta) == sizeof(uint32_t) * 4,
+                "zeroring::mpmc::VarSlotMq SlotMeta should remain compact");
 
  public:
   static_assert(std::is_trivially_copyable_v<T>, "zeroring::mpmc::VarSlotMq<T> requires trivially copyable T");
@@ -272,7 +274,7 @@ queue::Packet<T> VarSlotDataPacket<T>::next() {
     }
 
     const auto size = meta.size.load(std::memory_order_relaxed);
-    const auto payload_offset = meta.payload_offset.load(std::memory_order_relaxed);
+    const auto payload_offset = meta.payload_offset.load(std::memory_order_relaxed) & varslot_detail::kPayloadOffsetMask;
     return queue::Packet<T>{size, &ring_->payload_[payload_offset]};
   }
 
@@ -373,7 +375,6 @@ class VarSlotProducer {
     bool payload_claimed = false;
     uint32_t payload_offset = 0;
     uint32_t actual = 0;
-    uint32_t pad = 0;
     uint32_t claimed = 0;
 
     const auto try_compute_payload_claim = [&](const size_t requested_size, const uint32_t payload_head,
@@ -393,7 +394,6 @@ class VarSlotProducer {
 
       payload_offset = offset;
       actual = 0;
-      pad = 0;
       claimed = 0;
       *new_payload_head = payload_head;
 
@@ -408,7 +408,7 @@ class VarSlotProducer {
       }
 
       if (ring_->enable_wrap_) {
-        pad = static_cast<uint32_t>(to_end);
+        const auto pad = static_cast<uint32_t>(to_end);
         const auto wrap_claim = static_cast<uint32_t>(pad + requested_size);
         if (wrap_claim > free_space) {
           return false;
@@ -484,12 +484,11 @@ class VarSlotProducer {
       meta.claimed.store(0, std::memory_order_relaxed);
       meta.payload_offset.store(0, std::memory_order_relaxed);
       meta.size.store(0, std::memory_order_relaxed);
-      meta.pad.store(0, std::memory_order_relaxed);
       meta.turn.store(ring_->meta_turn(sequence) * 4 + 3, std::memory_order_release); // Mark CANCELLED
       return {};
     }
 
-    return VarSlotReservation<T>{&ring_->payload_[payload_offset], actual, sequence, payload_offset, pad, claimed};
+    return VarSlotReservation<T>{&ring_->payload_[payload_offset], actual, sequence, payload_offset, claimed};
   }
 
   void Commit(VarSlotReservation<T> &reservation, const size_t real_size) {
@@ -502,9 +501,7 @@ class VarSlotProducer {
     auto &meta = ring_->meta_for(reservation.sequence);
     meta.payload_offset.store(reservation.payload_offset, std::memory_order_relaxed);
     meta.size.store(static_cast<uint32_t>(real_size), std::memory_order_relaxed);
-    meta.pad.store(reservation.pad, std::memory_order_relaxed);
     meta.claimed.store(reservation.claimed, std::memory_order_relaxed);
-    meta.released.store(0, std::memory_order_relaxed);
     meta.turn.store(ring_->meta_turn(reservation.sequence) * 4 + 2, std::memory_order_release); // Mark PUBLISHED
 
     if (ring_->enable_notify_ && ring_->cons_seq_.load(std::memory_order_acquire) == published_sequence) {
@@ -662,7 +659,8 @@ class VarSlotConsumer {
 
       if (published == 0) {
         for (size_t i = 0; i < span; ++i) {
-          ring_->meta_for(sequence + static_cast<uint32_t>(i)).released.store(1, std::memory_order_release);
+          ring_->meta_for(sequence + static_cast<uint32_t>(i)).payload_offset.fetch_or(
+              varslot_detail::kReleasedPayloadOffsetBit, std::memory_order_release);
         }
         AdvanceRelease(ring_.get());
         continue;
@@ -700,7 +698,7 @@ class VarSlotConsumer {
 
       while (releasable_count < varslot_detail::kMaxConsumerReleaseBatchDescriptors) {
         auto &meta = ring->meta_for(sequence + static_cast<uint32_t>(releasable_count));
-        if (meta.released.load(std::memory_order_acquire) == 0) {
+        if ((meta.payload_offset.load(std::memory_order_acquire) & varslot_detail::kReleasedPayloadOffsetBit) == 0) {
           break;
         }
         claimed_total += meta.claimed.load(std::memory_order_relaxed);
@@ -724,7 +722,7 @@ class VarSlotConsumer {
       for (size_t i = 0; i < releasable_count; ++i) {
         const auto released_sequence = sequence + static_cast<uint32_t>(i);
         auto &meta = ring->meta_for(released_sequence);
-        meta.released.store(0, std::memory_order_relaxed);
+        meta.payload_offset.store(0, std::memory_order_relaxed);
         meta.turn.store(ring->meta_turn(released_sequence + ring->meta_capacity_) * 4 + 0, std::memory_order_release);
       }
     }
@@ -737,7 +735,7 @@ class VarSlotConsumer {
 
     for (size_t i = 0; i < packet.count_; ++i) {
       auto &meta = ring_->meta_for(packet.sequence_ + i);
-      meta.released.store(1, std::memory_order_release);
+      meta.payload_offset.fetch_or(varslot_detail::kReleasedPayloadOffsetBit, std::memory_order_release);
     }
     AdvanceRelease(ring_.get());
 
@@ -767,7 +765,7 @@ class VarSlotConsumer {
       if (curr_turn == expected_can) {
         if (ring_->cons_seq_.compare_exchange_weak(sequence, sequence + 1, std::memory_order_acq_rel,
                                                    std::memory_order_acquire)) {
-          meta.released.store(1, std::memory_order_release);
+          meta.payload_offset.fetch_or(varslot_detail::kReleasedPayloadOffsetBit, std::memory_order_release);
           AdvanceRelease(ring_.get());
         } else {
           varslot_detail::CpuRelax();
