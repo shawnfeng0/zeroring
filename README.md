@@ -11,6 +11,7 @@
   - `zeroring::mpmc::SlotMq<T>` for fixed-slot, single-element messages in multi-producer multi-consumer workloads.
   - `zeroring::mpmc::VarSlotMq<T>` for variable-size payload reservations backed by one shared memory arena.
   - Queue families expose the same producer / consumer API: `Reserve*` (returns reservation handle), `Commit`, `Read*`, `Release`, `Flush`.
+  - For ergonomic migration from traditional thread-safe queues, `Producer` now also exposes `Push` / `TryPush`, and `Consumer` exposes `Pop` / `TryPop` for one-element-at-a-time workflows.
 - **Modern C++**: Requires C++17 or higher.
 - **CMake package export**: Supports installation and `find_package(zeroring)`.
 - **Built-in benchmark runner**: Compare throughput/latency across `SPSC` / `MPMC` under a fixed matrix.
@@ -108,6 +109,20 @@ using Queue = zeroring::spsc::Mq<Message>;
 using Producer = Queue::Producer;
 using Consumer = Queue::Consumer;
 ```
+
+For simple one-element-at-a-time code paths, you can also use the compatibility helpers instead of the two-phase reservation API:
+
+```cpp
+Queue::Producer producer(queue);
+Queue::Consumer consumer(queue);
+
+producer.Push(Message{1, 42.0});
+
+Message msg{};
+consumer.Pop(msg);
+```
+
+These helpers are still compatible with producers that reserve batches larger than `1`: `Pop` / `TryPop` drain those committed elements one-by-one in FIFO order, so migration code can mix a bulk `Reserve` / `Commit` producer with a simple single-message consumer loop.
 
 ### Choosing between `mpmc::SlotMq` and `mpmc::VarSlotMq`
 

@@ -220,6 +220,36 @@ class Producer {
     reservation = {};
   }
 
+  bool TryPush(const T& value) {
+    auto reservation = Reserve(1);
+    if (!reservation) return false;
+    reservation.data[0] = value;
+    Commit(reservation, 1);
+    return true;
+  }
+
+  bool TryPush(T&& value) {
+    auto reservation = Reserve(1);
+    if (!reservation) return false;
+    reservation.data[0] = std::move(value);
+    Commit(reservation, 1);
+    return true;
+  }
+
+  void Push(const T& value) {
+    auto reservation = ReserveOrWait(1);
+    assert(reservation);
+    reservation.data[0] = value;
+    Commit(reservation, 1);
+  }
+
+  void Push(T&& value) {
+    auto reservation = ReserveOrWait(1);
+    assert(reservation);
+    reservation.data[0] = std::move(value);
+    Commit(reservation, 1);
+  }
+
   void Flush(const std::chrono::milliseconds wait_time = std::chrono::milliseconds(1000)) const {
     ring_->Flush(wait_time);
   }
@@ -287,12 +317,74 @@ class Consumer {
     return DataPacket<T>{static_cast<uint32_t>(in), queue::Packet<T>{cur_in, &ring_->data_[0]}};
   }
 
+  bool TryPop(T& value) { return ConsumePacket(value, ReadOne()); }
+
+  void Pop(T& value) {
+    auto packet = ReadOneOrWait([] { return false; });
+    const bool popped = ConsumePacket(value, packet);
+    assert(popped);
+    (void)popped;
+  }
+
   void Release(const DataPacket<T>& data) {
     ring_->out_.store(data.end_index_, std::memory_order_release);
     ring_->cons_notifier_.notify_all();
   }
 
  private:
+  DataPacket<T> ReadOne() {
+    const auto in = ring_->in_.load(std::memory_order_acquire);
+    const auto last = ring_->last_.load(std::memory_order_relaxed);
+    const auto out = ring_->out_.load(std::memory_order_relaxed);
+
+    if (out == in) {
+      return DataPacket<T>{static_cast<uint32_t>(out)};
+    }
+
+    const auto cur_in = in & ring_->mask();
+    const auto cur_out = out & ring_->mask();
+
+    if (cur_out < cur_in || out != last) {
+      return DataPacket<T>{static_cast<uint32_t>(out + 1), queue::Packet<T>{1, &ring_->data_[cur_out]}};
+    }
+
+    if (cur_in == 0) {
+      return DataPacket<T>{static_cast<uint32_t>(in)};
+    }
+
+    return DataPacket<T>{static_cast<uint32_t>(ring_->next_buffer(out) + 1), queue::Packet<T>{1, &ring_->data_[0]}};
+  }
+
+  template <typename Condition>
+  DataPacket<T> ReadOneOrWait(const std::chrono::milliseconds timeout, Condition other_condition) {
+    DataPacket<T> ptr;
+    ring_->prod_notifier_.wait_for(timeout, [&] { return (ptr = ReadOne()).remain() > 0 || other_condition(); });
+    return ptr;
+  }
+
+  template <typename Condition>
+  DataPacket<T> ReadOneOrWait(Condition other_condition) {
+    DataPacket<T> ptr;
+    ring_->prod_notifier_.wait([&] { return (ptr = ReadOne()).remain() > 0 || other_condition(); });
+    return ptr;
+  }
+
+  bool ConsumePacket(T& value, DataPacket<T> packet) {
+    if (!packet) {
+      return false;
+    }
+
+    auto chunk = packet.next();
+    if (chunk.data == nullptr || chunk.size == 0) {
+      Release(packet);
+      return false;
+    }
+
+    value = chunk.data[0];
+    Release(packet);
+    return true;
+  }
+
   std::shared_ptr<Mq<T>> ring_;
 };
 

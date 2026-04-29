@@ -10,6 +10,7 @@
 #include <new>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
 #include "lite_notifier.h"
 #include "power_of_two.h"
@@ -119,10 +120,10 @@ class VarSlotMq : public std::enable_shared_from_this<VarSlotMq<T>> {
 
   struct SlotMeta {
     std::atomic<uint32_t> turn{0};
-    uint32_t payload_offset{0};
-    uint32_t size{0};
-    uint32_t pad{0};
-    uint32_t claimed{0};
+    std::atomic<uint32_t> payload_offset{0};
+    std::atomic<uint32_t> size{0};
+    std::atomic<uint32_t> pad{0};
+    std::atomic<uint32_t> claimed{0};
     std::atomic<uint8_t> released{0};
   };
 
@@ -270,7 +271,9 @@ queue::Packet<T> VarSlotDataPacket<T>::next() {
       continue;
     }
 
-    return queue::Packet<T>{meta.size, &ring_->payload_[meta.payload_offset]};
+    const auto size = meta.size.load(std::memory_order_relaxed);
+    const auto payload_offset = meta.payload_offset.load(std::memory_order_relaxed);
+    return queue::Packet<T>{size, &ring_->payload_[payload_offset]};
   }
 
   return queue::Packet<T>{0, nullptr};
@@ -478,10 +481,10 @@ class VarSlotProducer {
     }
 
     if (!payload_claimed) {
-      meta.claimed = 0;
-      meta.payload_offset = 0;
-      meta.size = 0;
-      meta.pad = 0;
+      meta.claimed.store(0, std::memory_order_relaxed);
+      meta.payload_offset.store(0, std::memory_order_relaxed);
+      meta.size.store(0, std::memory_order_relaxed);
+      meta.pad.store(0, std::memory_order_relaxed);
       meta.turn.store(ring_->meta_turn(sequence) * 4 + 3, std::memory_order_release); // Mark CANCELLED
       return {};
     }
@@ -497,10 +500,10 @@ class VarSlotProducer {
     const auto published_sequence = reservation.sequence;
 
     auto &meta = ring_->meta_for(reservation.sequence);
-    meta.payload_offset = reservation.payload_offset;
-    meta.size = static_cast<uint32_t>(real_size);
-    meta.pad = reservation.pad;
-    meta.claimed = reservation.claimed;
+    meta.payload_offset.store(reservation.payload_offset, std::memory_order_relaxed);
+    meta.size.store(static_cast<uint32_t>(real_size), std::memory_order_relaxed);
+    meta.pad.store(reservation.pad, std::memory_order_relaxed);
+    meta.claimed.store(reservation.claimed, std::memory_order_relaxed);
     meta.released.store(0, std::memory_order_relaxed);
     meta.turn.store(ring_->meta_turn(reservation.sequence) * 4 + 2, std::memory_order_release); // Mark PUBLISHED
 
@@ -509,6 +512,36 @@ class VarSlotProducer {
     }
 
     reservation = {};
+  }
+
+  bool TryPush(const T& value) {
+    auto reservation = Reserve(1);
+    if (!reservation) return false;
+    reservation.data[0] = value;
+    Commit(reservation, 1);
+    return true;
+  }
+
+  bool TryPush(T&& value) {
+    auto reservation = Reserve(1);
+    if (!reservation) return false;
+    reservation.data[0] = std::move(value);
+    Commit(reservation, 1);
+    return true;
+  }
+
+  void Push(const T& value) {
+    auto reservation = ReserveOrWait(1);
+    assert(reservation);
+    reservation.data[0] = value;
+    Commit(reservation, 1);
+  }
+
+  void Push(T&& value) {
+    auto reservation = ReserveOrWait(1);
+    assert(reservation);
+    reservation.data[0] = std::move(value);
+    Commit(reservation, 1);
   }
 
   void Flush(const std::chrono::milliseconds wait_time = std::chrono::milliseconds(1000)) {
@@ -639,6 +672,26 @@ class VarSlotConsumer {
     }
   }
 
+  bool TryPop(T& value) {
+    if (TryConsumePending(value)) {
+      return true;
+    }
+    auto packet = ReadOne();
+    return ConsumeClaimedPacket(value, packet);
+  }
+
+  void Pop(T& value) {
+    if (TryConsumePending(value)) {
+      return;
+    }
+    while (true) {
+      auto packet = ReadOneOrWait([] { return false; });
+      if (ConsumeClaimedPacket(value, packet)) {
+        return;
+      }
+    }
+  }
+
   static void AdvanceRelease(VarSlotMq<T> *ring) {
     for (;;) {
       auto sequence = ring->release_seq_.load(std::memory_order_acquire);
@@ -650,7 +703,7 @@ class VarSlotConsumer {
         if (meta.released.load(std::memory_order_acquire) == 0) {
           break;
         }
-        claimed_total += meta.claimed;
+        claimed_total += meta.claimed.load(std::memory_order_relaxed);
         ++releasable_count;
       }
 
@@ -694,7 +747,145 @@ class VarSlotConsumer {
   }
 
  private:
+  VarSlotDataPacket<T> ReadOne() {
+    for (;;) {
+      auto sequence = ring_->cons_seq_.load(std::memory_order_acquire);
+      auto &meta = ring_->meta_for(sequence);
+      const auto curr_turn = meta.turn.load(std::memory_order_acquire);
+      const auto expected_pub = ring_->meta_turn(sequence) * 4 + 2;
+      const auto expected_can = ring_->meta_turn(sequence) * 4 + 3;
+
+      if (curr_turn == expected_pub) {
+        if (ring_->cons_seq_.compare_exchange_weak(sequence, sequence + 1, std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+          return VarSlotDataPacket<T>{ring_.get(), sequence, 1};
+        }
+        varslot_detail::CpuRelax();
+        continue;
+      }
+
+      if (curr_turn == expected_can) {
+        if (ring_->cons_seq_.compare_exchange_weak(sequence, sequence + 1, std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+          meta.released.store(1, std::memory_order_release);
+          AdvanceRelease(ring_.get());
+        } else {
+          varslot_detail::CpuRelax();
+        }
+        continue;
+      }
+
+      return VarSlotDataPacket<T>{};
+    }
+  }
+
+  template <typename Condition>
+  VarSlotDataPacket<T> ReadOneOrWait(const std::chrono::milliseconds timeout, Condition other_condition) {
+    for (size_t i = 0; i < varslot_detail::kSpinWaitIterations; ++i) {
+      if (auto packet = ReadOne()) {
+        return packet;
+      }
+      if (other_condition()) {
+        return VarSlotDataPacket<T>{};
+      }
+      varslot_detail::CpuRelax();
+    }
+
+    VarSlotDataPacket<T> packet;
+    if (!ring_->enable_notify_) {
+      auto deadline = std::chrono::steady_clock::now() + timeout;
+      varslot_detail::Backoff backoff;
+      while (!(packet = ReadOne())) {
+        if (other_condition()) {
+          return VarSlotDataPacket<T>{};
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+          return VarSlotDataPacket<T>{};
+        }
+        backoff();
+      }
+      return packet;
+    }
+
+    ring_->prod_notifier_.wait_for(timeout, [&] { return static_cast<bool>(packet = ReadOne()) || other_condition(); });
+    return packet;
+  }
+
+  template <typename Condition>
+  VarSlotDataPacket<T> ReadOneOrWait(Condition other_condition) {
+    for (size_t i = 0; i < varslot_detail::kSpinWaitIterations; ++i) {
+      if (auto packet = ReadOne()) {
+        return packet;
+      }
+      if (other_condition()) {
+        return VarSlotDataPacket<T>{};
+      }
+      varslot_detail::CpuRelax();
+    }
+
+    VarSlotDataPacket<T> packet;
+    if (!ring_->enable_notify_) {
+      varslot_detail::Backoff backoff;
+      while (!(packet = ReadOne())) {
+        if (other_condition()) {
+          return VarSlotDataPacket<T>{};
+        }
+        backoff();
+      }
+      return packet;
+    }
+
+    ring_->prod_notifier_.wait([&] { return static_cast<bool>(packet = ReadOne()) || other_condition(); });
+    return packet;
+  }
+
+  bool TryConsumePending(T& value) {
+    if (!has_pending_chunk_) {
+      return false;
+    }
+
+    value = pending_chunk_.data[pending_index_++];
+    if (pending_index_ == pending_chunk_.size) {
+      Release(VarSlotDataPacket<T>{ring_.get(), pending_sequence_, 1});
+      pending_chunk_ = queue::Packet<T>{};
+      pending_index_ = 0;
+      pending_sequence_ = 0;
+      has_pending_chunk_ = false;
+    }
+    return true;
+  }
+
+  bool ConsumeClaimedPacket(T& value, VarSlotDataPacket<T>& packet) {
+    if (!packet) {
+      return false;
+    }
+
+    while (auto chunk = packet.next()) {
+      if (chunk.size == 0) {
+        continue;
+      }
+
+      value = chunk.data[0];
+      if (chunk.size == 1) {
+        Release(packet);
+      } else {
+        pending_chunk_ = chunk;
+        pending_index_ = 1;
+        pending_sequence_ = packet.sequence_;
+        has_pending_chunk_ = true;
+      }
+      return true;
+    }
+
+    Release(packet);
+    return false;
+  }
+
   std::shared_ptr<VarSlotMq<T>> ring_;
+  queue::Packet<T> pending_chunk_{};
+  size_t pending_index_{0};
+  uint32_t pending_sequence_{0};
+  bool has_pending_chunk_{false};
 };
 
 }  // namespace mpmc

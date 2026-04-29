@@ -9,6 +9,7 @@
 #include <new>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
 #include "lite_notifier.h"
 #include "power_of_two.h"
@@ -392,6 +393,36 @@ class SlotProducer {
     reservation = {};
   }
 
+  bool TryPush(const T& value) {
+    auto reservation = Reserve(1);
+    if (!reservation) return false;
+    reservation.data[0] = value;
+    Commit(reservation, 1);
+    return true;
+  }
+
+  bool TryPush(T&& value) {
+    auto reservation = Reserve(1);
+    if (!reservation) return false;
+    reservation.data[0] = std::move(value);
+    Commit(reservation, 1);
+    return true;
+  }
+
+  void Push(const T& value) {
+    auto reservation = ReserveOrWait(1);
+    assert(reservation);
+    reservation.data[0] = value;
+    Commit(reservation, 1);
+  }
+
+  void Push(T&& value) {
+    auto reservation = ReserveOrWait(1);
+    assert(reservation);
+    reservation.data[0] = std::move(value);
+    Commit(reservation, 1);
+  }
+
   void Flush(const std::chrono::milliseconds wait_time = std::chrono::milliseconds(1000)) const {
     (void)wait_time;
     if (ring_->enable_notify_) {
@@ -535,6 +566,26 @@ class SlotConsumer {
     }
   }
 
+  bool TryPop(T& value) {
+    if (TryConsumePending(value)) {
+      return true;
+    }
+    auto packet = ReadOne();
+    return ConsumeClaimedPacket(value, packet);
+  }
+
+  void Pop(T& value) {
+    if (TryConsumePending(value)) {
+      return;
+    }
+    while (true) {
+      auto packet = ReadOneOrWait([] { return false; });
+      if (ConsumeClaimedPacket(value, packet)) {
+        return;
+      }
+    }
+  }
+
   void Release(const SlotDataPacket<T> &packet) const {
     if (!packet.releasable_) return;
     for (size_t i = 0; i < packet.count_; ++i) {
@@ -547,9 +598,141 @@ class SlotConsumer {
   }
 
  private:
+  SlotDataPacket<T> ReadOne() {
+    auto tail = ring_->tail_.load(std::memory_order_acquire);
+    slot_detail::Backoff backoff;
+    for (;;) {
+      auto &meta = ring_->meta_[ring_->idx(tail)];
+      const auto expected_turn = ring_->turn(tail) + 1;
+      auto head = ring_->head_.load(std::memory_order_acquire);
+      if (tail >= head) {
+        return SlotDataPacket<T>{};
+      }
+
+      if (meta.turn.load(std::memory_order_acquire) == expected_turn) {
+        if (ring_->tail_.compare_exchange_weak(tail, tail + 1, std::memory_order_relaxed)) {
+          return SlotDataPacket<T>{ring_.get(), tail, 1};
+        }
+      } else {
+        const auto prev_tail = tail;
+        tail = ring_->tail_.load(std::memory_order_acquire);
+        if (tail == prev_tail) {
+          return SlotDataPacket<T>{};
+        }
+      }
+      backoff();
+    }
+  }
+
+  template <typename Condition>
+  SlotDataPacket<T> ReadOneOrWait(const std::chrono::milliseconds timeout, Condition other_condition) {
+    for (size_t i = 0; i < slot_detail::kSpinWaitIterations; ++i) {
+      if (auto packet = ReadOne()) {
+        return packet;
+      }
+      if (other_condition()) {
+        return SlotDataPacket<T>{};
+      }
+      slot_detail::CpuRelax();
+    }
+
+    SlotDataPacket<T> packet;
+    if (!ring_->enable_notify_) {
+      auto deadline = std::chrono::steady_clock::now() + timeout;
+      slot_detail::Backoff backoff;
+      while (!(packet = ReadOne())) {
+        if (other_condition()) {
+          return SlotDataPacket<T>{};
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+          return SlotDataPacket<T>{};
+        }
+        backoff();
+      }
+      return packet;
+    }
+
+    ring_->prod_notifier_.wait_for(timeout, [&] { return static_cast<bool>(packet = ReadOne()) || other_condition(); });
+    return packet;
+  }
+
+  template <typename Condition>
+  SlotDataPacket<T> ReadOneOrWait(Condition other_condition) {
+    for (size_t i = 0; i < slot_detail::kSpinWaitIterations; ++i) {
+      if (auto packet = ReadOne()) {
+        return packet;
+      }
+      if (other_condition()) {
+        return SlotDataPacket<T>{};
+      }
+      slot_detail::CpuRelax();
+    }
+
+    SlotDataPacket<T> packet;
+    if (!ring_->enable_notify_) {
+      slot_detail::Backoff backoff;
+      while (!(packet = ReadOne())) {
+        if (other_condition()) {
+          return SlotDataPacket<T>{};
+        }
+        backoff();
+      }
+      return packet;
+    }
+
+    ring_->prod_notifier_.wait([&] { return static_cast<bool>(packet = ReadOne()) || other_condition(); });
+    return packet;
+  }
+
+  bool TryConsumePending(T& value) {
+    if (!has_pending_chunk_) {
+      return false;
+    }
+
+    value = pending_chunk_.data[pending_index_++];
+    if (pending_index_ == pending_chunk_.size) {
+      Release(SlotDataPacket<T>{ring_.get(), pending_sequence_, 1});
+      pending_chunk_ = queue::Packet<T>{};
+      pending_index_ = 0;
+      pending_sequence_ = 0;
+      has_pending_chunk_ = false;
+    }
+    return true;
+  }
+
+  bool ConsumeClaimedPacket(T& value, SlotDataPacket<T>& packet) {
+    if (!packet) {
+      return false;
+    }
+
+    while (auto chunk = packet.next()) {
+      if (chunk.size == 0) {
+        continue;
+      }
+
+      value = chunk.data[0];
+      if (chunk.size == 1) {
+        Release(packet);
+      } else {
+        pending_chunk_ = chunk;
+        pending_index_ = 1;
+        pending_sequence_ = packet.sequence_;
+        has_pending_chunk_ = true;
+      }
+      return true;
+    }
+
+    Release(packet);
+    return false;
+  }
+
   static constexpr size_t kMaxReadBatch = 8;
 
   std::shared_ptr<SlotMq<T>> ring_;
+  queue::Packet<T> pending_chunk_{};
+  size_t pending_index_{0};
+  uint32_t pending_sequence_{0};
+  bool has_pending_chunk_{false};
 };
 
 }  // namespace mpmc
