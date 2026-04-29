@@ -321,3 +321,150 @@ Each record should include:
   - Treat `SlotMq` as the general-purpose MPMC choice.
   - Switch to `VarSlotMq` when your producers naturally emit bursts / packets / batched reservations and you are optimizing for throughput more than for the cleanest `p99`.
 
+## 2026-04-29 - Logging-style `SlotMq` vs `VarSlotMq` benchmark
+
+- Change:
+  - Added `bench/logging_compare.cpp` for producer-heavy async-logging style workloads.
+  - Added `bench/format_logging_results.py` to generate a Markdown recommendation report from the CSV output.
+- Scope:
+  - Fixed log record sizes `64B`, `128B`, `256B`.
+  - Producer-heavy configs `4x1`, `8x1`, `8x2`, `16x1`.
+  - Metrics: records/s, MiB/s, `p50`, `p99`.
+- Command:
+  - `timeout 240 ./build/bench/logging_compare --messages=25000 --capacity=8192 --sample-stride=32 --csv=bench/results/logging_compare_20260429.csv`
+  - `python3 bench/format_logging_results.py bench/results/logging_compare_20260429.csv bench/results/logging_compare_20260429.md`
+- Result files:
+  - `bench/results/logging_compare_20260429.csv`
+  - `bench/results/logging_compare_20260429.md`
+- Key metrics:
+  - Queue summary:
+    - `slotmq`: avg `9.51M records/s`, avg `1395.62 MiB/s`, avg `p99 1128.72 us`, throughput wins `12/12`.
+    - `varslotmq`: avg `4.08M records/s`, avg `586.55 MiB/s`, avg `p99 2128.88 us`, throughput wins `0/12`.
+  - Representative cases:
+    - `64B, 4x1`: `slotmq 12.48M records/s, p99 30.62 us` vs `varslotmq 5.52M, p99 7.21 us`
+    - `128B, 8x2`: `slotmq 10.31M, p99 1343.92 us` vs `varslotmq 3.67M, p99 76.38 us`
+    - `256B, 8x1`: `slotmq 12.85M, p99 241.50 us` vs `varslotmq 3.81M, p99 168.92 us`
+- Baseline comparison:
+  - This logging-style matrix is stricter than the earlier general queue matrix because every producer emits exactly one log record per reservation.
+  - Under that constraint, the previous project guidance is reinforced: `SlotMq` is the stronger default when the logging pipeline is fundamentally one-record-per-enqueue.
+- Conclusion:
+  - For async logging with one committed record per reservation, prefer `SlotMq`.
+  - Keep `VarSlotMq` for pipelines that may later aggregate records into packet-style batches; it is not the best default for the fixed-record logging path.
+
+## 2026-04-29 - Mixed-size logging benchmark (`64B/128B/256B` pattern)
+
+- Change:
+  - Added `bench/logging_variable_compare.cpp` for variable-size log-message workloads.
+  - Added `bench/format_logging_variable_results.py` to summarize logical-throughput vs reserved-byte-throughput.
+- Scope:
+  - Repeating message-size pattern: `64B`, `128B`, `256B`.
+  - `SlotMq` uses fixed `256B` slots; `VarSlotMq` reserves exact word counts.
+  - Producer-heavy configs `4x1`, `8x1`, `8x2`, `16x1`.
+- Command:
+  - `timeout 240 ./build/bench/logging_variable_compare --messages=25000 --capacity=8192 --sample-stride=32 --csv=bench/results/logging_variable_compare_20260429.csv`
+  - `python3 bench/format_logging_variable_results.py bench/results/logging_variable_compare_20260429.csv bench/results/logging_variable_compare_20260429.md`
+- Result files:
+  - `bench/results/logging_variable_compare_20260429.csv`
+  - `bench/results/logging_variable_compare_20260429.md`
+- Key metrics:
+  - Queue summary:
+    - `slotmq`: avg `4.64M msg/s`, avg logical `661.21 MiB/s`, avg reserved `1133.50 MiB/s`, avg `p99 2283.92 us`, logical-throughput wins `3/4`.
+    - `varslotmq`: avg `3.58M msg/s`, avg logical `509.77 MiB/s`, avg reserved `509.77 MiB/s`, avg `p99 1846.76 us`, logical-throughput wins `1/4`.
+  - Representative cases:
+    - `4x1`: `varslotmq 726.81 logical MiB/s` vs `slotmq 662.55` (VarSlot wins the low-contention mixed-size case)
+    - `8x1`: `slotmq 712.04 logical MiB/s` vs `varslotmq 500.09`
+    - `16x1`: `slotmq 623.75 logical MiB/s` vs `varslotmq 332.28`
+- Baseline comparison:
+  - Compared with the fixed-size logging benchmark above, mixed-size reservations improve `VarSlotMq` relative standing because it no longer pays the same wasted-slot overhead as `SlotMq` on `64B` and `128B` messages.
+  - Even so, the current implementation still leaves `SlotMq` ahead in most producer-heavy cases.
+- Conclusion:
+  - Mixed message sizes narrow the gap, and `VarSlotMq` can win at low contention when byte-precise reservations matter.
+  - For the current implementation, `SlotMq` remains the default recommendation unless memory efficiency or future burst/batch semantics are more important than raw throughput.
+
+## 2026-04-29 - Weighted-random mixed-size logging benchmark (`70/20/10`)
+
+- Change:
+  - Extended `bench/logging_variable_compare.cpp` to support `repeat` and `random` size distributions with configurable `--sizes` / `--weights`.
+- Scope:
+  - Random-weighted message sizes: `64B/128B/256B = 70%/20%/10%`.
+  - Producer-heavy configs `4x1`, `8x1`, `8x2`, `16x1`.
+  - Compared logical throughput, reserved-byte throughput, and latency.
+- Command:
+  - `timeout 240 ./build/bench/logging_variable_compare --distribution=random --sizes=64,128,256 --weights=70,20,10 --messages=25000 --capacity=8192 --sample-stride=32 --csv=bench/results/logging_variable_compare_random_20260429.csv`
+  - `python3 bench/format_logging_variable_results.py bench/results/logging_variable_compare_random_20260429.csv bench/results/logging_variable_compare_random_20260429.md`
+- Result files:
+  - `bench/results/logging_variable_compare_random_20260429.csv`
+  - `bench/results/logging_variable_compare_random_20260429.md`
+- Key metrics:
+  - Queue summary:
+    - `slotmq`: avg `4.89M msg/s`, avg logical `448.09 MiB/s`, avg reserved `1193.50 MiB/s`, avg `p99 2114.74 us`, logical-throughput wins `3/4`.
+    - `varslotmq`: avg `3.81M msg/s`, avg logical `349.13 MiB/s`, avg reserved `349.13 MiB/s`, avg `p99 1660.71 us`, logical-throughput wins `1/4`.
+  - Representative cases:
+    - `4x1`: `varslotmq 494.26 logical MiB/s` vs `slotmq 486.77` (VarSlot wins the lowest-contention random-weighted case)
+    - `8x2`: `slotmq 441.40 logical MiB/s` vs `varslotmq 329.07`
+    - `16x1`: `slotmq 417.80 logical MiB/s` vs `varslotmq 237.53`
+- Baseline comparison:
+  - Versus the equal-cycle `64/128/256` repeat pattern, skewing traffic toward `64B` improves `VarSlotMq`'s space-efficiency case but does not flip the overall winner.
+  - `SlotMq` still dominates most producer-heavy configs, even while paying a higher reserved-byte cost.
+- Conclusion:
+  - Randomized variable-size logging narrows the throughput gap slightly, but `SlotMq` remains the pragmatic default under current implementation quality.
+  - `VarSlotMq` is most attractive when byte-precise reservation and low-contention producer layouts matter more than absolute throughput.
+
+## 2026-04-29 - Small-message-heavy random logging benchmark (`85/10/5`)
+
+- Change:
+  - Reused the weighted-random distribution support in `bench/logging_variable_compare.cpp` to model a more log-like small-message-heavy traffic mix.
+- Scope:
+  - Random-weighted message sizes: `64B/128B/256B = 85%/10%/5%`.
+  - Producer-heavy configs `4x1`, `8x1`, `8x2`, `16x1`.
+  - Compared logical throughput, reserved-byte throughput, and latency.
+- Command:
+  - `timeout 240 ./build/bench/logging_variable_compare --distribution=random --sizes=64,128,256 --weights=85,10,5 --messages=25000 --capacity=8192 --sample-stride=32 --csv=bench/results/logging_variable_compare_smallheavy_20260429.csv`
+  - `python3 bench/format_logging_variable_results.py bench/results/logging_variable_compare_smallheavy_20260429.csv bench/results/logging_variable_compare_smallheavy_20260429.md`
+- Result files:
+  - `bench/results/logging_variable_compare_smallheavy_20260429.csv`
+  - `bench/results/logging_variable_compare_smallheavy_20260429.md`
+- Key metrics:
+  - Queue summary:
+    - `slotmq`: avg `5.57M msg/s`, avg logical `425.75 MiB/s`, avg reserved `1360.82 MiB/s`, avg `p99 1885.05 us`, logical-throughput wins `4/4`.
+    - `varslotmq`: avg `3.70M msg/s`, avg logical `282.42 MiB/s`, avg reserved `282.42 MiB/s`, avg `p99 1477.68 us`, logical-throughput wins `0/4`.
+  - Representative cases:
+    - `4x1`: `slotmq 537.67 logical MiB/s` vs `varslotmq 392.01`
+    - `8x2`: `slotmq 385.81 logical MiB/s` vs `varslotmq 273.81`
+    - `16x1`: `slotmq 358.02 logical MiB/s` vs `varslotmq 195.87`
+- Baseline comparison:
+  - Versus the `70/20/10` run above, pushing the mix even harder toward `64B` does **not** help `VarSlotMq` enough to reclaim the low-contention win.
+  - In this more logging-like skew, `SlotMq` wins every tested configuration despite spending far more reserved bytes.
+- Conclusion:
+  - If your real-world log stream is dominated by small records, current `SlotMq` throughput still outweighs its slot waste.
+  - `VarSlotMq` remains a space-efficiency and future-batching option, not the default throughput choice for a small-message-heavy logger.
+
+## 2026-04-29 - 128B-centric random logging benchmark (`90/8/2`)
+
+- Change:
+  - Extended `bench/logging_variable_compare.cpp` so `SlotMq` fixed-slot size is chosen from the largest configured message (`256/512/1024` dispatch), enabling realistic occasional-large-record profiles.
+- Scope:
+  - Random-weighted message sizes: `128B/256B/512B = 90%/8%/2%`.
+  - Producer-heavy configs `4x1`, `8x1`, `8x2`, `16x1`.
+  - Compared logical throughput, reserved-byte throughput, and latency.
+- Command:
+  - `timeout 240 ./build/bench/logging_variable_compare --distribution=random --sizes=128,256,512 --weights=90,8,2 --messages=25000 --capacity=8192 --sample-stride=32 --csv=bench/results/logging_variable_compare_128center_20260429.csv`
+  - `python3 bench/format_logging_variable_results.py bench/results/logging_variable_compare_128center_20260429.csv bench/results/logging_variable_compare_128center_20260429.md`
+- Result files:
+  - `bench/results/logging_variable_compare_128center_20260429.csv`
+  - `bench/results/logging_variable_compare_128center_20260429.md`
+- Key metrics:
+  - Queue summary:
+    - `slotmq`: avg `4.96M msg/s`, avg logical `690.72 MiB/s`, avg reserved `2423.39 MiB/s`, avg `p99 2014.43 us`, logical-throughput wins `3/4`.
+    - `varslotmq`: avg `3.74M msg/s`, avg logical `521.06 MiB/s`, avg reserved `521.06 MiB/s`, avg `p99 4107.81 us`, logical-throughput wins `1/4`.
+  - Representative cases:
+    - `4x1`: `varslotmq 770.06 logical MiB/s` vs `slotmq 682.70` (VarSlot wins the lowest-contention 128B-centric case)
+    - `8x2`: `slotmq 749.64 logical MiB/s` vs `varslotmq 418.78`
+    - `16x1`: `slotmq 584.32 logical MiB/s` vs `varslotmq 372.98`
+- Baseline comparison:
+  - Relative to the earlier `64/128/256`-dominant profiles, moving the center of gravity to `128B` improves the absolute logical throughput of both queues.
+  - `VarSlotMq` still benefits at `4x1`, but once producer pressure rises, `SlotMq` regains a clear lead despite paying for `512B` fixed slots.
+- Conclusion:
+  - For a more realistic “logs are usually around 128 bytes, occasionally larger” workload, `SlotMq` is still the safer throughput default.
+  - `VarSlotMq` remains worth considering only when low-contention producer layouts and byte-precise reservation are more important than sustained producer-heavy throughput.
+

@@ -80,12 +80,6 @@
 **验收标准**: `spsc` 单核通信测试吞吐量达到理论物理内存带宽极限。
 
 
-## 14. `VarSlotMq` / `SlotMq` 日志库场景专项基准
-**背景**: 当前通用 benchmark 已覆盖固定 payload 和线程矩阵，但还没有贴近日志库真实写入模式的专项压测。日志系统通常会持续写入中等大小消息，单条日志负载常落在 `64B` 到 `256B` 区间。
-**根因**: 现有跑分更偏通用队列能力评估，无法直接回答“在日志库场景下，`VarSlotMq` 和 `SlotMq` 哪个更合适、差距多大”。
-**建议方案**: 分别基于 `VarSlotMq` 和 `zeroring::mpmc::SlotMq` 编写日志库风格 benchmark 用例，模拟多线程持续写日志；消息大小覆盖 `64B`、`128B`、`256B`（必要时可加入随机混合分布），输出吞吐、`p50/p99` 延迟及不同生产者/消费者配置下的对比结果。
-**验收标准**: 产出可重复执行的专项 benchmark 与结果报告，明确 `VarSlotMq` 和 `SlotMq` 在日志写入场景（`64B`~`256B`）下的性能差距与适用建议。
-
 
 ## 16. `VarSlotMq`：Producer 热点分散（`prod_seq_` / `payload_head_` / `payload_tail_`）
 **背景**: 当前 producer 每次 `Reserve()` 至少都会竞争 `prod_seq_` 与 `payload_head_`，并频繁读取跨核更新的 `payload_tail_`。在 burst producer 或高 producer 数量下，这些全局原子仍是明显热点。

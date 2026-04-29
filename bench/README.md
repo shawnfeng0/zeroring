@@ -66,6 +66,85 @@ This run compares `VarSlotMq` (shared arena + variable-size packet reservation) 
 ./build/bench/varslot_compare --messages=120000 --csv=bench/results/varslot_compare.csv
 ```
 
+## Logging-style `VarSlotMq` vs `SlotMq` comparison
+
+This run narrows the scope to async-logging style workloads: one committed log record per reservation, medium payloads, and producer-heavy thread layouts.
+
+- fixed record sizes: `64B`, `128B`, `256B`
+- default configs: `4x1`, `8x1`, `8x2`, `16x1`
+- metrics: records/s, MiB/s, `p50`, `p99`
+
+```bash
+./build/bench/logging_compare --messages=40000 --csv=bench/results/logging_compare.csv
+python3 bench/format_logging_results.py bench/results/logging_compare.csv
+```
+
+Optional arguments:
+
+- `--capacity=<N>` queue slot/descriptors per run (default: `8192`)
+- `--sample-stride=<N>` sample one latency every `N` messages (default: `32`)
+- `--configs=<PxC,...>` override the default logging matrix
+
+## Mixed-size logging comparison
+
+This run models variable-size log messages with either a repeating or weighted-random size distribution:
+
+- default repeat pattern: `64B -> 128B -> 256B`
+- optional random-weighted mode via `--distribution=random --sizes=... --weights=...`
+- `SlotMq` uses one fixed slot per log message, sized to the largest configured message in `--sizes`
+- `VarSlotMq` reserves the exact word count for each message
+- metrics include both logical throughput and reserved-byte throughput so wasted slot space is visible
+
+```bash
+./build/bench/logging_variable_compare --messages=25000 --csv=bench/results/logging_variable_compare.csv
+python3 bench/format_logging_variable_results.py bench/results/logging_variable_compare.csv
+```
+
+Optional arguments:
+
+- `--capacity=<N>` queue slot/descriptors per run (default: `8192`)
+- `--sample-stride=<N>` sample one latency every `N` messages (default: `32`)
+- `--configs=<PxC,...>` override the default mixed-size matrix
+- `--distribution=repeat|random` choose repeat or weighted-random size selection
+- `--sizes=<a,b,c>` comma-separated message sizes in bytes (default: `64,128,256`)
+- `--weights=<a,b,c>` comma-separated weights for random mode (default: `1,1,1`)
+
+Example random-weighted run (roughly `70% 64B`, `20% 128B`, `10% 256B`):
+
+```bash
+./build/bench/logging_variable_compare \
+  --distribution=random \
+  --sizes=64,128,256 \
+  --weights=70,20,10 \
+  --messages=25000 \
+  --csv=bench/results/logging_variable_compare_random.csv
+python3 bench/format_logging_variable_results.py bench/results/logging_variable_compare_random.csv
+```
+
+More log-like small-message-heavy run (roughly `85% 64B`, `10% 128B`, `5% 256B`):
+
+```bash
+./build/bench/logging_variable_compare \
+  --distribution=random \
+  --sizes=64,128,256 \
+  --weights=85,10,5 \
+  --messages=25000 \
+  --csv=bench/results/logging_variable_compare_smallheavy.csv
+python3 bench/format_logging_variable_results.py bench/results/logging_variable_compare_smallheavy.csv
+```
+
+128B-centric run with occasional larger records (roughly `90% 128B`, `8% 256B`, `2% 512B`):
+
+```bash
+./build/bench/logging_variable_compare \
+  --distribution=random \
+  --sizes=128,256,512 \
+  --weights=90,8,2 \
+  --messages=25000 \
+  --csv=bench/results/logging_variable_compare_128center.csv
+python3 bench/format_logging_variable_results.py bench/results/logging_variable_compare_128center.csv
+```
+
 ## Focused notify optimization comparison
 
 When changing queue wakeup policy, the full matrix can be noisy. This helper script repeatedly runs two

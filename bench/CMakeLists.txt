@@ -37,3 +37,9 @@ target_link_libraries(slotmq_wrap_compare PRIVATE zeroring)
 add_executable(varslot_compare varslot_compare.cpp)
 target_link_libraries(varslot_compare PRIVATE zeroring)
 
+add_executable(logging_compare logging_compare.cpp)
+target_link_libraries(logging_compare PRIVATE zeroring)
+
+add_executable(logging_variable_compare logging_variable_compare.cpp)
+target_link_libraries(logging_variable_compare PRIVATE zeroring)
+
