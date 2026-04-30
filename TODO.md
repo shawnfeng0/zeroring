@@ -38,12 +38,6 @@
 **验收标准**: `4x1`、`4x4` benchmark 中 producer contention 场景吞吐有可观提升，并保持现有正确性测试通过。
 
 
-## 10. `SlotMq/SpscMq`: 引入底层 CPU 预取指令 (Hardware Prefetching)
-**背景**: 在现在的基准测试中，我们已经解耦了元数据 `turn` 和 `data`，极大地提高了缓存命中率。但对于极高吞吐下的延迟要求，CPU 仍然需要串行等待数据加载。
-**根因**: 当 Consumer 检查到 `turn` 就绪时，接着才去读取 `data`，这两步访问内存是强依赖且异地的（SoA结构）。在内存级并行度 (MLP) 上，没有给硬件足够的时间去提前把 `data` Cache Line 抓取过来。
-**建议方案**: 在 Producer 计算出预留的目标 `head`、和 Consumer 刚探测到当前 `tail` 仍属于己方管辖时，立即调用 `__builtin_prefetch(&data[head + lookahead], 1, 1)` 等软件预取指令。
-**验收标准**: P99 延迟在高吞吐 `1x1` 或 `4x4` 模型下发生进一步右移或下降，吞吐在 `256B` 时有进一步提升。
-
 ## 11. 支持泛型的对象生命周期管理与非 Trivially Copyable 支持
 **背景**: 当前无论是 `mpmc` 还是优化的 `mpmc_slot` 以及 `spsc`，都限制存取的对象必须是可平凡复制的 (`static_assert(std::is_trivially_copyable_v<T>)`)。
 **根因**: 出于性能极致压榨的考虑，目前系统完全围绕着连续数组指针的偏移或直接引用暴露（Data Packet），且没有分离对象的 Construction 和 Destruction。
