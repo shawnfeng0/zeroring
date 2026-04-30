@@ -19,6 +19,7 @@
 ## 5. `VarSlotMq` Consumer Release 串行化热点拆解
 **背景**: 当前读侧热点不再是旧 `consumer_state_.tail / descriptor_state_.tail`，而是 `VarSlotMq` 的 `release_seq_` 与 `AdvanceRelease()`；多 consumer release 时会集中竞争同一个回收前沿。
 **根因**: `Release()` 通过 per-descriptor released bit 标记完成，但 payload/descriptors 的实际回收仍必须沿 `release_seq_` 连续推进。简单地让非前沿 release 只置位、只有 `packet.sequence_ == release_seq_` 才调用 `AdvanceRelease()`，在短 A/B 中导致 `varslot_compare reserve=1 4x4` 稳定超时，说明前沿推进存在被遗漏或严重延迟的并发窗口，不能直接保留。
+  - 2026-05-01 实验记录：尝试过单 advancer + pending request 的 `release_seq_` drain 串行化，`release_frontier_progress` / VarSlot 全量 / TSAN targeted 均通过，短矩阵无超时；但 benchmark 结果 mixed，`reserve=1 4x4` 与 logging 有收益，`reserve=16 4x4` 吞吐约 -15%，暂不保留。
 **建议方案**: 重新设计 release 推进触发条件，确保任何释放前沿的线程或后续可见事件都能可靠推进 `release_seq_`；可评估 bounded retry、CAS 失败后重检、轻量 helper/steal、或把“是否需要推进”编码到更明确的状态位中，避免每次无效扫描但不能丢失回收进度。
 **验收标准**: 新增/保留乱序 release 回归测试；`MpmcVarSlotRingTest.*` 全部通过；短矩阵 `4x4/8x8` release contention 与变量日志场景无超时，并在吞吐或 p99 上呈现可重复正收益后才删除本项。
 
