@@ -64,3 +64,37 @@ TEST(BipBufferTestSingle, singl_producer_single_consumer) {
   spsc<zeroring::spsc::Mq<uint32_t>>(1 << 14, 1024 * 1024);
   spsc<zeroring::spsc::Mq<uint32_t>>(1 << 16, 1024 * 1024);
 }
+
+TEST(BipBufferTestSingle, producer_refreshes_cached_tail_before_wrap_reserve) {
+  using Queue = zeroring::spsc::Mq<uint32_t>;
+  const auto queue = Queue::Create(8);
+  Queue::Producer producer(queue);
+  Queue::Consumer consumer(queue);
+
+  auto first = producer.Reserve(6);
+  ASSERT_TRUE(first);
+  for (uint32_t i = 0; i < 6; ++i) {
+    first.data[i] = i;
+  }
+  producer.Commit(first, 6);
+
+  for (uint32_t expected = 0; expected < 3; ++expected) {
+    uint32_t value = 0;
+    consumer.Pop(value);
+    ASSERT_EQ(value, expected);
+  }
+
+  ASSERT_FALSE(producer.Reserve(5));
+
+  for (uint32_t expected = 3; expected < 5; ++expected) {
+    uint32_t value = 0;
+    consumer.Pop(value);
+    ASSERT_EQ(value, expected);
+  }
+
+  auto wrapped = producer.Reserve(5);
+  ASSERT_TRUE(wrapped);
+  ASSERT_EQ(wrapped.capacity, 5u);
+  ASSERT_TRUE(wrapped.wrapped);
+}
+

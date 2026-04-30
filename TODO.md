@@ -44,11 +44,3 @@
 **建议方案**: 提供一个高阶 API 包装层或者在 Storage 内部改用 Placement New / 显式析构管理。可以使用 RingBuffer 作为 Object Pool，Producer 获取未初始化或已析构的内存，Consumer 负责就地消费并调用析构。
 **验收标准**: 能够向队列中 push 和 pop 包含 `std::string` 或 `std::shared_ptr` 的复杂对象且 Valgrind/Asan 内存泄漏检测通过。
 
-## 12. SPSC 专属特优版 (本地缓存/降级元数据)
-**背景**: Single Producer Single Consumer (SPSC) 是最快的拓扑模型，但现有的底层机制为了兼容多核抢占，依然留有较多的防御和原子开销。
-**根因**: 现在的 `mpmc_slot` 的确可以跑 1x1，原生 `spsc` 虽然没有 CAS 但仍在频读原子变量。SPSC 场景本质上不需要 CAS 和复杂的 turn 仲裁，因为数据生产消费天然存在单向独立性。
-**建议方案**: 为单收单发模型编写高度定制的影子缓存指针 (Shadow Head/Tail)。Producer 缓存 consumer_tail 以减少对读核的跨向窃听，Consumer 同理。甚至结合 SoA 可以把同步开销降到纳秒级别。
-**验收标准**: `spsc` 单核通信测试吞吐量达到理论物理内存带宽极限。
-
-
-

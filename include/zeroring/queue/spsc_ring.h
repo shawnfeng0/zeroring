@@ -135,7 +135,8 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
 template <typename T>
 class Producer {
  public:
-  explicit Producer(const std::shared_ptr<Mq<T>>& ring) : ring_(ring) {}
+  explicit Producer(const std::shared_ptr<Mq<T>>& ring)
+      : ring_(ring), cached_out_(ring_->out_.load(std::memory_order_acquire)) {}
 
   /**
    * Reserve space of size, automatically retry until timeout
@@ -163,12 +164,17 @@ class Producer {
   Reservation<T> Reserve(const size_t size) {
     if (size == 0) return {};
 
-    const auto out = ring_->out_.load(std::memory_order_acquire);
     const auto in = ring_->in_.load(std::memory_order_relaxed);
+    auto out = cached_out_;
 
-    const auto unused = ring_->size() - (in - out);
+    auto unused = ring_->size() - (in - out);
     if (unused < size) {
-      return {};
+      out = ring_->out_.load(std::memory_order_acquire);
+      cached_out_ = out;
+      unused = ring_->size() - (in - out);
+      if (unused < size) {
+        return {};
+      }
     }
 
     // The current block has enough free space
@@ -177,6 +183,17 @@ class Producer {
     }
 
     // new_pos is in the next block
+    if ((out & ring_->mask()) >= size) {
+      return Reservation<T>{&ring_->data_[0], size, static_cast<uint32_t>(in), true};
+    }
+
+    out = ring_->out_.load(std::memory_order_acquire);
+    cached_out_ = out;
+    unused = ring_->size() - (in - out);
+    if (unused < size) {
+      return {};
+    }
+
     if ((out & ring_->mask()) >= size) {
       return Reservation<T>{&ring_->data_[0], size, static_cast<uint32_t>(in), true};
     }
@@ -256,12 +273,16 @@ class Producer {
 
  private:
   std::shared_ptr<Mq<T>> ring_;
+  uint32_t cached_out_;
 };
 
 template <typename T>
 class Consumer {
  public:
-  explicit Consumer(const std::shared_ptr<Mq<T>>& ring) : ring_(ring) {}
+  explicit Consumer(const std::shared_ptr<Mq<T>>& ring)
+      : ring_(ring),
+        cached_in_(ring_->in_.load(std::memory_order_acquire)),
+        cached_last_(ring_->last_.load(std::memory_order_relaxed)) {}
 
   /**
    * Gets a pointer to the contiguous block in the buffer, and returns the size of that block. automatically retry until
@@ -287,12 +308,18 @@ class Consumer {
   }
 
   DataPacket<T> Read() {
-    const auto in = ring_->in_.load(std::memory_order_acquire);
-    const auto last = ring_->last_.load(std::memory_order_relaxed);
     const auto out = ring_->out_.load(std::memory_order_relaxed);
+    auto in = cached_in_;
+    auto last = cached_last_;
 
     if (out == in) {
-      return DataPacket<T>{static_cast<uint32_t>(out)};
+      in = ring_->in_.load(std::memory_order_acquire);
+      cached_in_ = in;
+      if (out == in) {
+        return DataPacket<T>{static_cast<uint32_t>(out)};
+      }
+      last = ring_->last_.load(std::memory_order_relaxed);
+      cached_last_ = last;
     }
 
     const auto cur_in = in & ring_->mask();
@@ -333,12 +360,18 @@ class Consumer {
 
  private:
   DataPacket<T> ReadOne() {
-    const auto in = ring_->in_.load(std::memory_order_acquire);
-    const auto last = ring_->last_.load(std::memory_order_relaxed);
     const auto out = ring_->out_.load(std::memory_order_relaxed);
+    auto in = cached_in_;
+    auto last = cached_last_;
 
     if (out == in) {
-      return DataPacket<T>{static_cast<uint32_t>(out)};
+      in = ring_->in_.load(std::memory_order_acquire);
+      cached_in_ = in;
+      if (out == in) {
+        return DataPacket<T>{static_cast<uint32_t>(out)};
+      }
+      last = ring_->last_.load(std::memory_order_relaxed);
+      cached_last_ = last;
     }
 
     const auto cur_in = in & ring_->mask();
@@ -386,6 +419,8 @@ class Consumer {
   }
 
   std::shared_ptr<Mq<T>> ring_;
+  uint32_t cached_in_;
+  uint32_t cached_last_;
 };
 
 }  // namespace spsc
