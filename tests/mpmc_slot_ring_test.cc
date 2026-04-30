@@ -179,6 +179,83 @@ TEST(MpmcSlotRingTest, discard_packet_releases_slot) {
   ASSERT_TRUE(saw_payload);
 }
 
+TEST(MpmcSlotRingTest, reserve_or_wait_for_multislot_wakes_after_relevant_release) {
+  const auto queue = SlotMq::CreateWithPayload(4, 2);
+  SlotMq::Producer producer(queue);
+  SlotMq::Producer waiting_producer(queue);
+  SlotMq::Consumer consumer(queue);
+
+  auto first = producer.Reserve(2);
+  ASSERT_TRUE(first);
+  first.data[0] = 1;
+  first.data[1] = 2;
+  producer.Commit(first, 2);
+
+  auto second = producer.Reserve(2);
+  ASSERT_TRUE(second);
+  second.data[0] = 3;
+  second.data[1] = 4;
+  producer.Commit(second, 2);
+
+  std::atomic<bool> waiter_ready{false};
+  std::atomic<bool> waiter_done{false};
+  std::thread waiter([&] {
+    waiter_ready.store(true, std::memory_order_release);
+    auto reservation = waiting_producer.ReserveOrWaitFor(2, std::chrono::milliseconds(200));
+    ASSERT_TRUE(reservation);
+    ASSERT_EQ(reservation.capacity, 2u);
+    waiter_done.store(true, std::memory_order_release);
+  });
+
+  while (!waiter_ready.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+  auto batch = consumer.Read();
+  ASSERT_TRUE(batch);
+  consumer.Release(batch);
+
+  waiter.join();
+  ASSERT_TRUE(waiter_done.load(std::memory_order_acquire));
+}
+
+TEST(MpmcSlotRingTest, reserve_or_wait_wraps_and_wakes_when_future_overlap_is_released) {
+  const auto queue = SlotMq::CreateWithPayload(4, 2);
+  SlotMq::Producer producer(queue);
+  SlotMq::Producer waiting_producer(queue);
+  SlotMq::Consumer consumer(queue);
+
+  for (uint32_t i = 0; i < 3; ++i) {
+    auto reservation = producer.Reserve(1);
+    ASSERT_TRUE(reservation);
+    reservation.data[0] = 10 + i;
+    producer.Commit(reservation, 1);
+  }
+
+  std::atomic<bool> waiter_ready{false};
+  std::atomic<bool> waiter_done{false};
+  std::thread waiter([&] {
+    waiter_ready.store(true, std::memory_order_release);
+    auto reservation = waiting_producer.ReserveOrWaitFor(2, std::chrono::milliseconds(200));
+    ASSERT_TRUE(reservation);
+    ASSERT_EQ(reservation.capacity, 2u);
+    waiter_done.store(true, std::memory_order_release);
+  });
+
+  while (!waiter_ready.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+  auto batch = consumer.Read();
+  ASSERT_TRUE(batch);
+  consumer.Release(batch);
+
+  waiter.join();
+  ASSERT_TRUE(waiter_done.load(std::memory_order_acquire));
+}
+
 static void slot_mpmc_stress_test(uint32_t producer_count,
                                   uint32_t consumer_count,
                                   uint32_t messages_per_producer,

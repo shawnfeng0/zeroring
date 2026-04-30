@@ -213,6 +213,30 @@ class SlotMq : public std::enable_shared_from_this<SlotMq<T>> {
     return shift;
   }
 
+  bool release_may_unblock_producer(const uint32_t released_sequence, const size_t released_count) const {
+    if (released_count == 0 || payload_per_slot_ <= 1) {
+      return false;
+    }
+
+    const auto head = head_.load(std::memory_order_acquire);
+    const auto head_idx = idx(head);
+    const auto available_contiguous = capacity_ - head_idx;
+
+    size_t max_claim_span = std::min(payload_per_slot_, available_contiguous);
+    if (enable_wrap_ && payload_per_slot_ > available_contiguous) {
+      max_claim_span = available_contiguous + payload_per_slot_;
+    }
+    if (max_claim_span == 0) {
+      return false;
+    }
+
+    const auto future_begin = static_cast<uint64_t>(released_sequence) + capacity_;
+    const auto future_end = future_begin + released_count - 1;
+    const auto claim_begin = static_cast<uint64_t>(head);
+    const auto claim_end = claim_begin + max_claim_span - 1;
+    return future_begin <= claim_end && claim_begin <= future_end;
+  }
+
   size_t idx(const uint32_t sequence) const { return static_cast<size_t>(sequence) & mask_; }
   uint32_t turn(const uint32_t sequence) const { return sequence << 1; }
 
@@ -592,7 +616,7 @@ class SlotConsumer {
       auto &meta = ring_->meta_[ring_->idx(packet.sequence_ + i)];
       meta.turn.store(ring_->turn(packet.sequence_ + i + ring_->capacity_) + 0, std::memory_order_release);
     }
-    if (ring_->enable_notify_) {
+    if (ring_->enable_notify_ && ring_->release_may_unblock_producer(packet.sequence_, packet.count_)) {
       ring_->cons_notifier_.notify_all();
     }
   }
