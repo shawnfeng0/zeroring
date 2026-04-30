@@ -127,6 +127,28 @@ This run compares `VarSlotMq` (shared arena + variable-size packet reservation) 
 ./build/bench/varslot_compare --messages=120000 --csv=bench/results/varslot_compare.csv
 ```
 
+## Producer claim contention comparison
+
+This focused benchmark isolates producer-side claim pressure for `SlotMq` and `VarSlotMq` by using non-blocking
+`Reserve()` loops and reporting reserve retry counts in addition to throughput/latency:
+
+- queues: `SlotMq`, `VarSlotMq`
+- default reserve sizes: `1,2,4,8,16,32`
+- default configs: `1x1`, `4x1`, `4x4`, `8x1`, `8x8`, `16x1`
+- extra metrics: `reserve_attempts`, `reserve_failures`, `failures_per_message`
+
+```bash
+./build/bench/producer_claim_compare --messages=50000 --csv=bench/results/producer_claim_compare.csv
+```
+
+Optional arguments:
+
+- `--messages=<N>` messages per producer (default: `50000`)
+- `--capacity=<N>` queue capacity in payload elements (default: `32768`)
+- `--sample-stride=<N>` sample one latency every `N` messages (default: `256`)
+- `--reserve-sizes=<a,b,c>` override the reserve-size matrix
+- `--configs=<PxC,...>` override the producer/consumer matrix
+
 ## Logging-style `VarSlotMq` vs `SlotMq` comparison
 
 This run narrows the scope to async-logging style workloads: one committed log record per reservation, medium payloads, and producer-heavy thread layouts.

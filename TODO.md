@@ -20,7 +20,17 @@
 ## 6. Producer 全局 Claim 热点分散
 **背景**: `zeroring::mpmc` 当前所有 producer 都会竞争 `producer_state_.state`，而业界领先实现通常通过 per-slot 或 per-producer 局部化状态减少集中 CAS。
 **根因**: Reserve 路径依赖单个全局原子来同时分配 byte ring 与 descriptor ring 位置，多生产者时容易形成共享热点。
-**建议方案**: 评估 producer 局部缓存、分段 claim、或拆分 byte/descriptor 分配状态，降低所有生产者争抢同一原子的频率。
-**验收标准**: `4x1`、`4x4` benchmark 中 producer contention 场景吞吐有可观提升，并保持现有正确性测试通过。
+**当前进展**: 
+- 当前真实热点分析确认：
+  - `VarSlotMq`: `prod_seq_`, `payload_head_`, `payload_tail_`
+  - `SlotMq`: `head_`
+- 已新增 `bench/producer_claim_compare.cpp` benchmark 来量化 claim 重试。
+- 已尝试 `VarSlotMq` payload preflight，结果 mixed/负向（`reserve=1 4x1 -53.1%`, `reserve=8 4x4 -48.1%` 等），不予保留。
+- 阶段结论：`VarSlotMq` 在大 reserve 下通常比 `SlotMq` 强；`reserve=1/2` producer-heavy 场景仍有高 p99/吞吐问题。
+**建议方案**: 后续优化不应直接改热路径，需先基于 benchmark 明确目标 case。继续评估更窄的 producer 局部缓存、分段 claim。
+**验收标准**: `producer_claim_compare` 的 `4x1`、`4x4` 场景吞吐提升无回退，并保持现有正确性测试通过。
+**阶段结论**: `VarSlotMq` 在 `reserve >= 4` 的 producer contention 场景整体优于 `SlotMq`；简单的 payload-space preflight 实验在部分场景有改善，但在 `4x1`/`4x4` 等矩阵出现明显吞吐回退，暂不保留。
+**建议方案**: 继续评估更窄的 producer 局部缓存、分段 claim、或拆分 byte/descriptor 分配状态，避免在每次 Reserve 前额外增加全局 payload head/tail 读。
+**验收标准**: `producer_claim_compare` 的 `4x1`、`4x4`、`8x1` contention 场景吞吐有可观提升，`reserve_failures` 不上升，并保持现有正确性测试通过。
 
 
