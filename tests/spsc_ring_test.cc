@@ -3,7 +3,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
+#include <chrono>
 #include <random>
 #include <thread>
 
@@ -96,5 +98,77 @@ TEST(BipBufferTestSingle, producer_refreshes_cached_tail_before_wrap_reserve) {
   ASSERT_TRUE(wrapped);
   ASSERT_EQ(wrapped.capacity, 5u);
   ASSERT_TRUE(wrapped.wrapped);
+}
+
+TEST(BipBufferTestSingle, no_notify_read_or_wait_observes_later_commit) {
+  using Queue = zeroring::spsc::Mq<uint32_t>;
+  const auto queue = Queue::Create(8, false);
+  std::atomic<bool> consumer_ready{false};
+
+  std::thread consumer_thread([&] {
+    Queue::Consumer consumer(queue);
+    consumer_ready.store(true, std::memory_order_release);
+    auto packet = consumer.ReadOrWait(std::chrono::milliseconds(200));
+    ASSERT_TRUE(packet);
+    auto chunk = packet.next();
+    ASSERT_TRUE(chunk);
+    ASSERT_EQ(chunk.size, 1u);
+    ASSERT_EQ(chunk.data[0], 42u);
+    consumer.Release(packet);
+  });
+
+  while (!consumer_ready.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+
+  Queue::Producer producer(queue);
+  auto reservation = producer.Reserve(1);
+  ASSERT_TRUE(reservation);
+  reservation.data[0] = 42;
+  producer.Commit(reservation, 1);
+
+  consumer_thread.join();
+}
+
+TEST(BipBufferTestSingle, no_notify_reserve_or_wait_observes_later_release) {
+  using Queue = zeroring::spsc::Mq<uint32_t>;
+  const auto queue = Queue::Create(4, false);
+  Queue::Producer producer(queue);
+  Queue::Consumer consumer(queue);
+
+  auto full = producer.Reserve(4);
+  ASSERT_TRUE(full);
+  for (uint32_t i = 0; i < 4; ++i) {
+    full.data[i] = i;
+  }
+  producer.Commit(full, 4);
+
+  std::atomic<bool> producer_ready{false};
+  std::thread producer_thread([&] {
+    Queue::Producer waiting_producer(queue);
+    producer_ready.store(true, std::memory_order_release);
+    auto reservation = waiting_producer.ReserveOrWaitFor(2, std::chrono::milliseconds(200));
+    ASSERT_TRUE(reservation);
+    ASSERT_EQ(reservation.capacity, 2u);
+  });
+
+  while (!producer_ready.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+
+  auto packet = consumer.Read();
+  ASSERT_TRUE(packet);
+  consumer.Release(packet);
+
+  producer_thread.join();
+}
+
+TEST(BipBufferTestSingle, no_notify_wait_for_times_out) {
+  using Queue = zeroring::spsc::Mq<uint32_t>;
+  const auto queue = Queue::Create(8, false);
+  Queue::Consumer consumer(queue);
+
+  auto packet = consumer.ReadOrWait(std::chrono::milliseconds(5));
+  ASSERT_FALSE(packet);
 }
 

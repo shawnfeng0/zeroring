@@ -1,10 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -13,6 +15,38 @@
 
 namespace zeroring {
 namespace spsc {
+namespace spsc_detail {
+
+inline constexpr size_t kSpinWaitIterations = 1024;
+
+inline void CpuRelax() {
+#if defined(__aarch64__) || defined(__arm__)
+  __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+  __asm__ __volatile__("pause" ::: "memory");
+#else
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
+struct Backoff {
+  size_t step = 0;
+  static constexpr size_t kMaxSpins = 32;
+
+  void operator()() {
+    if (step < kMaxSpins) {
+      const size_t limit = size_t{1} << std::min(step, size_t{6});
+      for (size_t i = 0; i < limit; ++i) {
+        CpuRelax();
+      }
+      ++step;
+      return;
+    }
+    std::this_thread::yield();
+  }
+};
+
+}  // namespace spsc_detail
 
 template <typename T>
 class Producer;
@@ -66,14 +100,15 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
   friend class Consumer<T>;
 
   struct Private {
-    explicit Private() = default;
+    explicit Private(const bool notify) : enable_notify(notify) {}
+    bool enable_notify;
   };
 
  public:
   static_assert(std::is_trivially_copyable_v<T>, "zeroring::spsc::Mq<T> requires trivially copyable T");
   static constexpr uint32_t kMaxCapacity = uint32_t{1} << 31;
 
-  explicit Mq(size_t num_elements, Private) : out_(0), in_(0), last_(0) {
+  explicit Mq(size_t num_elements, Private p) : out_(0), in_(0), last_(0), enable_notify_(p.enable_notify) {
     num_elements = queue::CheckedRoundUpPowOfTwo(num_elements < 2 ? size_t{2} : num_elements, kMaxCapacity,
                                                  "zeroring::spsc::Mq capacity exceeds 32-bit index space");
     (void)queue::CheckedSizeMul(sizeof(T), num_elements, "zeroring::spsc::Mq backing allocation exceeds size_t");
@@ -83,7 +118,9 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
   ~Mq() { delete[] data_; }
 
   // Everyone else has to use this factory function
-  static std::shared_ptr<Mq> Create(size_t num_elements) { return std::make_shared<Mq>(num_elements, Private()); }
+  static std::shared_ptr<Mq> Create(size_t num_elements, bool enable_notify = true) {
+    return std::make_shared<Mq>(num_elements, Private(enable_notify));
+  }
   using Producer = spsc::Producer<T>;
   using Consumer = spsc::Consumer<T>;
   using Reservation = spsc::Reservation<T>;
@@ -93,17 +130,31 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
    * @param wait_time The maximum waiting time
    */
   void Flush(const std::chrono::milliseconds wait_time = std::chrono::milliseconds(1000)) {
-    prod_notifier_.notify_all();
     const auto prod_head = in_.load();
-    cons_notifier_.wait_for(wait_time, [&]() { return queue::IsPassed(prod_head, out_.load()); });
+    if (enable_notify_) {
+      prod_notifier_.notify_all();
+      cons_notifier_.wait_for(wait_time, [&]() { return queue::IsPassed(prod_head, out_.load()); });
+      return;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + wait_time;
+    spsc_detail::Backoff backoff;
+    while (!queue::IsPassed(prod_head, out_.load(std::memory_order_acquire))) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return;
+      }
+      backoff();
+    }
   }
 
   /**
    * Notify all waiting threads, so that they can check the status of the queue
    */
   void Notify() {
-    prod_notifier_.notify_all();
-    cons_notifier_.notify_all();
+    if (enable_notify_) {
+      prod_notifier_.notify_all();
+      cons_notifier_.notify_all();
+    }
   }
 
  private:
@@ -130,6 +181,7 @@ class Mq : public std::enable_shared_from_this<Mq<T>> {
   [[maybe_unused]] uint8_t pad2[64]{};
   LiteNotifier prod_notifier_;
   LiteNotifier cons_notifier_;
+  const bool enable_notify_;
 };
 
 template <typename T>
@@ -146,12 +198,30 @@ class Producer {
    */
   Reservation<T> ReserveOrWaitFor(const size_t size, const std::chrono::milliseconds timeout) {
     Reservation<T> reservation;
+    if (!ring_->enable_notify_) {
+      const auto deadline = std::chrono::steady_clock::now() + timeout;
+      spsc_detail::Backoff backoff;
+      while (!(reservation = Reserve(size))) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+          return {};
+        }
+        backoff();
+      }
+      return reservation;
+    }
     ring_->cons_notifier_.wait_for(timeout, [&] { return static_cast<bool>(reservation = Reserve(size)); });
     return reservation;
   }
 
   Reservation<T> ReserveOrWait(const size_t size) {
     Reservation<T> reservation;
+    if (!ring_->enable_notify_) {
+      spsc_detail::Backoff backoff;
+      while (!(reservation = Reserve(size))) {
+        backoff();
+      }
+      return reservation;
+    }
     ring_->cons_notifier_.wait([&] { return static_cast<bool>(reservation = Reserve(size)); });
     return reservation;
   }
@@ -233,7 +303,9 @@ class Producer {
       ring_->in_.store(new_pos, std::memory_order_release);
     }
 
-    ring_->prod_notifier_.notify_all();
+    if (ring_->enable_notify_) {
+      ring_->prod_notifier_.notify_all();
+    }
     reservation = {};
   }
 
@@ -294,6 +366,17 @@ class Consumer {
   template <typename Condition>
   DataPacket<T> ReadOrWait(const std::chrono::milliseconds timeout, Condition other_condition) {
     DataPacket<T> ptr;
+    if (!ring_->enable_notify_) {
+      const auto deadline = std::chrono::steady_clock::now() + timeout;
+      spsc_detail::Backoff backoff;
+      while (!((ptr = Read()).remain() > 0)) {
+        if (other_condition() || std::chrono::steady_clock::now() >= deadline) {
+          return DataPacket<T>{};
+        }
+        backoff();
+      }
+      return ptr;
+    }
     ring_->prod_notifier_.wait_for(timeout, [&] { return (ptr = Read()).remain() > 0 || other_condition(); });
     return ptr;
   }
@@ -303,6 +386,16 @@ class Consumer {
   template <typename Condition>
   DataPacket<T> ReadOrWait(Condition other_condition) {
     DataPacket<T> ptr;
+    if (!ring_->enable_notify_) {
+      spsc_detail::Backoff backoff;
+      while (!((ptr = Read()).remain() > 0)) {
+        if (other_condition()) {
+          return DataPacket<T>{};
+        }
+        backoff();
+      }
+      return ptr;
+    }
     ring_->prod_notifier_.wait([&] { return (ptr = Read()).remain() > 0 || other_condition(); });
     return ptr;
   }
@@ -355,7 +448,9 @@ class Consumer {
 
   void Release(const DataPacket<T>& data) {
     ring_->out_.store(data.end_index_, std::memory_order_release);
-    ring_->cons_notifier_.notify_all();
+    if (ring_->enable_notify_) {
+      ring_->cons_notifier_.notify_all();
+    }
   }
 
  private:
@@ -391,6 +486,17 @@ class Consumer {
   template <typename Condition>
   DataPacket<T> ReadOneOrWait(const std::chrono::milliseconds timeout, Condition other_condition) {
     DataPacket<T> ptr;
+    if (!ring_->enable_notify_) {
+      const auto deadline = std::chrono::steady_clock::now() + timeout;
+      spsc_detail::Backoff backoff;
+      while (!((ptr = ReadOne()).remain() > 0)) {
+        if (other_condition() || std::chrono::steady_clock::now() >= deadline) {
+          return DataPacket<T>{};
+        }
+        backoff();
+      }
+      return ptr;
+    }
     ring_->prod_notifier_.wait_for(timeout, [&] { return (ptr = ReadOne()).remain() > 0 || other_condition(); });
     return ptr;
   }
@@ -398,6 +504,16 @@ class Consumer {
   template <typename Condition>
   DataPacket<T> ReadOneOrWait(Condition other_condition) {
     DataPacket<T> ptr;
+    if (!ring_->enable_notify_) {
+      spsc_detail::Backoff backoff;
+      while (!((ptr = ReadOne()).remain() > 0)) {
+        if (other_condition()) {
+          return DataPacket<T>{};
+        }
+        backoff();
+      }
+      return ptr;
+    }
     ring_->prod_notifier_.wait([&] { return (ptr = ReadOne()).remain() > 0 || other_condition(); });
     return ptr;
   }

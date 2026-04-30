@@ -8,11 +8,6 @@
 # Optimization Roadmap
 
 
-## 3. 阻塞等待策略 (Wait Strategy) 的细化机制
-**背景**: 使用 `LiteNotifier` 虽然简化了等待和唤醒，但在超高并发测试时其 CondVar 唤醒带来了 syscall 开销导致 P99 延迟偏高。
-**根因**: 锁、通知以及 yield 混合使用效率低下。`yield()` 在竞争线程多于核数时反而剧烈降速。
-**建议方案**: 引入 `YieldingWaitStrategy`、`SpinWaitStrategy` 和 `BlockingWaitStrategy`，并在模板层由用户决定，低延迟跑分改用 Spin/Yield 组合。
-**验收标准**: 提供无 syscall 开销的跑分指标，P99 和吞吐量大幅改善。
 
 ## 4. 支持泛型对象生命周期与非 Trivially Copyable 类型
 **背景**: 当前无论是 `mpmc`、`mpmc_slot` 还是 `spsc`，都限制 `T` 必须是可平凡复制的 (`static_assert(std::is_trivially_copyable_v<T>)`)，因此无法直接存取 `std::string`、`std::shared_ptr` 等复杂对象。

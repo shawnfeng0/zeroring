@@ -62,6 +62,26 @@ Optional arguments:
 - `--messages=<N>` messages per run (default: `2500000`)
 - `--capacities=<a,b,c>` override the capacity sweep with a comma-separated list
 
+## SPSC wait strategy comparison
+
+This focused benchmark compares the default blocking `LiteNotifier` wait path against the no-notify spin/yield path for `zeroring::spsc::Mq`:
+
+- modes:
+  - `notify_on`: default blocking/wakeup behavior
+  - `notify_off`: syscall-free spin/yield waiting and no hot-path notifier calls
+- payload sizes: `16B`, `64B`, `256B`
+- default capacities: `1024`, `65536`
+
+```bash
+./build/bench/spsc_wait_strategy_compare --messages=1000000
+```
+
+Optional arguments:
+
+- `--messages=<N>` messages per case (default: `1000000`)
+- `--sample-stride=<N>` sample one latency every `N` messages (default: `64`)
+- `--capacities=<a,b,c>` override the capacity sweep
+
 ## SlotMq wrap on/off comparison
 
 This run compares `SlotMq` bipbuffer wrap mode (`wrap_on`) versus partial-tail mode (`wrap_off`) for:
