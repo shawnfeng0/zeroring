@@ -7,11 +7,6 @@
 
 # Optimization Roadmap
 
-## 2. 消费者批量扫描路径优化
-**背景**: `Read()` 读取 Descriptor 会在线性 `while (count < 1024)` 中一条条 load `seq`.
-**根因**: MPMC 会产生大量的 Cache Miss 和竞争停顿，读包数量越大，等待停顿越多。
-**建议方案**: 实现分块装载或者以指令级 SIMD 并行判定就绪。若过度耗时，至少减小单次扫描的竞争。
-**验收标准**: MPMC 基准测试在高 contention 下有提升。
 
 ## 3. 阻塞等待策略 (Wait Strategy) 的细化机制
 **背景**: 使用 `LiteNotifier` 虽然简化了等待和唤醒，但在超高并发测试时其 CondVar 唤醒带来了 syscall 开销导致 P99 延迟偏高。

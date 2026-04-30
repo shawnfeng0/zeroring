@@ -303,6 +303,48 @@ TEST(MpmcVarSlotRingTest, read_batches_adjacent_published_descriptors) {
   consumer.Release(batch);
 }
 
+TEST(MpmcVarSlotRingTest, read_batches_across_metadata_wrap) {
+  const auto queue = VarSlotMq::CreateWithLayout(4, 32);
+  VarSlotMq::Producer producer(queue);
+  VarSlotMq::Consumer consumer(queue);
+
+  for (uint32_t value = 0; value < 3; ++value) {
+    auto reservation = producer.Reserve(1);
+    ASSERT_TRUE(reservation);
+    reservation.data[0] = value;
+    producer.Commit(reservation, 1);
+  }
+
+  auto first_batch = consumer.Read();
+  ASSERT_TRUE(first_batch);
+  for (uint32_t expected = 0; expected < 3; ++expected) {
+    auto packet = first_batch.next();
+    ASSERT_TRUE(packet);
+    ASSERT_EQ(packet.size, 1u);
+    ASSERT_EQ(packet.data[0], expected);
+  }
+  ASSERT_FALSE(first_batch.next());
+  consumer.Release(first_batch);
+
+  for (uint32_t value = 3; value < 6; ++value) {
+    auto reservation = producer.Reserve(1);
+    ASSERT_TRUE(reservation);
+    reservation.data[0] = value;
+    producer.Commit(reservation, 1);
+  }
+
+  auto wrapped_batch = consumer.Read();
+  ASSERT_TRUE(wrapped_batch);
+  for (uint32_t expected = 3; expected < 6; ++expected) {
+    auto packet = wrapped_batch.next();
+    ASSERT_TRUE(packet);
+    ASSERT_EQ(packet.size, 1u);
+    ASSERT_EQ(packet.data[0], expected);
+  }
+  ASSERT_FALSE(wrapped_batch.next());
+  consumer.Release(wrapped_batch);
+}
+
 TEST(MpmcVarSlotRingTest, batched_release_recycles_payload_and_descriptors) {
   const auto queue = VarSlotMq::CreateWithLayout(4, 8, true, true);
   VarSlotMq::Producer producer(queue);
