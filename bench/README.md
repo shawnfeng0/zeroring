@@ -44,6 +44,24 @@ Example:
 ./build/bench/zeroring_bench --messages=50000 --csv=bench/results.csv
 ```
 
+## SlotMq 256B 1x1 capacity sweep
+
+This focused microbenchmark isolates the `256B 1x1` case and compares `SlotMq` against `rigtorp::MPMCQueue`
+across a fuller default capacity sweep:
+
+- default capacities: `256, 512, 1024, ..., 65536`
+- topology: `1x1`
+- payload size: `256B`
+
+```bash
+./build/bench/slotmq_microbench
+```
+
+Optional arguments:
+
+- `--messages=<N>` messages per run (default: `2500000`)
+- `--capacities=<a,b,c>` override the capacity sweep with a comma-separated list
+
 ## SlotMq wrap on/off comparison
 
 This run compares `SlotMq` bipbuffer wrap mode (`wrap_on`) versus partial-tail mode (`wrap_off`) for:
