@@ -418,6 +418,136 @@ TEST(MpmcVarSlotRingTest, out_of_order_release_reclaims_when_frontier_catches_up
   ASSERT_EQ(recycled.capacity, 6u);
 }
 
+TEST(MpmcVarSlotRingTest, release_frontier_progress_under_4x4_reserve1_contention) {
+  constexpr uint32_t kProducerCount = 4;
+  constexpr uint32_t kConsumerCount = 4;
+  constexpr uint32_t kMessagesPerProducer = 20000;
+  constexpr uint32_t kTotalMessages = kProducerCount * kMessagesPerProducer;
+
+  const auto queue = VarSlotMq::CreateWithLayout(1024, 1024,
+                                                 /*enable_notify=*/false,
+                                                 /*enable_wrap=*/true);
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> failed{false};
+  std::atomic<uint32_t> active_producers{kProducerCount};
+  std::atomic<uint32_t> produced{0};
+  std::atomic<uint32_t> consumed{0};
+  std::atomic<uint32_t> released_batches{0};
+
+  std::vector<std::thread> producers;
+  std::vector<std::thread> consumers;
+  producers.reserve(kProducerCount);
+  consumers.reserve(kConsumerCount);
+
+  for (uint32_t producer_id = 0; producer_id < kProducerCount; ++producer_id) {
+    producers.emplace_back([&, producer_id] {
+      VarSlotMq::Producer producer(queue);
+      for (uint32_t i = 0; i < kMessagesPerProducer && !stop.load(std::memory_order_acquire); ++i) {
+        VarSlotMq::Reservation reservation;
+        while (!stop.load(std::memory_order_acquire)) {
+          reservation = producer.Reserve(1);
+          if (reservation) {
+            break;
+          }
+          std::this_thread::yield();
+        }
+        if (!reservation) {
+          break;
+        }
+        reservation.data[0] = producer_id * kMessagesPerProducer + i;
+        producer.Commit(reservation, 1);
+        produced.fetch_add(1, std::memory_order_release);
+      }
+      active_producers.fetch_sub(1, std::memory_order_release);
+    });
+  }
+
+  for (uint32_t consumer_id = 0; consumer_id < kConsumerCount; ++consumer_id) {
+    (void)consumer_id;
+    consumers.emplace_back([&] {
+      VarSlotMq::Consumer consumer(queue);
+      while (!stop.load(std::memory_order_acquire)) {
+        if (active_producers.load(std::memory_order_acquire) == 0 &&
+            consumed.load(std::memory_order_acquire) >= kTotalMessages) {
+          break;
+        }
+
+        auto batch = consumer.Read();
+        if (!batch) {
+          std::this_thread::yield();
+          continue;
+        }
+
+        uint32_t local_consumed = 0;
+        while (auto packet = batch.next()) {
+          if (packet.size != 1u) {
+            failed.store(true, std::memory_order_release);
+            stop.store(true, std::memory_order_release);
+            break;
+          }
+          ++local_consumed;
+        }
+
+        if (local_consumed == 0) {
+          failed.store(true, std::memory_order_release);
+          stop.store(true, std::memory_order_release);
+        }
+
+        consumed.fetch_add(local_consumed, std::memory_order_release);
+        consumer.Release(batch);
+        released_batches.fetch_add(1, std::memory_order_release);
+      }
+    });
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  auto last_progress_time = std::chrono::steady_clock::now();
+  uint32_t last_produced = 0;
+  uint32_t last_consumed = 0;
+  uint32_t last_released_batches = 0;
+
+  while (consumed.load(std::memory_order_acquire) < kTotalMessages &&
+         std::chrono::steady_clock::now() < deadline && !failed.load(std::memory_order_acquire)) {
+    const auto current_produced = produced.load(std::memory_order_acquire);
+    const auto current_consumed = consumed.load(std::memory_order_acquire);
+    const auto current_released_batches = released_batches.load(std::memory_order_acquire);
+    if (current_produced != last_produced || current_consumed != last_consumed ||
+        current_released_batches != last_released_batches) {
+      last_produced = current_produced;
+      last_consumed = current_consumed;
+      last_released_batches = current_released_batches;
+      last_progress_time = std::chrono::steady_clock::now();
+    } else if (current_produced > current_consumed &&
+               std::chrono::steady_clock::now() - last_progress_time > std::chrono::milliseconds(500)) {
+      failed.store(true, std::memory_order_release);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  if (consumed.load(std::memory_order_acquire) < kTotalMessages) {
+    failed.store(true, std::memory_order_release);
+  }
+  stop.store(true, std::memory_order_release);
+  queue->Notify();
+
+  for (auto &producer : producers) {
+    producer.join();
+  }
+  for (auto &consumer : consumers) {
+    consumer.join();
+  }
+
+  ASSERT_FALSE(failed.load(std::memory_order_acquire))
+      << "produced=" << produced.load(std::memory_order_relaxed)
+      << " consumed=" << consumed.load(std::memory_order_relaxed)
+      << " released_batches=" << released_batches.load(std::memory_order_relaxed)
+      << " active_producers=" << active_producers.load(std::memory_order_relaxed);
+  ASSERT_EQ(produced.load(std::memory_order_relaxed), kTotalMessages);
+  ASSERT_EQ(consumed.load(std::memory_order_relaxed), kTotalMessages);
+}
+
 
 // ─── Count-based stress tests ─────────────────────────────────────────────────
 
