@@ -14,11 +14,11 @@
 **建议方案**: 引入 `YieldingWaitStrategy`、`SpinWaitStrategy` 和 `BlockingWaitStrategy`，并在模板层由用户决定，低延迟跑分改用 Spin/Yield 组合。
 **验收标准**: 提供无 syscall 开销的跑分指标，P99 和吞吐量大幅改善。
 
-## 4. 类型约束与 Trivially Copyable 的泛型特化升级
-**背景**: `static_assert(std::is_trivially_copyable_v<T>)` 限制了包含复杂对象（如 `std::string`）的存取。
-**根因**: 底层依赖 `memcpy`。
-**建议方案**: 通过 Placement New / Destructor 调用，或者拆分纯字节化存储跟对象内存池，增加对复杂类型的支持。
-**验收标准**: 新增复杂类型测试，正常无内存泄漏。
+## 4. 支持泛型对象生命周期与非 Trivially Copyable 类型
+**背景**: 当前无论是 `mpmc`、`mpmc_slot` 还是 `spsc`，都限制 `T` 必须是可平凡复制的 (`static_assert(std::is_trivially_copyable_v<T>)`)，因此无法直接存取 `std::string`、`std::shared_ptr` 等复杂对象。
+**根因**: 现有队列 API 围绕连续数组指针 / `DataPacket` 直接暴露底层存储，底层默认对象可被字节化移动或覆盖，没有显式管理 Construction / Destruction 生命周期。
+**建议方案**: 提供一个高阶对象 API 包装层，或在 Storage 内部改用 Placement New / 显式析构管理；必要时拆分“纯字节化高速路径”和“对象生命周期管理路径”，避免影响 trivially-copyable 热路径性能。
+**验收标准**: 能向队列中 push/pop 包含 `std::string` 或 `std::shared_ptr` 的复杂对象；新增生命周期测试，并通过 ASAN/TSAN 或等价内存/并发检查。
 
 ## 5. Consumer Release 串行化热点拆解
 **背景**: 与 `rigtorp::MPMCQueue`、`moodycamel::concurrentqueue` 的结构对比显示，`zeroring::mpmc` 的读侧不仅有 descriptor 扫描成本，回收阶段也被 `descriptor_state_.tail` 严格串行化。
@@ -32,10 +32,4 @@
 **建议方案**: 评估 producer 局部缓存、分段 claim、或拆分 byte/descriptor 分配状态，降低所有生产者争抢同一原子的频率。
 **验收标准**: `4x1`、`4x4` benchmark 中 producer contention 场景吞吐有可观提升，并保持现有正确性测试通过。
 
-
-## 11. 支持泛型的对象生命周期管理与非 Trivially Copyable 支持
-**背景**: 当前无论是 `mpmc` 还是优化的 `mpmc_slot` 以及 `spsc`，都限制存取的对象必须是可平凡复制的 (`static_assert(std::is_trivially_copyable_v<T>)`)。
-**根因**: 出于性能极致压榨的考虑，目前系统完全围绕着连续数组指针的偏移或直接引用暴露（Data Packet），且没有分离对象的 Construction 和 Destruction。
-**建议方案**: 提供一个高阶 API 包装层或者在 Storage 内部改用 Placement New / 显式析构管理。可以使用 RingBuffer 作为 Object Pool，Producer 获取未初始化或已析构的内存，Consumer 负责就地消费并调用析构。
-**验收标准**: 能够向队列中 push 和 pop 包含 `std::string` 或 `std::shared_ptr` 的复杂对象且 Valgrind/Asan 内存泄漏检测通过。
 
