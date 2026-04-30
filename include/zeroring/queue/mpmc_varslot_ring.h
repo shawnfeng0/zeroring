@@ -662,7 +662,9 @@ class VarSlotConsumer {
           ring_->meta_for(sequence + static_cast<uint32_t>(i)).payload_offset.fetch_or(
               varslot_detail::kReleasedPayloadOffsetBit, std::memory_order_release);
         }
-        AdvanceRelease(ring_.get());
+        if (AdvanceRelease(ring_.get()) && ring_->enable_notify_) {
+          ring_->cons_notifier_.notify_all();
+        }
         continue;
       }
 
@@ -690,7 +692,8 @@ class VarSlotConsumer {
     }
   }
 
-  static void AdvanceRelease(VarSlotMq<T> *ring) {
+  static bool AdvanceRelease(VarSlotMq<T> *ring) {
+    bool advanced = false;
     for (;;) {
       auto sequence = ring->release_seq_.load(std::memory_order_acquire);
       uint32_t claimed_total = 0;
@@ -706,14 +709,15 @@ class VarSlotConsumer {
       }
 
       if (releasable_count == 0) {
-        return;
+        return advanced;
       }
 
       const auto next_sequence = sequence + static_cast<uint32_t>(releasable_count);
       if (!ring->release_seq_.compare_exchange_strong(sequence, next_sequence, std::memory_order_acq_rel,
                                                       std::memory_order_acquire)) {
-        return;
+        return advanced;
       }
+      advanced = true;
 
       if (claimed_total != 0) {
         ring->payload_tail_.fetch_add(claimed_total, std::memory_order_release);
@@ -737,9 +741,7 @@ class VarSlotConsumer {
       auto &meta = ring_->meta_for(packet.sequence_ + i);
       meta.payload_offset.fetch_or(varslot_detail::kReleasedPayloadOffsetBit, std::memory_order_release);
     }
-    AdvanceRelease(ring_.get());
-
-    if (ring_->enable_notify_) {
+    if (AdvanceRelease(ring_.get()) && ring_->enable_notify_) {
       ring_->cons_notifier_.notify_all();
     }
   }
@@ -766,7 +768,9 @@ class VarSlotConsumer {
         if (ring_->cons_seq_.compare_exchange_weak(sequence, sequence + 1, std::memory_order_acq_rel,
                                                    std::memory_order_acquire)) {
           meta.payload_offset.fetch_or(varslot_detail::kReleasedPayloadOffsetBit, std::memory_order_release);
-          AdvanceRelease(ring_.get());
+          if (AdvanceRelease(ring_.get()) && ring_->enable_notify_) {
+            ring_->cons_notifier_.notify_all();
+          }
         } else {
           varslot_detail::CpuRelax();
         }

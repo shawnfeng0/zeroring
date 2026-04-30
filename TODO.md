@@ -15,11 +15,6 @@
 **建议方案**: 提供一个高阶对象 API 包装层，或在 Storage 内部改用 Placement New / 显式析构管理；必要时拆分“纯字节化高速路径”和“对象生命周期管理路径”，避免影响 trivially-copyable 热路径性能。
 **验收标准**: 能向队列中 push/pop 包含 `std::string` 或 `std::shared_ptr` 的复杂对象；新增生命周期测试，并通过 ASAN/TSAN 或等价内存/并发检查。
 
-## 5. Consumer Release 串行化热点拆解
-**背景**: 与 `rigtorp::MPMCQueue`、`moodycamel::concurrentqueue` 的结构对比显示，`zeroring::mpmc` 的读侧不仅有 descriptor 扫描成本，回收阶段也被 `descriptor_state_.tail` 严格串行化。
-**根因**: `Consumer::Release()` 需要等待前序消费者完成后才能推进 `consumer_state_.tail` / `descriptor_state_.tail`，高竞争下会形成单点排队。
-**建议方案**: 重新设计 descriptor 回收与 byte tail 推进策略，尽量把“claim 并行、release 串行”的结构改成更局部的可并发回收，至少减少严格 turn-taking 的等待时间。
-**验收标准**: `4x4` contention benchmark 吞吐提升，且 `p99` 延迟下降；不引入计数错误或数据竞争。
 
 ## 6. Producer 全局 Claim 热点分散
 **背景**: `zeroring::mpmc` 当前所有 producer 都会竞争 `producer_state_.state`，而业界领先实现通常通过 per-slot 或 per-producer 局部化状态减少集中 CAS。
