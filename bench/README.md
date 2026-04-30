@@ -55,6 +55,29 @@ This run compares `SlotMq` bipbuffer wrap mode (`wrap_on`) versus partial-tail m
 ./build/bench/slotmq_wrap_compare --messages=120000 --csv=bench/results/slotmq_wrap_compare.csv
 ```
 
+## SlotMq multislot notify comparison
+
+This run focuses on the exact workload family that stresses `SlotMq::CreateWithPayload(...) + ReserveOrWait(2..N)` waiting paths:
+
+- reserve sizes: `2`, `4`, `8`
+- queue capacities: `32`, `64`, `128`
+- thread configs: `4x4`, `8x8`
+- modes:
+  - `notify_on`: normal blocking/wakeup behavior
+  - `notify_off`: spin/yield-only control group
+
+```bash
+./build/bench/slotmq_notify_compare --messages=40000 --csv=bench/results/slotmq_notify_compare.csv
+```
+
+Optional arguments:
+
+- `--sample-stride=<N>` sample one latency every `N` messages
+- `--reserve-sizes=<a,b,c>` override the default reserve-size matrix
+- `--capacities=<a,b,c>` override the default queue-capacity matrix
+- `--configs=<PxC,...>` override the default thread matrix
+- `--notify-on-only` skip the `notify_off` control group when doing before/after comparisons against another build
+
 ## VarSlotMq vs SlotMq comparison
 
 This run compares `VarSlotMq` (shared arena + variable-size packet reservation) against `SlotMq` with wrap enabled:
