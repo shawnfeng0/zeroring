@@ -513,7 +513,11 @@ inline T& Queue<T, Traits>::Reservation::construct_at(size_t index, Args&&... ar
 
   auto& state = *rs->shared;
   const size_t slot_index = QueueT::Advance(state, rs->start, index);
-  if (state.states[slot_index] != QueueT::SlotState::kClaimed) {
+  if constexpr (!std::is_trivially_copyable<T>::value) {
+    if (state.states[slot_index] != QueueT::SlotState::kClaimed) {
+      throw std::runtime_error("v3 Reservation construct_at on non-claimed slot");
+    }
+  } else if (state.states[slot_index] == QueueT::SlotState::kEmpty) {
     throw std::runtime_error("v3 Reservation construct_at on non-claimed slot");
   }
 
@@ -764,11 +768,15 @@ inline bool Queue<T, Traits>::Producer::try_emplace(Args&&... args) noexcept {
   if (!r) {
     return false;
   }
-  try {
+  if constexpr (std::is_nothrow_constructible<T, Args...>::value) {
     r.emplace_back(std::forward<Args>(args)...);
-  } catch (...) {
-    r.cancel();
-    return false;
+  } else {
+    try {
+      r.emplace_back(std::forward<Args>(args)...);
+    } catch (...) {
+      r.cancel();
+      return false;
+    }
   }
   r.commit(1);
   return true;
@@ -793,23 +801,42 @@ inline void Queue<T, Traits>::Producer::emplace(Args&&... args) {
 
 template <typename T, typename Traits>
 inline bool Queue<T, Traits>::Producer::try_push(const T& value) noexcept {
+  if constexpr (std::is_trivially_copyable<T>::value) {
+    auto r = reserve(1);
+    if (!r) {
+      return false;
+    }
+    T* ptr = r.raw_objects();
+    if (ptr == nullptr) {
+      r.cancel();
+      return false;
+    }
+    ptr[0] = value;
+    r.commit(1);
+    return true;
+  }
   return try_emplace(value);
 }
 
 template <typename T, typename Traits>
 inline bool Queue<T, Traits>::Producer::try_push(T&& value) noexcept {
+  if constexpr (std::is_trivially_copyable<T>::value) {
+    auto r = reserve(1);
+    if (!r) {
+      return false;
+    }
+    T* ptr = r.raw_objects();
+    if (ptr == nullptr) {
+      r.cancel();
+      return false;
+    }
+    ptr[0] = std::move(value);
+    r.commit(1);
+    return true;
+  }
   return try_emplace(std::move(value));
 }
 
-template <typename T, typename Traits>
-inline void Queue<T, Traits>::Producer::push(const T& value) {
-  emplace(value);
-}
-
-template <typename T, typename Traits>
-inline void Queue<T, Traits>::Producer::push(T&& value) {
-  emplace(std::move(value));
-}
 
 template <typename T, typename Traits>
 inline void Queue<T, Traits>::Producer::flush(std::chrono::nanoseconds /*timeout*/) noexcept {}
