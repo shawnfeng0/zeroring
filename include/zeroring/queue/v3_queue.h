@@ -1,10 +1,18 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <memory_resource>
+#include <mutex>
+#include <new>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace zeroring {
 namespace v3 {
@@ -66,7 +74,13 @@ struct mpmc_variable {};
 
 template <typename T, typename Traits = traits::mpmc_variable>
 class Queue {
+ private:
+  struct SharedState;
+  struct ReservationState;
+  struct BatchState;
+
  public:
+
   // Raw untyped writable bytes returned by Reservation::raw_bytes().
   // Size is in bytes and may be smaller than requested count depending on policy.
   struct RawBytes {
@@ -87,8 +101,16 @@ class Queue {
     Reservation() = default;
     Reservation(const Reservation&) = delete;
     Reservation& operator=(const Reservation&) = delete;
-    Reservation(Reservation&&) noexcept = default;
-    Reservation& operator=(Reservation&&) noexcept = default;
+    Reservation(Reservation&& other) noexcept : opaque_state_(other.opaque_state_) { other.opaque_state_ = nullptr; }
+    Reservation& operator=(Reservation&& other) noexcept {
+      if (this != &other) {
+        cancel();
+        delete static_cast<ReservationState*>(opaque_state_);
+        opaque_state_ = other.opaque_state_;
+        other.opaque_state_ = nullptr;
+      }
+      return *this;
+    }
 
     // True when this handle owns an active producer claim.
     explicit operator bool() const noexcept;
@@ -139,8 +161,16 @@ class Queue {
     Batch() = default;
     Batch(const Batch&) = delete;
     Batch& operator=(const Batch&) = delete;
-    Batch(Batch&&) noexcept = default;
-    Batch& operator=(Batch&&) noexcept = default;
+    Batch(Batch&& other) noexcept : opaque_state_(other.opaque_state_) { other.opaque_state_ = nullptr; }
+    Batch& operator=(Batch&& other) noexcept {
+      if (this != &other) {
+        release();
+        delete static_cast<BatchState*>(opaque_state_);
+        opaque_state_ = other.opaque_state_;
+        other.opaque_state_ = nullptr;
+      }
+      return *this;
+    }
 
     // True when this handle owns consumer-visible data pending release.
     explicit operator bool() const noexcept;
@@ -227,8 +257,619 @@ class Queue {
   bool is_closed() const noexcept;
 
  private:
+  enum class SlotState : uint8_t {
+    kEmpty,
+    kClaimed,
+    kReady,
+  };
+
+  using Storage = typename std::aligned_storage<sizeof(T), alignof(T)>::type;
+
+  struct SharedState {
+    explicit SharedState(size_t cap) : storage(cap), states(cap, SlotState::kEmpty), constructed(cap, 0), capacity(cap) {}
+
+    std::mutex mu;
+    std::condition_variable cv_not_full;
+    std::condition_variable cv_not_empty;
+    std::vector<Storage> storage;
+    std::vector<SlotState> states;
+    std::vector<uint8_t> constructed;
+    size_t capacity{0};
+    size_t head{0};
+    size_t tail{0};
+    size_t used{0};
+    size_t claimed{0};
+    bool read_claim_active{false};
+    bool closed{false};
+  };
+
+  struct ReservationState {
+    std::shared_ptr<SharedState> shared;
+    size_t start{0};
+    size_t capacity{0};
+    size_t constructed_prefix{0};
+    size_t committed_count{0};
+    bool raw_accessed{false};
+    bool active{false};
+  };
+
+  struct BatchState {
+    std::shared_ptr<SharedState> shared;
+    size_t start{0};
+    size_t size{0};
+    size_t next_offset{0};
+    bool active{false};
+  };
+
+  static size_t Advance(const SharedState& state, size_t index, size_t count) {
+    return (index + count) % state.capacity;
+  }
+
+  static T* SlotPtr(SharedState& state, size_t index) {
+    return reinterpret_cast<T*>(&state.storage[index]);
+  }
+
+  static const T* SlotPtr(const SharedState& state, size_t index) {
+    return reinterpret_cast<const T*>(&state.storage[index]);
+  }
+
+  static void DestroySlotValue(SharedState& state, size_t index) noexcept {
+    if (state.constructed[index] == 0) {
+      return;
+    }
+    if (!std::is_trivially_destructible<T>::value) {
+      SlotPtr(state, index)->~T();
+    }
+    state.constructed[index] = 0;
+  }
+
+  static size_t FreeSlots(const SharedState& state) {
+    return state.capacity - state.used - state.claimed;
+  }
+
+  static void SkipHeadEmptyLocked(SharedState& state) {
+    if (state.used == 0) {
+      return;
+    }
+    while (state.states[state.head] == SlotState::kEmpty) {
+      state.head = Advance(state, state.head, 1);
+    }
+  }
+
+  static bool HasReadableLocked(SharedState& state) {
+    if (state.read_claim_active || state.used == 0) {
+      return false;
+    }
+    SkipHeadEmptyLocked(state);
+    return state.used > 0 && state.states[state.head] == SlotState::kReady;
+  }
+
+  std::shared_ptr<SharedState> shared_;
   explicit Queue(const QueueOptions& options);
 };
+
+template <typename T, typename Traits>
+inline Queue<T, Traits>::Reservation::Reservation(void* opaque_state) noexcept : opaque_state_(opaque_state) {}
+
+template <typename T, typename Traits>
+inline Queue<T, Traits>::Batch::Batch(void* opaque_state) noexcept : opaque_state_(opaque_state) {}
+
+template <typename T, typename Traits>
+inline Queue<T, Traits>::Reservation::operator bool() const noexcept {
+  using QueueT = Queue<T, Traits>;
+  const auto* rs = static_cast<const typename QueueT::ReservationState*>(opaque_state_);
+  return rs != nullptr && rs->active;
+}
+
+template <typename T, typename Traits>
+inline size_t Queue<T, Traits>::Reservation::capacity() const noexcept {
+  using QueueT = Queue<T, Traits>;
+  const auto* rs = static_cast<const typename QueueT::ReservationState*>(opaque_state_);
+  return rs == nullptr ? 0 : rs->capacity;
+}
+
+template <typename T, typename Traits>
+inline size_t Queue<T, Traits>::Reservation::committed() const noexcept {
+  using QueueT = Queue<T, Traits>;
+  const auto* rs = static_cast<const typename QueueT::ReservationState*>(opaque_state_);
+  return rs == nullptr ? 0 : rs->committed_count;
+}
+
+template <typename T, typename Traits>
+inline bool Queue<T, Traits>::Reservation::contiguous() const noexcept {
+  using QueueT = Queue<T, Traits>;
+  const auto* rs = static_cast<const typename QueueT::ReservationState*>(opaque_state_);
+  if (rs == nullptr || rs->shared == nullptr || rs->capacity == 0) {
+    return false;
+  }
+  return rs->start + rs->capacity <= rs->shared->capacity;
+}
+
+template <typename T, typename Traits>
+inline typename Queue<T, Traits>::RawBytes Queue<T, Traits>::Reservation::raw_bytes() noexcept {
+  using QueueT = Queue<T, Traits>;
+  auto* rs = static_cast<typename QueueT::ReservationState*>(opaque_state_);
+  if (rs == nullptr || !rs->active || !contiguous()) {
+    return RawBytes{};
+  }
+  rs->raw_accessed = true;
+  return RawBytes{reinterpret_cast<std::byte*>(QueueT::SlotPtr(*rs->shared, rs->start)), rs->capacity * sizeof(T)};
+}
+
+template <typename T, typename Traits>
+inline T* Queue<T, Traits>::Reservation::raw_objects() noexcept {
+  using QueueT = Queue<T, Traits>;
+  auto* rs = static_cast<typename QueueT::ReservationState*>(opaque_state_);
+  if (rs == nullptr || !rs->active || !contiguous()) {
+    return nullptr;
+  }
+  rs->raw_accessed = true;
+  return QueueT::SlotPtr(*rs->shared, rs->start);
+}
+
+template <typename T, typename Traits>
+template <typename... Args>
+inline T& Queue<T, Traits>::Reservation::emplace_back(Args&&... args) {
+  using QueueT = Queue<T, Traits>;
+  auto* rs = static_cast<typename QueueT::ReservationState*>(opaque_state_);
+  if (rs == nullptr || !rs->active) {
+    throw std::runtime_error("v3 Reservation is not active");
+  }
+  if (rs->constructed_prefix >= rs->capacity) {
+    throw std::out_of_range("v3 Reservation emplace_back exceeds capacity");
+  }
+  return construct_at(rs->constructed_prefix, std::forward<Args>(args)...);
+}
+
+template <typename T, typename Traits>
+template <typename... Args>
+inline T& Queue<T, Traits>::Reservation::construct_at(size_t index, Args&&... args) {
+  using QueueT = Queue<T, Traits>;
+  auto* rs = static_cast<typename QueueT::ReservationState*>(opaque_state_);
+  if (rs == nullptr || !rs->active) {
+    throw std::runtime_error("v3 Reservation is not active");
+  }
+  if (index != rs->constructed_prefix) {
+    throw std::logic_error("v3 Reservation only supports sequential construction");
+  }
+  if (index >= rs->capacity) {
+    throw std::out_of_range("v3 Reservation construct_at index out of range");
+  }
+
+  auto& state = *rs->shared;
+  const size_t slot_index = QueueT::Advance(state, rs->start, index);
+  if (state.states[slot_index] != QueueT::SlotState::kClaimed) {
+    throw std::runtime_error("v3 Reservation construct_at on non-claimed slot");
+  }
+
+  T* ptr = QueueT::SlotPtr(state, slot_index);
+  new (ptr) T(std::forward<Args>(args)...);
+  state.constructed[slot_index] = 1;
+  ++rs->constructed_prefix;
+  return *ptr;
+}
+
+template <typename T, typename Traits>
+inline void Queue<T, Traits>::Reservation::commit(size_t count) noexcept {
+  using QueueT = Queue<T, Traits>;
+  auto* rs = static_cast<typename QueueT::ReservationState*>(opaque_state_);
+  if (rs == nullptr || !rs->active || rs->shared == nullptr) {
+    return;
+  }
+
+  auto& state = *rs->shared;
+  std::lock_guard<std::mutex> lock(state.mu);
+
+  const size_t bounded = std::min(count, rs->capacity);
+  size_t committable = bounded;
+  if (!std::is_trivially_copyable<T>::value) {
+    committable = std::min(committable, rs->constructed_prefix);
+  }
+
+  for (size_t i = 0; i < committable; ++i) {
+    const size_t index = QueueT::Advance(state, rs->start, i);
+    state.states[index] = QueueT::SlotState::kReady;
+    if (state.constructed[index] == 0) {
+      state.constructed[index] = 1;
+    }
+  }
+
+  for (size_t i = committable; i < rs->capacity; ++i) {
+    const size_t index = QueueT::Advance(state, rs->start, i);
+    QueueT::DestroySlotValue(state, index);
+    state.states[index] = QueueT::SlotState::kEmpty;
+  }
+
+  rs->committed_count = committable;
+  rs->active = false;
+  state.claimed -= rs->capacity;
+  state.used += committable;
+
+  state.cv_not_empty.notify_all();
+  state.cv_not_full.notify_all();
+}
+
+template <typename T, typename Traits>
+inline void Queue<T, Traits>::Reservation::cancel() noexcept {
+  using QueueT = Queue<T, Traits>;
+  auto* rs = static_cast<typename QueueT::ReservationState*>(opaque_state_);
+  if (rs == nullptr || !rs->active || rs->shared == nullptr) {
+    return;
+  }
+
+  auto& state = *rs->shared;
+  std::lock_guard<std::mutex> lock(state.mu);
+  for (size_t i = 0; i < rs->capacity; ++i) {
+    const size_t index = QueueT::Advance(state, rs->start, i);
+    QueueT::DestroySlotValue(state, index);
+    state.states[index] = QueueT::SlotState::kEmpty;
+  }
+  state.claimed -= rs->capacity;
+  rs->active = false;
+  state.cv_not_full.notify_all();
+}
+
+template <typename T, typename Traits>
+inline Queue<T, Traits>::Reservation::~Reservation() {
+  using QueueT = Queue<T, Traits>;
+  cancel();
+  delete static_cast<typename QueueT::ReservationState*>(opaque_state_);
+  opaque_state_ = nullptr;
+}
+
+template <typename T, typename Traits>
+inline Queue<T, Traits>::Batch::operator bool() const noexcept {
+  using QueueT = Queue<T, Traits>;
+  const auto* bs = static_cast<const typename QueueT::BatchState*>(opaque_state_);
+  return bs != nullptr && bs->active;
+}
+
+template <typename T, typename Traits>
+inline size_t Queue<T, Traits>::Batch::size() const noexcept {
+  using QueueT = Queue<T, Traits>;
+  const auto* bs = static_cast<const typename QueueT::BatchState*>(opaque_state_);
+  return bs == nullptr ? 0 : bs->size;
+}
+
+template <typename T, typename Traits>
+inline typename Queue<T, Traits>::Chunk Queue<T, Traits>::Batch::next() noexcept {
+  using QueueT = Queue<T, Traits>;
+  auto* bs = static_cast<typename QueueT::BatchState*>(opaque_state_);
+  if (bs == nullptr || !bs->active || bs->shared == nullptr || bs->next_offset >= bs->size) {
+    return Chunk{};
+  }
+
+  auto& state = *bs->shared;
+  const size_t start = QueueT::Advance(state, bs->start, bs->next_offset);
+  const size_t max_before_wrap = state.capacity - start;
+  const size_t remaining = bs->size - bs->next_offset;
+  const size_t chunk_size = std::min(max_before_wrap, remaining);
+  bs->next_offset += chunk_size;
+  return Chunk{QueueT::SlotPtr(state, start), chunk_size};
+}
+
+template <typename T, typename Traits>
+inline void Queue<T, Traits>::Batch::release() noexcept {
+  using QueueT = Queue<T, Traits>;
+  auto* bs = static_cast<typename QueueT::BatchState*>(opaque_state_);
+  if (bs == nullptr || !bs->active || bs->shared == nullptr) {
+    return;
+  }
+
+  auto& state = *bs->shared;
+  std::lock_guard<std::mutex> lock(state.mu);
+  for (size_t i = 0; i < bs->size; ++i) {
+    const size_t index = QueueT::Advance(state, bs->start, i);
+    QueueT::DestroySlotValue(state, index);
+    state.states[index] = QueueT::SlotState::kEmpty;
+  }
+  state.head = QueueT::Advance(state, bs->start, bs->size);
+  state.used -= bs->size;
+  state.read_claim_active = false;
+  bs->active = false;
+  state.cv_not_full.notify_all();
+}
+
+template <typename T, typename Traits>
+inline Queue<T, Traits>::Batch::~Batch() {
+  using QueueT = Queue<T, Traits>;
+  release();
+  delete static_cast<typename QueueT::BatchState*>(opaque_state_);
+  opaque_state_ = nullptr;
+}
+
+template <typename T, typename Traits>
+inline Queue<T, Traits>::Producer::Producer(const std::shared_ptr<Queue>& queue) noexcept : queue_(queue) {}
+
+template <typename T, typename Traits>
+inline typename Queue<T, Traits>::Reservation Queue<T, Traits>::Producer::reserve(size_t count) noexcept {
+  if (!queue_ || count == 0) {
+    return Reservation{};
+  }
+  auto& state = *queue_->shared_;
+  std::lock_guard<std::mutex> lock(state.mu);
+  if (state.closed || count > state.capacity || Queue<T, Traits>::FreeSlots(state) < count) {
+    return Reservation{};
+  }
+
+  const size_t start = state.tail;
+  for (size_t i = 0; i < count; ++i) {
+    const size_t index = Queue<T, Traits>::Advance(state, start, i);
+    state.states[index] = Queue<T, Traits>::SlotState::kClaimed;
+    state.constructed[index] = 0;
+  }
+  state.tail = Queue<T, Traits>::Advance(state, state.tail, count);
+  state.claimed += count;
+
+  auto* rs = new typename Queue<T, Traits>::ReservationState{};
+  rs->shared = queue_->shared_;
+  rs->start = start;
+  rs->capacity = count;
+  rs->active = true;
+  return Reservation(rs);
+}
+
+template <typename T, typename Traits>
+inline typename Queue<T, Traits>::Reservation Queue<T, Traits>::Producer::reserve_for(
+    size_t count, std::chrono::nanoseconds timeout) noexcept {
+  if (!queue_ || count == 0) {
+    return Reservation{};
+  }
+  auto& state = *queue_->shared_;
+  std::unique_lock<std::mutex> lock(state.mu);
+  const bool ready = state.cv_not_full.wait_for(lock, timeout, [&state, count]() {
+    return state.closed || (count <= state.capacity && Queue<T, Traits>::FreeSlots(state) >= count);
+  });
+  if (!ready || state.closed || count > state.capacity || Queue<T, Traits>::FreeSlots(state) < count) {
+    return Reservation{};
+  }
+
+  const size_t start = state.tail;
+  for (size_t i = 0; i < count; ++i) {
+    const size_t index = Queue<T, Traits>::Advance(state, start, i);
+    state.states[index] = Queue<T, Traits>::SlotState::kClaimed;
+    state.constructed[index] = 0;
+  }
+  state.tail = Queue<T, Traits>::Advance(state, state.tail, count);
+  state.claimed += count;
+
+  auto* rs = new typename Queue<T, Traits>::ReservationState{};
+  rs->shared = queue_->shared_;
+  rs->start = start;
+  rs->capacity = count;
+  rs->active = true;
+  return Reservation(rs);
+}
+
+template <typename T, typename Traits>
+inline typename Queue<T, Traits>::Reservation Queue<T, Traits>::Producer::reserve_until(
+    size_t count, std::chrono::steady_clock::time_point deadline) noexcept {
+  if (!queue_ || count == 0) {
+    return Reservation{};
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (deadline <= now) {
+    return reserve(count);
+  }
+  return reserve_for(count, std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now));
+}
+
+template <typename T, typename Traits>
+template <typename... Args>
+inline bool Queue<T, Traits>::Producer::try_emplace(Args&&... args) noexcept {
+  auto r = reserve(1);
+  if (!r) {
+    return false;
+  }
+  try {
+    r.emplace_back(std::forward<Args>(args)...);
+  } catch (...) {
+    r.cancel();
+    return false;
+  }
+  r.commit(1);
+  return true;
+}
+
+template <typename T, typename Traits>
+template <typename... Args>
+inline void Queue<T, Traits>::Producer::emplace(Args&&... args) {
+  while (true) {
+    auto r = reserve_for(1, std::chrono::milliseconds(1));
+    if (!r) {
+      if (queue_ && queue_->is_closed()) {
+        return;
+      }
+      continue;
+    }
+    r.emplace_back(std::forward<Args>(args)...);
+    r.commit(1);
+    return;
+  }
+}
+
+template <typename T, typename Traits>
+inline bool Queue<T, Traits>::Producer::try_push(const T& value) noexcept {
+  return try_emplace(value);
+}
+
+template <typename T, typename Traits>
+inline bool Queue<T, Traits>::Producer::try_push(T&& value) noexcept {
+  return try_emplace(std::move(value));
+}
+
+template <typename T, typename Traits>
+inline void Queue<T, Traits>::Producer::push(const T& value) {
+  emplace(value);
+}
+
+template <typename T, typename Traits>
+inline void Queue<T, Traits>::Producer::push(T&& value) {
+  emplace(std::move(value));
+}
+
+template <typename T, typename Traits>
+inline void Queue<T, Traits>::Producer::flush(std::chrono::nanoseconds /*timeout*/) noexcept {}
+
+template <typename T, typename Traits>
+inline Queue<T, Traits>::Consumer::Consumer(const std::shared_ptr<Queue>& queue) noexcept : queue_(queue) {}
+
+template <typename T, typename Traits>
+inline typename Queue<T, Traits>::Batch Queue<T, Traits>::Consumer::read() noexcept {
+  if (!queue_) {
+    return Batch{};
+  }
+  auto& state = *queue_->shared_;
+  std::lock_guard<std::mutex> lock(state.mu);
+  if (!Queue<T, Traits>::HasReadableLocked(state)) {
+    return Batch{};
+  }
+
+  const size_t start = state.head;
+  size_t count = 0;
+  while (count < state.used) {
+    const auto idx = Queue<T, Traits>::Advance(state, start, count);
+    if (state.states[idx] != Queue<T, Traits>::SlotState::kReady) {
+      break;
+    }
+    ++count;
+  }
+  if (count == 0) {
+    return Batch{};
+  }
+  state.read_claim_active = true;
+
+  auto* bs = new typename Queue<T, Traits>::BatchState{};
+  bs->shared = queue_->shared_;
+  bs->start = start;
+  bs->size = count;
+  bs->active = true;
+  return Batch(bs);
+}
+
+template <typename T, typename Traits>
+inline typename Queue<T, Traits>::Batch Queue<T, Traits>::Consumer::read_for(std::chrono::nanoseconds timeout) noexcept {
+  if (!queue_) {
+    return Batch{};
+  }
+  auto& state = *queue_->shared_;
+  std::unique_lock<std::mutex> lock(state.mu);
+  const bool ready = state.cv_not_empty.wait_for(lock, timeout, [&state]() {
+    return Queue<T, Traits>::HasReadableLocked(state) || state.closed;
+  });
+  if (!ready || !Queue<T, Traits>::HasReadableLocked(state)) {
+    return Batch{};
+  }
+
+  const size_t start = state.head;
+  size_t count = 0;
+  while (count < state.used) {
+    const auto idx = Queue<T, Traits>::Advance(state, start, count);
+    if (state.states[idx] != Queue<T, Traits>::SlotState::kReady) {
+      break;
+    }
+    ++count;
+  }
+  if (count == 0) {
+    return Batch{};
+  }
+  state.read_claim_active = true;
+
+  auto* bs = new typename Queue<T, Traits>::BatchState{};
+  bs->shared = queue_->shared_;
+  bs->start = start;
+  bs->size = count;
+  bs->active = true;
+  return Batch(bs);
+}
+
+template <typename T, typename Traits>
+inline typename Queue<T, Traits>::Batch Queue<T, Traits>::Consumer::read_until(
+    std::chrono::steady_clock::time_point deadline) noexcept {
+  const auto now = std::chrono::steady_clock::now();
+  if (deadline <= now) {
+    return read();
+  }
+  return read_for(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now));
+}
+
+template <typename T, typename Traits>
+inline bool Queue<T, Traits>::Consumer::try_pop(T& out) noexcept {
+  if (!queue_) {
+    return false;
+  }
+  auto& state = *queue_->shared_;
+  std::lock_guard<std::mutex> lock(state.mu);
+  if (!Queue<T, Traits>::HasReadableLocked(state)) {
+    return false;
+  }
+
+  const size_t index = state.head;
+  out = std::move(*Queue<T, Traits>::SlotPtr(state, index));
+  Queue<T, Traits>::DestroySlotValue(state, index);
+  state.states[index] = Queue<T, Traits>::SlotState::kEmpty;
+  state.head = Queue<T, Traits>::Advance(state, state.head, 1);
+  --state.used;
+  state.cv_not_full.notify_all();
+  return true;
+}
+
+template <typename T, typename Traits>
+inline bool Queue<T, Traits>::Consumer::pop_for(T& out, std::chrono::nanoseconds timeout) noexcept {
+  if (!queue_) {
+    return false;
+  }
+
+  auto& state = *queue_->shared_;
+  std::unique_lock<std::mutex> lock(state.mu);
+  const bool ready = state.cv_not_empty.wait_for(lock, timeout, [&state]() {
+    return Queue<T, Traits>::HasReadableLocked(state) || state.closed;
+  });
+  if (!ready || !Queue<T, Traits>::HasReadableLocked(state)) {
+    return false;
+  }
+
+  const size_t index = state.head;
+  out = std::move(*Queue<T, Traits>::SlotPtr(state, index));
+  Queue<T, Traits>::DestroySlotValue(state, index);
+  state.states[index] = Queue<T, Traits>::SlotState::kEmpty;
+  state.head = Queue<T, Traits>::Advance(state, state.head, 1);
+  --state.used;
+  state.cv_not_full.notify_all();
+  return true;
+}
+
+template <typename T, typename Traits>
+inline void Queue<T, Traits>::Consumer::pop(T& out) {
+  while (!pop_for(out, std::chrono::milliseconds(1))) {
+    if (queue_ && queue_->is_closed()) {
+      return;
+    }
+  }
+}
+
+template <typename T, typename Traits>
+inline std::shared_ptr<Queue<T, Traits>> Queue<T, Traits>::Create(const QueueOptions& options) {
+  return std::shared_ptr<Queue>(new Queue(options));
+}
+
+template <typename T, typename Traits>
+inline void Queue<T, Traits>::close() noexcept {
+  std::lock_guard<std::mutex> lock(shared_->mu);
+  shared_->closed = true;
+  shared_->cv_not_empty.notify_all();
+  shared_->cv_not_full.notify_all();
+}
+
+template <typename T, typename Traits>
+inline bool Queue<T, Traits>::is_closed() const noexcept {
+  std::lock_guard<std::mutex> lock(shared_->mu);
+  return shared_->closed;
+}
+
+template <typename T, typename Traits>
+inline Queue<T, Traits>::Queue(const QueueOptions& options)
+    : shared_(std::make_shared<SharedState>(std::max<size_t>(1, options.meta_capacity))) {}
 
 }  // namespace v3
 }  // namespace zeroring
