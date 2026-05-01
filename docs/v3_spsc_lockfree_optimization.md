@@ -1,12 +1,14 @@
 # V3 SPSC Lock-free Optimization Plan
 
-## Current Status
+## Current Status (May 1, 2026)
 
 V3 API 已实现为**mutex/condition_variable 的正确性实现**：
 - ✅ 完整的 API 表面（Reservation/Batch RAII）
 - ✅ 对象生命周期管理（lazy construction，explicit destruction）
-- ✅ 完整的行为契约测试（69 → 73 测试）
+- ✅ 完整的行为契约测试（73 tests passing）
 - ✅ `spsc_fixed` trait 设备支持基于 mutex 的 queue
+- ✅ 4 个 SPSC lock-free 基线测试（验证不同场景）
+- ✅ 基准基础设施（v3_spsc_optimizer_bench.cpp）
 
 ## Target: Performance Parity
 
@@ -38,6 +40,8 @@ V3 API 已实现为**mutex/condition_variable 的正确性实现**：
 
 ## Implementation Notes
 
+## Implementation Notes
+
 ### Semantic Guarantees Maintained
 
 锁自由优化**必须**保留所有 v3 合约：
@@ -57,6 +61,11 @@ V3 API 已实现为**mutex/condition_variable 的正确性实现**：
 4. **Timeout semantics**
    - 所有 reserve_for/read_for 在超时时返回 false/empty
    - 没有异常，没有阻塞
+
+5. **raw_objects() usage**
+   - 调用者可以通过 raw_bytes()/raw_objects() 直接写入存储
+   - commit(count) 必须支持这种模式  
+   - 不依赖构造跟踪实现提交/取消逻辑
 
 ### Lock-free Primitives
 
@@ -79,26 +88,49 @@ used.fetch_sub(subtrahend, memory_order_release);
 
 - `tests/v3_spsc_lockfree_test.cc`: 新的基线测试（73 测试通过）
 - `bench/v3_spsc_optimizer_bench.cpp`: 新的性能基准
-- 待做：`include/zeroring/queue/v3_queue_spsc_lockfree.h` (特化实现)
+- `include/zeroring/queue/v3_spsc_lockfree_impl.h`: WIP lock-free specialization (currently disabled, needs refinement)
 
-## Next Steps
+## Lessons Learned
 
-1. **创建 lock-free 特化版本**（v3_queue_spsc_lockfree.h）
-   - 为 `Queue<T, traits::spsc_fixed>` 特化
-   - 或创建 v3_queue_spsc_ff.h（Fast Fixed）
-   - 使用原子计数器替代 mutex/CV
+### Counter Management Complexity
 
-2. **运行基准测试**
-   - 衡量改进
-   - 使用 Google Benchmark 比较
+初步的 lock-free 特化尝试遇到了计数器状态管理的问题：
 
-3. **扩展到 MPMC**  
-   - 如果 SPSC lock-free 成功，将技术应用于 mpmc_fixed
-   - MPMC 需要 CAS 和更复杂的同步
+1. **Claim-vs-Used Tracking**: V3 区分 "claimed"（已预留但未提交）和 "used"（已发布但未排放）
+   - 这需要在 reserve 时更新 tail
+   - 但这也意味着部分提交可能导致"空槽孔"
 
-4. **集成可选的分层实施**
-   - 让用户在 QueueOptions 中选择实例化（mutex vs lock-free）
-   - 或基于 trait 自动选择最优实施
+2. **Partial Commit Support**: V3 允许 commit(2) 当 reserve(3)，留下最后一个未提交
+   - 这需要正确的 claimed/used 簿记
+   - 互斥版本通过持有单个锁简化了这一点
+
+3. **raw_objects() Direct Access**: 当调用者绕过 emplace_back() 直接写入时
+   - constructed[] 数组无法跟踪
+   - commit() 必须不依赖于构造计数
+
+### Next Steps (Recommended Order)
+
+#### 1. Simplify Counter Model
+- 不要区分 claimed 和 used
+- 改为单一"live"计数器（已发布但未排放）
+- 使 reserve（）更新 tail 但 claimed 为 0
+- 在 commit（）中递增 used
+- 这匹配遗留的 spsc::Mq 模型更接近
+
+#### 2. Ensure Memory Ordering
+- 充分 acquire/release 对于生产者写入 → 消费者读取
+- 在 MacOS 上测试（可以有更强的内存模型）
+- 使用内置原子 fence 进行同步点
+
+#### 3. Profile Against Legacy
+- 运行 v3_spsc_optimizer_bench.cpp 与启用的 lock-free
+- 比较 push/pop 和批量吞吐量
+- 寻找缓存行填充 / NUMA 优化的机会
+
+#### 4. Graduate to MPMC (Optional)
+- MPMC 比 SPSC 复杂（多个生产者竞争 tail）
+- 需要 CAS 或其他同步原语
+- 可以作为后续项目
 
 ## References
 
