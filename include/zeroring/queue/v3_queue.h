@@ -399,6 +399,26 @@ class Queue {
     return state.used > 0 && state.states[state.head] == SlotState::kReady;
   }
 
+  static size_t CountReadyPrefixLocked(const SharedState& state) {
+    if (state.used == 0) {
+      return 0;
+    }
+    size_t count = 0;
+    const size_t first_limit = std::min(state.used, state.capacity - state.head);
+    while (count < first_limit && state.states[state.head + count] == SlotState::kReady) {
+      ++count;
+    }
+    if (count < first_limit) {
+      return count;
+    }
+    const size_t remain = state.used - count;
+    size_t tail_count = 0;
+    while (tail_count < remain && state.states[tail_count] == SlotState::kReady) {
+      ++tail_count;
+    }
+    return count + tail_count;
+  }
+
   std::shared_ptr<SharedState> shared_;
   explicit Queue(const QueueOptions& options);
 };
@@ -515,7 +535,7 @@ inline void Queue<T, Traits>::Reservation::commit(size_t count) noexcept {
   }
 
   auto& state = *rs->shared;
-  std::lock_guard<std::mutex> lock(state.mu);
+  std::unique_lock<std::mutex> lock(state.mu);
 
   const size_t bounded = std::min(count, rs->capacity);
   size_t committable = bounded;
@@ -552,10 +572,14 @@ inline void Queue<T, Traits>::Reservation::commit(size_t count) noexcept {
   state.claimed -= rs->capacity;
   state.used += committable;
 
-  if (committable > 0 && was_empty) {
+  const bool notify_not_empty = (committable > 0 && was_empty);
+  const bool notify_not_full = (was_full && QueueT::FreeSlots(state) > 0);
+  lock.unlock();
+
+  if (notify_not_empty) {
     QueueT::NotifyNotEmpty(state);
   }
-  if (was_full && QueueT::FreeSlots(state) > 0) {
+  if (notify_not_full) {
     QueueT::NotifyNotFull(state);
   }
 }
@@ -569,7 +593,7 @@ inline void Queue<T, Traits>::Reservation::cancel() noexcept {
   }
 
   auto& state = *rs->shared;
-  std::lock_guard<std::mutex> lock(state.mu);
+  std::unique_lock<std::mutex> lock(state.mu);
   const bool was_full = (QueueT::FreeSlots(state) == 0);
   if constexpr (!std::is_trivially_destructible<T>::value) {
     for (size_t i = 0; i < rs->capacity; ++i) {
@@ -581,6 +605,7 @@ inline void Queue<T, Traits>::Reservation::cancel() noexcept {
   QueueT::ClearConstructedRange(state, rs->start, rs->capacity);
   state.claimed -= rs->capacity;
   rs->active = false;
+  lock.unlock();
   if (was_full) {
     QueueT::NotifyNotFull(state);
   }
@@ -634,7 +659,7 @@ inline void Queue<T, Traits>::Batch::release() noexcept {
   }
 
   auto& state = *bs->shared;
-  std::lock_guard<std::mutex> lock(state.mu);
+  std::unique_lock<std::mutex> lock(state.mu);
   const bool was_full = (QueueT::FreeSlots(state) == 0);
   if constexpr (!std::is_trivially_destructible<T>::value) {
     for (size_t i = 0; i < bs->size; ++i) {
@@ -644,10 +669,11 @@ inline void Queue<T, Traits>::Batch::release() noexcept {
   }
   QueueT::FillStateRange(state, bs->start, bs->size, QueueT::SlotState::kEmpty);
   QueueT::ClearConstructedRange(state, bs->start, bs->size);
-   state.head = QueueT::Advance(state, bs->start, bs->size);
-   state.used -= bs->size;
-   state.read_claim_active = false;
-   bs->active = false;
+  state.head = QueueT::Advance(state, bs->start, bs->size);
+  state.used -= bs->size;
+  state.read_claim_active = false;
+  bs->active = false;
+  lock.unlock();
   if (was_full) {
     QueueT::NotifyNotFull(state);
   }
@@ -803,14 +829,7 @@ inline typename Queue<T, Traits>::Batch Queue<T, Traits>::Consumer::read() noexc
   }
 
   const size_t start = state.head;
-  size_t count = 0;
-  while (count < state.used) {
-    const auto idx = Queue<T, Traits>::Advance(state, start, count);
-    if (state.states[idx] != Queue<T, Traits>::SlotState::kReady) {
-      break;
-    }
-    ++count;
-  }
+  const size_t count = Queue<T, Traits>::CountReadyPrefixLocked(state);
   if (count == 0) {
     return Batch{};
   }
@@ -839,14 +858,7 @@ inline typename Queue<T, Traits>::Batch Queue<T, Traits>::Consumer::read_for(std
   }
 
   const size_t start = state.head;
-  size_t count = 0;
-  while (count < state.used) {
-    const auto idx = Queue<T, Traits>::Advance(state, start, count);
-    if (state.states[idx] != Queue<T, Traits>::SlotState::kReady) {
-      break;
-    }
-    ++count;
-  }
+  const size_t count = Queue<T, Traits>::CountReadyPrefixLocked(state);
   if (count == 0) {
     return Batch{};
   }
@@ -876,7 +888,7 @@ inline bool Queue<T, Traits>::Consumer::try_pop(T& out) noexcept {
     return false;
   }
   auto& state = *queue_->shared_;
-  std::lock_guard<std::mutex> lock(state.mu);
+  std::unique_lock<std::mutex> lock(state.mu);
   if (!Queue<T, Traits>::HasReadableLocked(state)) {
     return false;
   }
@@ -888,6 +900,7 @@ inline bool Queue<T, Traits>::Consumer::try_pop(T& out) noexcept {
   state.states[index] = Queue<T, Traits>::SlotState::kEmpty;
   state.head = Queue<T, Traits>::Advance(state, state.head, 1);
   --state.used;
+  lock.unlock();
   if (was_full) {
     Queue<T, Traits>::NotifyNotFull(state);
   }
@@ -916,6 +929,7 @@ inline bool Queue<T, Traits>::Consumer::pop_for(T& out, std::chrono::nanoseconds
   state.states[index] = Queue<T, Traits>::SlotState::kEmpty;
   state.head = Queue<T, Traits>::Advance(state, state.head, 1);
   --state.used;
+  lock.unlock();
   if (was_full) {
     Queue<T, Traits>::NotifyNotFull(state);
   }
