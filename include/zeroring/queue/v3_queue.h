@@ -327,6 +327,61 @@ class Queue {
     return state.capacity - state.used - state.claimed;
   }
 
+  static void FillStateRange(SharedState& state, size_t start, size_t count, SlotState value) {
+    if (count == 0) {
+      return;
+    }
+    if (count == 1) {
+      state.states[start] = value;
+      return;
+    }
+    const size_t first = std::min(count, state.capacity - start);
+    std::fill(state.states.begin() + static_cast<std::ptrdiff_t>(start),
+              state.states.begin() + static_cast<std::ptrdiff_t>(start + first), value);
+    if (first < count) {
+      const size_t second = count - first;
+      std::fill(state.states.begin(), state.states.begin() + static_cast<std::ptrdiff_t>(second), value);
+    }
+  }
+
+  static void ClearConstructedRange(SharedState& state, size_t start, size_t count) {
+    if constexpr (std::is_trivially_copyable<T>::value) {
+      return;
+    }
+    if (count == 0) {
+      return;
+    }
+    if (count == 1) {
+      state.constructed[start] = 0;
+      return;
+    }
+    const size_t first = std::min(count, state.capacity - start);
+    std::fill(state.constructed.begin() + static_cast<std::ptrdiff_t>(start),
+              state.constructed.begin() + static_cast<std::ptrdiff_t>(start + first), 0);
+    if (first < count) {
+      const size_t second = count - first;
+      std::fill(state.constructed.begin(), state.constructed.begin() + static_cast<std::ptrdiff_t>(second), 0);
+    }
+  }
+
+  static void NotifyNotEmpty(SharedState& state) {
+    if constexpr (std::is_same<Traits, traits::spsc_fixed>::value ||
+                  std::is_same<Traits, traits::spsc_variable>::value) {
+      state.cv_not_empty.notify_one();
+    } else {
+      state.cv_not_empty.notify_all();
+    }
+  }
+
+  static void NotifyNotFull(SharedState& state) {
+    if constexpr (std::is_same<Traits, traits::spsc_fixed>::value ||
+                  std::is_same<Traits, traits::spsc_variable>::value) {
+      state.cv_not_full.notify_one();
+    } else {
+      state.cv_not_full.notify_all();
+    }
+  }
+
   static void SkipHeadEmptyLocked(SharedState& state) {
     if (state.used == 0) {
       return;
@@ -444,7 +499,9 @@ inline T& Queue<T, Traits>::Reservation::construct_at(size_t index, Args&&... ar
 
   T* ptr = QueueT::SlotPtr(state, slot_index);
   new (ptr) T(std::forward<Args>(args)...);
-  state.constructed[slot_index] = 1;
+  if constexpr (!std::is_trivially_copyable<T>::value) {
+    state.constructed[slot_index] = 1;
+  }
   ++rs->constructed_prefix;
   return *ptr;
 }
@@ -465,19 +522,29 @@ inline void Queue<T, Traits>::Reservation::commit(size_t count) noexcept {
   if (!std::is_trivially_copyable<T>::value) {
     committable = std::min(committable, rs->constructed_prefix);
   }
+  const bool was_empty = (state.used == 0);
+  const bool was_full = (QueueT::FreeSlots(state) == 0);
 
-  for (size_t i = 0; i < committable; ++i) {
-    const size_t index = QueueT::Advance(state, rs->start, i);
-    state.states[index] = QueueT::SlotState::kReady;
-    if (state.constructed[index] == 0) {
-      state.constructed[index] = 1;
+  QueueT::FillStateRange(state, rs->start, committable, QueueT::SlotState::kReady);
+  if constexpr (!std::is_trivially_copyable<T>::value) {
+    for (size_t i = 0; i < committable; ++i) {
+      const size_t index = QueueT::Advance(state, rs->start, i);
+      if (state.constructed[index] == 0) {
+        state.constructed[index] = 1;
+      }
     }
   }
 
-  for (size_t i = committable; i < rs->capacity; ++i) {
-    const size_t index = QueueT::Advance(state, rs->start, i);
-    QueueT::DestroySlotValue(state, index);
-    state.states[index] = QueueT::SlotState::kEmpty;
+  const size_t unpublished = rs->capacity - committable;
+  if (unpublished > 0) {
+    if constexpr (!std::is_trivially_destructible<T>::value) {
+      for (size_t i = committable; i < rs->capacity; ++i) {
+        const size_t index = QueueT::Advance(state, rs->start, i);
+        QueueT::DestroySlotValue(state, index);
+      }
+    }
+    QueueT::FillStateRange(state, QueueT::Advance(state, rs->start, committable), unpublished, QueueT::SlotState::kEmpty);
+    QueueT::ClearConstructedRange(state, QueueT::Advance(state, rs->start, committable), unpublished);
   }
 
   rs->committed_count = committable;
@@ -485,8 +552,12 @@ inline void Queue<T, Traits>::Reservation::commit(size_t count) noexcept {
   state.claimed -= rs->capacity;
   state.used += committable;
 
-  state.cv_not_empty.notify_all();
-  state.cv_not_full.notify_all();
+  if (committable > 0 && was_empty) {
+    QueueT::NotifyNotEmpty(state);
+  }
+  if (was_full && QueueT::FreeSlots(state) > 0) {
+    QueueT::NotifyNotFull(state);
+  }
 }
 
 template <typename T, typename Traits>
@@ -499,14 +570,20 @@ inline void Queue<T, Traits>::Reservation::cancel() noexcept {
 
   auto& state = *rs->shared;
   std::lock_guard<std::mutex> lock(state.mu);
-  for (size_t i = 0; i < rs->capacity; ++i) {
-    const size_t index = QueueT::Advance(state, rs->start, i);
-    QueueT::DestroySlotValue(state, index);
-    state.states[index] = QueueT::SlotState::kEmpty;
+  const bool was_full = (QueueT::FreeSlots(state) == 0);
+  if constexpr (!std::is_trivially_destructible<T>::value) {
+    for (size_t i = 0; i < rs->capacity; ++i) {
+      const size_t index = QueueT::Advance(state, rs->start, i);
+      QueueT::DestroySlotValue(state, index);
+    }
   }
+  QueueT::FillStateRange(state, rs->start, rs->capacity, QueueT::SlotState::kEmpty);
+  QueueT::ClearConstructedRange(state, rs->start, rs->capacity);
   state.claimed -= rs->capacity;
   rs->active = false;
-  state.cv_not_full.notify_all();
+  if (was_full) {
+    QueueT::NotifyNotFull(state);
+  }
 }
 
 template <typename T, typename Traits>
@@ -558,16 +635,22 @@ inline void Queue<T, Traits>::Batch::release() noexcept {
 
   auto& state = *bs->shared;
   std::lock_guard<std::mutex> lock(state.mu);
-  for (size_t i = 0; i < bs->size; ++i) {
-    const size_t index = QueueT::Advance(state, bs->start, i);
-    QueueT::DestroySlotValue(state, index);
-    state.states[index] = QueueT::SlotState::kEmpty;
+  const bool was_full = (QueueT::FreeSlots(state) == 0);
+  if constexpr (!std::is_trivially_destructible<T>::value) {
+    for (size_t i = 0; i < bs->size; ++i) {
+      const size_t index = QueueT::Advance(state, bs->start, i);
+      QueueT::DestroySlotValue(state, index);
+    }
   }
-  state.head = QueueT::Advance(state, bs->start, bs->size);
-  state.used -= bs->size;
-  state.read_claim_active = false;
-  bs->active = false;
-  state.cv_not_full.notify_all();
+  QueueT::FillStateRange(state, bs->start, bs->size, QueueT::SlotState::kEmpty);
+  QueueT::ClearConstructedRange(state, bs->start, bs->size);
+   state.head = QueueT::Advance(state, bs->start, bs->size);
+   state.used -= bs->size;
+   state.read_claim_active = false;
+   bs->active = false;
+  if (was_full) {
+    QueueT::NotifyNotFull(state);
+  }
 }
 
 template <typename T, typename Traits>
@@ -593,11 +676,8 @@ inline typename Queue<T, Traits>::Reservation Queue<T, Traits>::Producer::reserv
   }
 
   const size_t start = state.tail;
-  for (size_t i = 0; i < count; ++i) {
-    const size_t index = Queue<T, Traits>::Advance(state, start, i);
-    state.states[index] = Queue<T, Traits>::SlotState::kClaimed;
-    state.constructed[index] = 0;
-  }
+  Queue<T, Traits>::FillStateRange(state, start, count, Queue<T, Traits>::SlotState::kClaimed);
+  Queue<T, Traits>::ClearConstructedRange(state, start, count);
   state.tail = Queue<T, Traits>::Advance(state, state.tail, count);
   state.claimed += count;
 
@@ -625,11 +705,8 @@ inline typename Queue<T, Traits>::Reservation Queue<T, Traits>::Producer::reserv
   }
 
   const size_t start = state.tail;
-  for (size_t i = 0; i < count; ++i) {
-    const size_t index = Queue<T, Traits>::Advance(state, start, i);
-    state.states[index] = Queue<T, Traits>::SlotState::kClaimed;
-    state.constructed[index] = 0;
-  }
+  Queue<T, Traits>::FillStateRange(state, start, count, Queue<T, Traits>::SlotState::kClaimed);
+  Queue<T, Traits>::ClearConstructedRange(state, start, count);
   state.tail = Queue<T, Traits>::Advance(state, state.tail, count);
   state.claimed += count;
 
@@ -803,6 +880,7 @@ inline bool Queue<T, Traits>::Consumer::try_pop(T& out) noexcept {
   if (!Queue<T, Traits>::HasReadableLocked(state)) {
     return false;
   }
+  const bool was_full = (Queue<T, Traits>::FreeSlots(state) == 0);
 
   const size_t index = state.head;
   out = std::move(*Queue<T, Traits>::SlotPtr(state, index));
@@ -810,7 +888,9 @@ inline bool Queue<T, Traits>::Consumer::try_pop(T& out) noexcept {
   state.states[index] = Queue<T, Traits>::SlotState::kEmpty;
   state.head = Queue<T, Traits>::Advance(state, state.head, 1);
   --state.used;
-  state.cv_not_full.notify_all();
+  if (was_full) {
+    Queue<T, Traits>::NotifyNotFull(state);
+  }
   return true;
 }
 
@@ -828,6 +908,7 @@ inline bool Queue<T, Traits>::Consumer::pop_for(T& out, std::chrono::nanoseconds
   if (!ready || !Queue<T, Traits>::HasReadableLocked(state)) {
     return false;
   }
+  const bool was_full = (Queue<T, Traits>::FreeSlots(state) == 0);
 
   const size_t index = state.head;
   out = std::move(*Queue<T, Traits>::SlotPtr(state, index));
@@ -835,7 +916,9 @@ inline bool Queue<T, Traits>::Consumer::pop_for(T& out, std::chrono::nanoseconds
   state.states[index] = Queue<T, Traits>::SlotState::kEmpty;
   state.head = Queue<T, Traits>::Advance(state, state.head, 1);
   --state.used;
-  state.cv_not_full.notify_all();
+  if (was_full) {
+    Queue<T, Traits>::NotifyNotFull(state);
+  }
   return true;
 }
 
@@ -873,7 +956,4 @@ inline Queue<T, Traits>::Queue(const QueueOptions& options)
 
 }  // namespace v3
 }  // namespace zeroring
-
-
-
 
