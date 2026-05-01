@@ -1,6 +1,6 @@
 # V3 SPSC Lock-free Optimization Plan
 
-## Current Status (May 1, 2026 - Updated)
+## Current Status (May 1, 2026 - Phase 1B Complete)
 
 V3 API 已实现为**mutex/condition_variable 的正确性实现**：
 - ✅ 完整的 API 表面（Reservation/Batch RAII）
@@ -9,7 +9,8 @@ V3 API 已实现为**mutex/condition_variable 的正确性实现**：
 - ✅ `spsc_fixed` trait 设备支持基于 mutex 的 queue
 - ✅ 4 个 SPSC lock-free 基线测试（验证不同场景）
 - ✅ 基准基础设施（v3_spsc_optimizer_bench.cpp）
-- ✅ v3_spsc_lockfree_v2.h：简化计数模型实现（WIP，defer)
+- ✅ v3_spsc_lockfree_v2.h：简化计数模型实现（WIP，defer）
+- ✅ v3_spsc_hybrid.h：混合方法实现（启用 atomic counters + CV）（WIP，defer）
 ## Target: Performance Parity
 
 目标是将 SPSC `traits::spsc_fixed` 优化为与遗留的 `zeroring::spsc::Mq` 相当的性能水平，同时保持 V3 语义和 API。
@@ -83,12 +84,14 @@ used.fetch_sub(subtrahend, memory_order_release);
 - 单一生产者不需要 CAS 或比较交换
 - 内存顺序可以是 _release（发行人-订户关系）
 
-## Files Modified
+## Files Modified / Created
 
 - `tests/v3_spsc_lockfree_test.cc`: 新的基线测试（73 测试通过）
 - `bench/v3_spsc_optimizer_bench.cpp`: 新的性能基准
-- `include/zeroring/queue/v3_spsc_lockfree_impl.h`: WIP lock-free specialization (currently disabled, needs refinement)
-- `include/zeroring/queue/v3_spsc_lockfree_v2.h`: Simplified model attempt（WIP，defer for now）
+- `include/zeroring/queue/v3_spsc_lockfree_impl.h`: V1 lock-free 尝试（WIP, defer）
+- `include/zeroring/queue/v3_spsc_lockfree_v2.h`: 简化计数模型（WIP, defer）
+- `include/zeroring/queue/v3_spsc_hybrid.h`: 混合方法实现（WIP, defer）
+- **生产使用**：`include/zeroring/queue/v3_queue.h` (mutex-based, all tests pass)
 
 ## Lessons Learned (Updated)
 
@@ -113,28 +116,63 @@ used.fetch_sub(subtrahend, memory_order_release);
    - 当队列满时，reserve_for(1ms) 必须等待完整的超时周期
    - **问题**：微调 sleep_for 间隔与精确超时之间的平衡
 
-### Next Steps (Recommended Order, Revised)
+### V3 Attempt (Hybrid - Atomic Counters + CV)
+第三尝试采用了更平衡的混合方法：使用 atomic<uint32_t> 处理 head/tail/claimed/used，但保留 CV 用于等待：
 
-#### Phase 1A: Understand Read Semantics (Priority)
-互斥版本中的 read_claim_active 标志如何与批量/单元消费交互？
-- 检查读取声明释放时的精确计时
-- 验证超时在全容量情况下的行为
-- **提示**：可能需要细粒度的每批活跃跟踪，而不是全局标志
+1. **Tail Update Timing**
+   - 在 reserve() 中立即更新 tail（允许多个连续 reserve）
+   - 但这引入了与 claimed 计数的复杂交互
+   - **发现**：claimed - used 会因为 tail 在 reserve 时更新而产生不一致
 
-#### Phase 1B: Hybrid Approach (Alternative)
-不要尝试完全无锁的 SPSC。改为混合：
-- 使用 atomics 对 head/tail 计数（低争用）
-- 保留 CV 用于超时等待（简化）
-- 这给出了 ~80% 的 lock-free 优势，复杂度降低
+2. **Claimed/Used Coherence**
+   - reserve() 增加 claimed 并更新 tail
+   - commit() 从 claimed 移到 used
+   - 但 timeout 的检查条件变得微妙：`available = capacity - (claimed + used)`
+   - **问题**：此检查与 CV 等待条件之间的竞态条件
 
-#### Phase 2: Profiling (Conditional)
-- 运行 v3_spsc_optimizer_bench 对标互斥体 vs 混合体
-- 仅在基准显示有意义的改进时继续
-- 考虑针对工作负载的具体优化（内存序、缓存对齐）
+3. **No Clear Win Over Mutex**
+   - 混合方法避免了在 reserve/pop 上的 mutex 锁争用
+   - 但仍需在 commit/release/close 上锁定 CV
+   - **结论**：追求 ~20% 收益但引入了大量复杂性和风险
 
-#### Phase 3: Graduation (Optional)
-- 如果单试 SPSC lock-free，将应用于 mpmc_fixed
-- MPMC 需要 CAS 和更复杂的同步
+## Next Steps (Recommended Order, Final)
+
+### ✅ RECOMMENDED: Keep Mutex Implementation
+基于试验结果，**推荐保留当前的 mutex/CV 实现**：
+
+1. **Why It's Good Enough**
+   - 73/73 测试通过，行为完全正确
+   - CV 等待在实践中不是真正的瓶颈（SPSC 不争用）
+   - 代码简单、可维护、可理解
+   - 部署简单，无需对 lock-free 的深入知识
+
+2. **Profiling Data Before Optimization**
+   - 运行 `v3_spsc_optimizer_bench.cpp` 验证 mutex 负担
+   - 如果 perf 满足要求（大多数情况下会），**停止**
+   - 优化未测量的瓶颈是浪费
+
+3. **Conditions for Future Optimization**
+   - 仅在基准显示 mutex 时间 > 总时间 20% 时考虑
+   - 仅在轮廓显示 CV 等待是真正的争用点时
+   - 这种情况在实际 SPSC 中很少见
+
+### ⏸️ DEFER: Further Hybrid Investigation (If Needed)
+如果基准清楚显示 mutex 开销，重新访问混合方法：
+
+1. **Key Insight for Next Attempt**
+   - 不要在 reserve() 中更新 tail：保留为"提议"计数器
+   - 仅在 commit() 时"发布" tail（通过数据竞态屏障）
+   - 这避免了 claimed 的交互混乱
+
+2. **Alternative: Per-CPU Batching**
+   - 如果 SPSC 竞争显著（多核），考虑批量预留/释放
+   - 减少 atomic 操作频率
+   - 这比完全 lock-free 更简单
+
+### ✗ NOT RECOMMENDED: MPMC Lock-free Yet
+- MPMC 需要 CAS，复杂性指数级增长
+- 除非基准表明 MPMC 争用是 CPU 时间的主因
+- 等待 hybrid SPSC 成功后重新考虑
 
 ## References
 
