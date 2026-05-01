@@ -186,8 +186,13 @@ Metric RunV3Batch(const BenchOptions& opt) {
       while (!reservation) {
         reservation = producer.reserve(opt.batch_size);
       }
+      int* ptr = reservation.raw_objects();
+      if (ptr == nullptr) {
+        reservation.cancel();
+        continue;
+      }
       for (size_t j = 0; j < opt.batch_size; ++j) {
-        reservation.emplace_back(static_cast<int>(j));
+        ptr[j] = static_cast<int>(j);
       }
       reservation.commit(opt.batch_size);
 
