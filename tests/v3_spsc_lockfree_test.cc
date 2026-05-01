@@ -12,8 +12,7 @@ namespace {
 
 class V3SpscLockfreeTest : public ::testing::Test {};
 
-// Test that spsc_fixed trait uses the generic mutex-based implementation for now
-// In future, this will be optimized to use lock-free atomics
+// Basic functional coverage for the lock-free `spsc_fixed` specialization.
 TEST_F(V3SpscLockfreeTest, basic_round_trip) {
   using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
 
@@ -129,6 +128,51 @@ TEST_F(V3SpscLockfreeTest, multiple_reserve_commit_cycles) {
   }
 }
 
-}  // namespace
+TEST_F(V3SpscLockfreeTest, threaded_push_pop_stress_preserves_order) {
+  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
 
+  zeroring::v3::QueueOptions options;
+  options.meta_capacity = 1024;
+  auto queue = Queue::Create(options);
+  Queue::Producer producer(queue);
+  Queue::Consumer consumer(queue);
+
+  constexpr int kCount = 200000;
+  std::atomic<bool> producer_done{false};
+  std::atomic<int> first_mismatch{-1};
+  std::atomic<int> consumed{0};
+
+  std::thread producer_thread([&] {
+    for (int i = 0; i < kCount; ++i) {
+      while (!producer.try_push(i)) {
+      }
+    }
+    producer_done.store(true, std::memory_order_release);
+  });
+
+  std::thread consumer_thread([&] {
+    int expected = 0;
+    while (expected < kCount) {
+      int out = -1;
+      if (consumer.try_pop(out)) {
+        if (out != expected && first_mismatch.load(std::memory_order_relaxed) < 0) {
+          first_mismatch.store(expected, std::memory_order_relaxed);
+        }
+        ++expected;
+        consumed.store(expected, std::memory_order_release);
+        continue;
+      }
+      if (producer_done.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    }
+  });
+
+  producer_thread.join();
+  consumer_thread.join();
+  ASSERT_EQ(first_mismatch.load(std::memory_order_acquire), -1);
+  ASSERT_EQ(consumed.load(std::memory_order_acquire), kCount);
+}
+
+}  // namespace
 

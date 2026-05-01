@@ -998,3 +998,4 @@ inline Queue<T, Traits>::Queue(const QueueOptions& options)
 }  // namespace v3
 }  // namespace zeroring
 
+#include "v3_spsc_lockfree_impl.h"

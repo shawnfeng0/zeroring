@@ -1,16 +1,13 @@
 // Lock-free specialization for Queue<T, traits::spsc_fixed>
-// Uses atomic<uint32_t> counters instead of mutex/condition_variable.
-// Single Producer + Single Consumer guarantee allows simplified synchronization.
+// Single-producer/single-consumer path with atomic publish/reclaim counters.
+// Keeps the v3 reservation/batch semantics while avoiding mutex/CV on the hot path.
 
 #include <atomic>
-#include <cassert>
 #include <thread>
 
 namespace zeroring {
 namespace v3 {
 
-// Specialization for SPSC fixed-size queues.
-// Uses lock-free atomics for head/tail tracking.
 template <typename T>
 class Queue<T, traits::spsc_fixed> {
  private:
@@ -32,6 +29,20 @@ class Queue<T, traits::spsc_fixed> {
 
   class Reservation {
    public:
+    Reservation() noexcept = default;
+    Reservation(const Reservation&) = delete;
+    Reservation& operator=(const Reservation&) = delete;
+    Reservation(Reservation&& other) noexcept : opaque_state_(other.opaque_state_) { other.opaque_state_ = nullptr; }
+    Reservation& operator=(Reservation&& other) noexcept {
+      if (this != &other) {
+        cancel();
+        delete static_cast<ReservationState*>(opaque_state_);
+        opaque_state_ = other.opaque_state_;
+        other.opaque_state_ = nullptr;
+      }
+      return *this;
+    }
+
     explicit operator bool() const noexcept;
     size_t capacity() const noexcept;
     size_t committed() const noexcept;
@@ -48,10 +59,6 @@ class Queue<T, traits::spsc_fixed> {
 
     void commit(size_t count) noexcept;
     void cancel() noexcept;
-
-    Reservation() noexcept = default;
-    Reservation(Reservation&& other) noexcept;
-    Reservation& operator=(Reservation&& other) noexcept;
     ~Reservation();
 
    private:
@@ -62,15 +69,25 @@ class Queue<T, traits::spsc_fixed> {
 
   class Batch {
    public:
+    Batch() noexcept = default;
+    Batch(const Batch&) = delete;
+    Batch& operator=(const Batch&) = delete;
+    Batch(Batch&& other) noexcept : opaque_state_(other.opaque_state_) { other.opaque_state_ = nullptr; }
+    Batch& operator=(Batch&& other) noexcept {
+      if (this != &other) {
+        release();
+        delete static_cast<BatchState*>(opaque_state_);
+        opaque_state_ = other.opaque_state_;
+        other.opaque_state_ = nullptr;
+      }
+      return *this;
+    }
+
     explicit operator bool() const noexcept;
     size_t size() const noexcept;
 
     Chunk next() noexcept;
     void release() noexcept;
-
-    Batch() noexcept = default;
-    Batch(Batch&& other) noexcept;
-    Batch& operator=(Batch&& other) noexcept;
     ~Batch();
 
    private:
@@ -102,7 +119,6 @@ class Queue<T, traits::spsc_fixed> {
 
    private:
     std::shared_ptr<Queue> queue_;
-    uint32_t cached_consumer_head_{0};
   };
 
   class Consumer {
@@ -119,7 +135,6 @@ class Queue<T, traits::spsc_fixed> {
 
    private:
     std::shared_ptr<Queue> queue_;
-    uint32_t cached_producer_tail_{0};
   };
 
   static std::shared_ptr<Queue> Create(const QueueOptions& options = QueueOptions{});
@@ -137,56 +152,54 @@ class Queue<T, traits::spsc_fixed> {
 
   struct SharedState {
     explicit SharedState(size_t cap)
-        : storage(cap),
-          states(cap, SlotState::kEmpty),
-          constructed(cap, 0),
-          capacity(cap),
-          mask(cap - 1) {
-      assert((cap & (cap - 1)) == 0);  // Power-of-2
-    }
+        : storage(cap), states(cap, SlotState::kEmpty), constructed(cap, 0), capacity(cap == 0 ? 1 : cap) {}
 
     std::vector<Storage> storage;
     std::vector<SlotState> states;
     std::vector<uint8_t> constructed;
 
-    // SPSC: producer only touches tail, consumer only touches head
-    // No false-sharing concerns with 64-byte cache line alignment
-    std::atomic<uint32_t> head{0};
-    std::atomic<uint32_t> tail{0};
-    std::atomic<uint32_t> claimed{0};
-    std::atomic<uint32_t> used{0};
+    // Producer-owned cursors.
+    size_t tail{0};
+    size_t claimed{0};
 
-    size_t capacity;
-    size_t mask;
+    // Consumer-owned cursors.
+    size_t head{0};
+    bool read_claim_active{false};
+
+    // Cross-thread visibility/reclamation state.
+    std::atomic<size_t> used{0};
     std::atomic<bool> closed{false};
+
+    size_t capacity{1};
   };
 
   struct ReservationState {
     std::shared_ptr<SharedState> shared;
-    uint32_t start{0};
+    size_t start{0};
     size_t capacity{0};
-    size_t constructed_count{0};
+    size_t constructed_prefix{0};
     size_t committed_count{0};
+    bool raw_accessed{false};
     bool active{false};
   };
 
   struct BatchState {
     std::shared_ptr<SharedState> shared;
-    uint32_t start{0};
+    size_t start{0};
     size_t size{0};
     size_t next_offset{0};
     bool active{false};
   };
 
-  static inline size_t Advance(const SharedState& state, uint32_t index, size_t count) {
-    return (static_cast<size_t>(index) + count) & state.mask;
+  static size_t Advance(const SharedState& state, size_t index, size_t count) {
+    return (index + count) % state.capacity;
   }
 
-  static inline T* SlotPtr(SharedState& state, size_t index) {
+  static T* SlotPtr(SharedState& state, size_t index) {
     return reinterpret_cast<T*>(&state.storage[index]);
   }
 
-  static inline void DestroySlotValue(SharedState& state, size_t index) noexcept {
+  static void DestroySlotValue(SharedState& state, size_t index) noexcept {
     if (state.constructed[index] == 0) {
       return;
     }
@@ -196,17 +209,59 @@ class Queue<T, traits::spsc_fixed> {
     state.constructed[index] = 0;
   }
 
+  static size_t FreeSlots(const SharedState& state) {
+    return state.capacity - state.used.load(std::memory_order_acquire) - state.claimed;
+  }
+
+  static void SkipHeadEmpty(SharedState& state) {
+    if (state.used.load(std::memory_order_acquire) == 0) {
+      return;
+    }
+    while (state.states[state.head] == SlotState::kEmpty) {
+      state.head = Advance(state, state.head, 1);
+    }
+  }
+
+  static bool HasReadable(SharedState& state) {
+    if (state.read_claim_active || state.used.load(std::memory_order_acquire) == 0) {
+      return false;
+    }
+    SkipHeadEmpty(state);
+    return state.used.load(std::memory_order_acquire) > 0 && state.states[state.head] == SlotState::kReady;
+  }
+
+  static size_t CountReadyPrefix(const SharedState& state, const size_t start) {
+    const size_t used = state.used.load(std::memory_order_acquire);
+    size_t count = 0;
+    while (count < used) {
+      const size_t idx = Advance(state, start, count);
+      if (state.states[idx] != SlotState::kReady) {
+        break;
+      }
+      ++count;
+    }
+    return count;
+  }
+
+  static void PauseBriefly(size_t& spins) {
+    if (spins < 64) {
+      ++spins;
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      return;
+    }
+    std::this_thread::yield();
+  }
+
   std::shared_ptr<SharedState> shared_;
   explicit Queue(const QueueOptions& options);
 };
 
 // ============================================================================
-// Inline implementations for Queue<T, traits::spsc_fixed>
+// Reservation
 // ============================================================================
 
 template <typename T>
-inline Queue<T, traits::spsc_fixed>::Reservation::Reservation(void* opaque_state) noexcept
-    : opaque_state_(opaque_state) {}
+inline Queue<T, traits::spsc_fixed>::Reservation::Reservation(void* opaque_state) noexcept : opaque_state_(opaque_state) {}
 
 template <typename T>
 inline Queue<T, traits::spsc_fixed>::Reservation::operator bool() const noexcept {
@@ -236,12 +291,12 @@ inline bool Queue<T, traits::spsc_fixed>::Reservation::contiguous() const noexce
 }
 
 template <typename T>
-inline typename Queue<T, traits::spsc_fixed>::RawBytes Queue<T, traits::spsc_fixed>::Reservation::raw_bytes()
-    noexcept {
+inline typename Queue<T, traits::spsc_fixed>::RawBytes Queue<T, traits::spsc_fixed>::Reservation::raw_bytes() noexcept {
   auto* rs = static_cast<ReservationState*>(opaque_state_);
   if (rs == nullptr || !rs->active || !contiguous()) {
     return RawBytes{};
   }
+  rs->raw_accessed = true;
   return RawBytes{reinterpret_cast<std::byte*>(SlotPtr(*rs->shared, rs->start)), rs->capacity * sizeof(T)};
 }
 
@@ -251,6 +306,7 @@ inline T* Queue<T, traits::spsc_fixed>::Reservation::raw_objects() noexcept {
   if (rs == nullptr || !rs->active || !contiguous()) {
     return nullptr;
   }
+  rs->raw_accessed = true;
   return SlotPtr(*rs->shared, rs->start);
 }
 
@@ -258,26 +314,39 @@ template <typename T>
 template <typename... Args>
 inline T& Queue<T, traits::spsc_fixed>::Reservation::emplace_back(Args&&... args) {
   auto* rs = static_cast<ReservationState*>(opaque_state_);
-  if (rs == nullptr || !rs->active || rs->constructed_count >= rs->capacity) {
-    throw std::runtime_error("v3 Reservation emplace_back failed");
+  if (rs == nullptr || !rs->active) {
+    throw std::runtime_error("v3 Reservation is not active");
   }
-  return construct_at(rs->constructed_count, std::forward<Args>(args)...);
+  if (rs->constructed_prefix >= rs->capacity) {
+    throw std::out_of_range("v3 Reservation emplace_back exceeds capacity");
+  }
+  return construct_at(rs->constructed_prefix, std::forward<Args>(args)...);
 }
 
 template <typename T>
 template <typename... Args>
 inline T& Queue<T, traits::spsc_fixed>::Reservation::construct_at(size_t index, Args&&... args) {
   auto* rs = static_cast<ReservationState*>(opaque_state_);
-  if (rs == nullptr || !rs->active || index >= rs->capacity) {
-    throw std::runtime_error("v3 Reservation construct_at failed");
+  if (rs == nullptr || !rs->active) {
+    throw std::runtime_error("v3 Reservation is not active");
+  }
+  if (index != rs->constructed_prefix) {
+    throw std::logic_error("v3 Reservation only supports sequential construction");
+  }
+  if (index >= rs->capacity) {
+    throw std::out_of_range("v3 Reservation construct_at index out of range");
   }
 
   auto& state = *rs->shared;
   const size_t slot_index = Advance(state, rs->start, index);
+  if (state.states[slot_index] != SlotState::kClaimed) {
+    throw std::runtime_error("v3 Reservation construct_at on non-claimed slot");
+  }
+
   T* ptr = SlotPtr(state, slot_index);
   new (ptr) T(std::forward<Args>(args)...);
   state.constructed[slot_index] = 1;
-  rs->constructed_count = index + 1;
+  ++rs->constructed_prefix;
   return *ptr;
 }
 
@@ -289,16 +358,20 @@ inline void Queue<T, traits::spsc_fixed>::Reservation::commit(size_t count) noex
   }
 
   auto& state = *rs->shared;
-  const uint32_t bounded = std::min(count, rs->capacity);
-  const uint32_t committable = static_cast<uint32_t>(bounded);
-
-  // Mark as ready (don't check constructed_count, allow raw_objects() usage)
-  for (uint32_t i = 0; i < committable; ++i) {
-    const size_t index = Advance(state, rs->start, i);
-    state.states[index] = SlotState::kReady;
+  const size_t bounded = std::min(count, rs->capacity);
+  size_t committable = bounded;
+  if (!std::is_trivially_copyable<T>::value) {
+    committable = std::min(committable, rs->constructed_prefix);
   }
 
-  // Destroy uncommitted constructed elements
+  for (size_t i = 0; i < committable; ++i) {
+    const size_t index = Advance(state, rs->start, i);
+    state.states[index] = SlotState::kReady;
+    if constexpr (std::is_trivially_copyable<T>::value) {
+      state.constructed[index] = 1;
+    }
+  }
+
   for (size_t i = committable; i < rs->capacity; ++i) {
     const size_t index = Advance(state, rs->start, i);
     DestroySlotValue(state, index);
@@ -307,10 +380,7 @@ inline void Queue<T, traits::spsc_fixed>::Reservation::commit(size_t count) noex
 
   rs->committed_count = committable;
   rs->active = false;
-
-  // Update shared counters (producer-only operations)
-  // claimed was already updated in reserve(), just adjust for uncommitted slots
-  state.claimed.fetch_sub(rs->capacity - committable, std::memory_order_release);
+  state.claimed -= rs->capacity;
   state.used.fetch_add(committable, std::memory_order_release);
 }
 
@@ -327,25 +397,8 @@ inline void Queue<T, traits::spsc_fixed>::Reservation::cancel() noexcept {
     DestroySlotValue(state, index);
     state.states[index] = SlotState::kEmpty;
   }
-  // Release the claimed slots
-  state.claimed.fetch_sub(rs->capacity, std::memory_order_release);
+  state.claimed -= rs->capacity;
   rs->active = false;
-}
-
-template <typename T>
-inline Queue<T, traits::spsc_fixed>::Reservation::Reservation(Reservation&& other) noexcept
-    : opaque_state_(other.opaque_state_) {
-  other.opaque_state_ = nullptr;
-}
-
-template <typename T>
-inline Queue<T, traits::spsc_fixed>::Reservation& Queue<T, traits::spsc_fixed>::Reservation::operator=(
-    Reservation&& other) noexcept {
-  cancel();
-  delete static_cast<ReservationState*>(opaque_state_);
-  opaque_state_ = other.opaque_state_;
-  other.opaque_state_ = nullptr;
-  return *this;
 }
 
 template <typename T>
@@ -354,6 +407,10 @@ inline Queue<T, traits::spsc_fixed>::Reservation::~Reservation() {
   delete static_cast<ReservationState*>(opaque_state_);
   opaque_state_ = nullptr;
 }
+
+// ============================================================================
+// Batch
+// ============================================================================
 
 template <typename T>
 inline Queue<T, traits::spsc_fixed>::Batch::Batch(void* opaque_state) noexcept : opaque_state_(opaque_state) {}
@@ -377,12 +434,13 @@ inline typename Queue<T, traits::spsc_fixed>::Chunk Queue<T, traits::spsc_fixed>
     return Chunk{};
   }
 
-  const size_t index = Advance(*bs->shared, bs->start, bs->next_offset);
-  const size_t max_contiguous = bs->shared->capacity - (index & bs->shared->mask);
+  auto& state = *bs->shared;
+  const size_t start = Advance(state, bs->start, bs->next_offset);
+  const size_t max_before_wrap = state.capacity - start;
   const size_t remaining = bs->size - bs->next_offset;
-  const size_t chunk_size = std::min(max_contiguous, remaining);
+  const size_t chunk_size = std::min(max_before_wrap, remaining);
   bs->next_offset += chunk_size;
-  return Chunk{SlotPtr(*bs->shared, index), chunk_size};
+  return Chunk{SlotPtr(state, start), chunk_size};
 }
 
 template <typename T>
@@ -398,25 +456,10 @@ inline void Queue<T, traits::spsc_fixed>::Batch::release() noexcept {
     DestroySlotValue(state, index);
     state.states[index] = SlotState::kEmpty;
   }
-
-  // Update consumer-side counters
-  state.head.store(state.head.load(std::memory_order_relaxed) + bs->size, std::memory_order_release);
+  state.head = Advance(state, bs->start, bs->size);
   state.used.fetch_sub(bs->size, std::memory_order_release);
+  state.read_claim_active = false;
   bs->active = false;
-}
-
-template <typename T>
-inline Queue<T, traits::spsc_fixed>::Batch::Batch(Batch&& other) noexcept : opaque_state_(other.opaque_state_) {
-  other.opaque_state_ = nullptr;
-}
-
-template <typename T>
-inline Queue<T, traits::spsc_fixed>::Batch& Queue<T, traits::spsc_fixed>::Batch::operator=(Batch&& other) noexcept {
-  release();
-  delete static_cast<BatchState*>(opaque_state_);
-  opaque_state_ = other.opaque_state_;
-  other.opaque_state_ = nullptr;
-  return *this;
 }
 
 template <typename T>
@@ -426,13 +469,12 @@ inline Queue<T, traits::spsc_fixed>::Batch::~Batch() {
   opaque_state_ = nullptr;
 }
 
+// ============================================================================
+// Producer
+// ============================================================================
+
 template <typename T>
-inline Queue<T, traits::spsc_fixed>::Producer::Producer(const std::shared_ptr<Queue>& queue) noexcept
-    : queue_(queue) {
-  if (queue) {
-    cached_consumer_head_ = queue->shared_->head.load(std::memory_order_acquire);
-  }
-}
+inline Queue<T, traits::spsc_fixed>::Producer::Producer(const std::shared_ptr<Queue>& queue) noexcept : queue_(queue) {}
 
 template <typename T>
 inline typename Queue<T, traits::spsc_fixed>::Reservation Queue<T, traits::spsc_fixed>::Producer::reserve(
@@ -442,38 +484,22 @@ inline typename Queue<T, traits::spsc_fixed>::Reservation Queue<T, traits::spsc_
   }
 
   auto& state = *queue_->shared_;
-  if (state.closed.load(std::memory_order_acquire)) {
+  if (state.closed.load(std::memory_order_acquire) || count > state.capacity || FreeSlots(state) < count) {
     return Reservation{};
   }
 
-  const uint32_t tail = state.tail.load(std::memory_order_relaxed);
-  const uint32_t claimed_count = state.claimed.load(std::memory_order_relaxed);
-  const uint32_t used_count = state.used.load(std::memory_order_acquire);
-  const uint32_t available = state.capacity - (claimed_count + used_count);
-
-  if (available < count) {
-    // Refresh consumer head and try again
-    cached_consumer_head_ = state.head.load(std::memory_order_acquire);
-    const uint32_t used_after_refresh = state.used.load(std::memory_order_acquire);
-    const uint32_t available_after = state.capacity - (state.claimed.load(std::memory_order_relaxed) + used_after_refresh);
-    if (available_after < count) {
-      return Reservation{};
-    }
-  }
-
-  // Mark slots as claimed and update tail
+  const size_t start = state.tail;
   for (size_t i = 0; i < count; ++i) {
-    const size_t index = Advance(state, tail, i);
+    const size_t index = Advance(state, start, i);
     state.states[index] = SlotState::kClaimed;
     state.constructed[index] = 0;
   }
-
-  state.claimed.fetch_add(count, std::memory_order_release);
-  state.tail.store(state.tail.load(std::memory_order_relaxed) + count, std::memory_order_release);
+  state.tail = Advance(state, state.tail, count);
+  state.claimed += count;
 
   auto* rs = new ReservationState{};
   rs->shared = queue_->shared_;
-  rs->start = tail;
+  rs->start = start;
   rs->capacity = count;
   rs->active = true;
   return Reservation(rs);
@@ -482,29 +508,21 @@ inline typename Queue<T, traits::spsc_fixed>::Reservation Queue<T, traits::spsc_
 template <typename T>
 inline typename Queue<T, traits::spsc_fixed>::Reservation Queue<T, traits::spsc_fixed>::Producer::reserve_for(
     size_t count, std::chrono::nanoseconds timeout) noexcept {
+  if (!queue_ || count == 0) {
+    return Reservation{};
+  }
+
   const auto deadline = std::chrono::steady_clock::now() + timeout;
-
+  size_t spins = 0;
   while (true) {
-    // Try to reserve immediately
-    auto& state = *queue_->shared_;
-    if (!state.closed.load(std::memory_order_acquire)) {
-      const uint32_t tail = state.tail.load(std::memory_order_relaxed);
-      const uint32_t claimed_count = state.claimed.load(std::memory_order_relaxed);
-      const uint32_t used_count = state.used.load(std::memory_order_acquire);
-      const uint32_t available = state.capacity - (claimed_count + used_count);
-
-      if (available >= count) {
-        // Can reserve - delegate to reserve()
-        return reserve(count);
-      }
+    auto reservation = reserve(count);
+    if (reservation) {
+      return reservation;
     }
-
-    // Check deadline before sleeping
-    if (std::chrono::steady_clock::now() >= deadline) {
+    if (queue_->shared_->closed.load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= deadline) {
       return Reservation{};
     }
-
-    std::this_thread::sleep_for(std::chrono::microseconds(10));
+    PauseBriefly(spins);
   }
 }
 
@@ -521,48 +539,72 @@ inline typename Queue<T, traits::spsc_fixed>::Reservation Queue<T, traits::spsc_
 template <typename T>
 template <typename... Args>
 inline bool Queue<T, traits::spsc_fixed>::Producer::try_emplace(Args&&... args) noexcept {
-  auto r = reserve(1);
-  if (!r) {
+  auto reservation = reserve(1);
+  if (!reservation) {
     return false;
   }
   try {
-    r.emplace_back(std::forward<Args>(args)...);
-    r.commit(1);
-    return true;
+    reservation.emplace_back(std::forward<Args>(args)...);
   } catch (...) {
-    r.cancel();
+    reservation.cancel();
     return false;
   }
+  reservation.commit(1);
+  return true;
 }
 
 template <typename T>
 template <typename... Args>
 inline void Queue<T, traits::spsc_fixed>::Producer::emplace(Args&&... args) {
   while (true) {
-    try {
-      auto r = reserve(1);
-      if (r) {
-        r.emplace_back(std::forward<Args>(args)...);
-        r.commit(1);
+    auto reservation = reserve_for(1, std::chrono::milliseconds(1));
+    if (!reservation) {
+      if (queue_ && queue_->is_closed()) {
         return;
       }
-    } catch (...) {
-      //  Fall through to retry
+      continue;
     }
-    if (queue_ && queue_->is_closed()) {
-      throw std::runtime_error("queue closed");
-    }
-    std::this_thread::yield();
+    reservation.emplace_back(std::forward<Args>(args)...);
+    reservation.commit(1);
+    return;
   }
 }
 
 template <typename T>
 inline bool Queue<T, traits::spsc_fixed>::Producer::try_push(const T& value) noexcept {
+  if constexpr (std::is_trivially_copyable<T>::value) {
+    auto reservation = reserve(1);
+    if (!reservation) {
+      return false;
+    }
+    T* ptr = reservation.raw_objects();
+    if (ptr == nullptr) {
+      reservation.cancel();
+      return false;
+    }
+    ptr[0] = value;
+    reservation.commit(1);
+    return true;
+  }
   return try_emplace(value);
 }
 
 template <typename T>
 inline bool Queue<T, traits::spsc_fixed>::Producer::try_push(T&& value) noexcept {
+  if constexpr (std::is_trivially_copyable<T>::value) {
+    auto reservation = reserve(1);
+    if (!reservation) {
+      return false;
+    }
+    T* ptr = reservation.raw_objects();
+    if (ptr == nullptr) {
+      reservation.cancel();
+      return false;
+    }
+    ptr[0] = std::move(value);
+    reservation.commit(1);
+    return true;
+  }
   return try_emplace(std::move(value));
 }
 
@@ -578,19 +620,15 @@ inline void Queue<T, traits::spsc_fixed>::Producer::push(T&& value) {
 
 template <typename T>
 inline void Queue<T, traits::spsc_fixed>::Producer::flush(std::chrono::nanoseconds /*timeout*/) noexcept {
-  if (queue_) {
-    // For lock-free implementation, flush is a no-op
-    // Updates are already visible due to memory_order_release on commit
-    std::atomic_thread_fence(std::memory_order_release);
-  }
+  std::atomic_thread_fence(std::memory_order_release);
 }
 
+// ============================================================================
+// Consumer
+// ============================================================================
+
 template <typename T>
-inline Queue<T, traits::spsc_fixed>::Consumer::Consumer(const std::shared_ptr<Queue>& queue) noexcept : queue_(queue) {
-  if (queue) {
-    cached_producer_tail_ = queue->shared_->tail.load(std::memory_order_acquire);
-  }
-}
+inline Queue<T, traits::spsc_fixed>::Consumer::Consumer(const std::shared_ptr<Queue>& queue) noexcept : queue_(queue) {}
 
 template <typename T>
 inline typename Queue<T, traits::spsc_fixed>::Batch Queue<T, traits::spsc_fixed>::Consumer::read() noexcept {
@@ -599,30 +637,20 @@ inline typename Queue<T, traits::spsc_fixed>::Batch Queue<T, traits::spsc_fixed>
   }
 
   auto& state = *queue_->shared_;
-  const uint32_t head = state.head.load(std::memory_order_acquire);
-
-  if (state.used.load(std::memory_order_acquire) == 0) {
+  if (!HasReadable(state)) {
     return Batch{};
   }
 
-  // Count contiguous ready items from head
-  size_t count = 0;
-  for (size_t i = 0; i < state.used.load(std::memory_order_acquire); ++i) {
-    const size_t index = Advance(state, head, i);
-    if (state.states[index] == SlotState::kReady) {
-      ++count;
-    } else {
-      break;
-    }
-  }
-
+  const size_t start = state.head;
+  const size_t count = CountReadyPrefix(state, start);
   if (count == 0) {
     return Batch{};
   }
+  state.read_claim_active = true;
 
   auto* bs = new BatchState{};
   bs->shared = queue_->shared_;
-  bs->start = head;
+  bs->start = start;
   bs->size = count;
   bs->active = true;
   return Batch(bs);
@@ -636,20 +664,18 @@ inline typename Queue<T, traits::spsc_fixed>::Batch Queue<T, traits::spsc_fixed>
   }
 
   const auto deadline = std::chrono::steady_clock::now() + timeout;
-  const std::chrono::nanoseconds kSpinPeriod{100};
-
+  size_t spins = 0;
   while (true) {
     auto batch = read();
     if (batch) {
       return batch;
     }
-    if (queue_->shared_->closed.load(std::memory_order_acquire)) {
+    auto& state = *queue_->shared_;
+    if ((state.closed.load(std::memory_order_acquire) && state.used.load(std::memory_order_acquire) == 0) ||
+        std::chrono::steady_clock::now() >= deadline) {
       return Batch{};
     }
-    if (std::chrono::steady_clock::now() >= deadline) {
-      return Batch{};
-    }
-    std::this_thread::sleep_for(kSpinPeriod);
+    PauseBriefly(spins);
   }
 }
 
@@ -670,23 +696,16 @@ inline bool Queue<T, traits::spsc_fixed>::Consumer::try_pop(T& out) noexcept {
   }
 
   auto& state = *queue_->shared_;
-  const uint32_t head = state.head.load(std::memory_order_acquire);
-
-  if (state.used.load(std::memory_order_acquire) == 0) {
+  if (!HasReadable(state)) {
     return false;
   }
 
-  const size_t index = Advance(state, head, 0);
-  if (state.states[index] != SlotState::kReady) {
-    return false;
-  }
-
+  const size_t index = state.head;
   out = std::move(*SlotPtr(state, index));
   DestroySlotValue(state, index);
   state.states[index] = SlotState::kEmpty;
-  state.head.store(state.head.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+  state.head = Advance(state, state.head, 1);
   state.used.fetch_sub(1, std::memory_order_release);
-
   return true;
 }
 
@@ -697,51 +716,35 @@ inline bool Queue<T, traits::spsc_fixed>::Consumer::pop_for(T& out, std::chrono:
   }
 
   const auto deadline = std::chrono::steady_clock::now() + timeout;
-  const std::chrono::nanoseconds kSpinPeriod{100};
-
+  size_t spins = 0;
   while (true) {
     if (try_pop(out)) {
       return true;
     }
-    if (queue_->shared_->closed.load(std::memory_order_acquire)) {
+    auto& state = *queue_->shared_;
+    if ((state.closed.load(std::memory_order_acquire) && state.used.load(std::memory_order_acquire) == 0) ||
+        std::chrono::steady_clock::now() >= deadline) {
       return false;
     }
-    if (std::chrono::steady_clock::now() >= deadline) {
-      return false;
-    }
-    std::this_thread::sleep_for(kSpinPeriod);
+    PauseBriefly(spins);
   }
 }
 
 template <typename T>
 inline void Queue<T, traits::spsc_fixed>::Consumer::pop(T& out) {
-  if (!queue_) {
-    throw std::runtime_error("invalid consumer");
-  }
-  while (!try_pop(out)) {
-    if (queue_->shared_->closed.load(std::memory_order_acquire)) {
-      throw std::runtime_error("queue closed");
+  while (!pop_for(out, std::chrono::milliseconds(1))) {
+    if (queue_ && queue_->is_closed()) {
+      return;
     }
-    std::this_thread::yield();
   }
 }
 
-template <typename T>
-inline std::shared_ptr<Queue<T, traits::spsc_fixed>> Queue<T, traits::spsc_fixed>::Create(
-    const QueueOptions& options) {
-  // Round capacity to next power-of-two
-  size_t cap = std::max<size_t>(2, options.meta_capacity);
-  --cap;
-  cap |= cap >> 1;
-  cap |= cap >> 2;
-  cap |= cap >> 4;
-  cap |= cap >> 8;
-  cap |= cap >> 16;
-  if constexpr (sizeof(size_t) == 8) {
-    cap |= cap >> 32;
-  }
-  ++cap;
+// ============================================================================
+// Queue
+// ============================================================================
 
+template <typename T>
+inline std::shared_ptr<Queue<T, traits::spsc_fixed>> Queue<T, traits::spsc_fixed>::Create(const QueueOptions& options) {
   return std::shared_ptr<Queue>(new Queue(options));
 }
 
@@ -759,7 +762,7 @@ inline bool Queue<T, traits::spsc_fixed>::is_closed() const noexcept {
 
 template <typename T>
 inline Queue<T, traits::spsc_fixed>::Queue(const QueueOptions& options)
-    : shared_(std::make_shared<SharedState>(std::max<size_t>(2, options.meta_capacity))) {}
+    : shared_(std::make_shared<SharedState>(std::max<size_t>(1, options.meta_capacity))) {}
 
 }  // namespace v3
 }  // namespace zeroring
