@@ -52,3 +52,5 @@ target_link_libraries(logging_compare PRIVATE zeroring)
 add_executable(logging_variable_compare logging_variable_compare.cpp)
 target_link_libraries(logging_variable_compare PRIVATE zeroring)
 
+add_executable(v3_spsc_optimizer_bench v3_spsc_optimizer_bench.cpp)
+target_link_libraries(v3_spsc_optimizer_bench PRIVATE zeroring)
