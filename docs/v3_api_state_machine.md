@@ -158,5 +158,5 @@ Companion test files in this repository:
 
 - `tests/v3_api_surface_test.cc`: freezes top-level API signatures and option defaults.
 - `tests/v3_semantics_spec_test.cc`: freezes key noexcept/time-bounded semantic surface.
-- `tests/v3_behavior_contract_test.cc`: staged `DISABLED_` runtime behavior checklist to enable as implementation lands.
+- `tests/v3_behavior_contract_test.cc`: runtime behavior contract checks (currently validated on the implemented `spsc_fixed` path).
 
