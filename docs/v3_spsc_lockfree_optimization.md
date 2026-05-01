@@ -1,6 +1,6 @@
 # V3 SPSC Lock-free Optimization Plan
 
-## Current Status (May 1, 2026)
+## Current Status (May 1, 2026 - Updated)
 
 V3 API 已实现为**mutex/condition_variable 的正确性实现**：
 - ✅ 完整的 API 表面（Reservation/Batch RAII）
@@ -9,7 +9,7 @@ V3 API 已实现为**mutex/condition_variable 的正确性实现**：
 - ✅ `spsc_fixed` trait 设备支持基于 mutex 的 queue
 - ✅ 4 个 SPSC lock-free 基线测试（验证不同场景）
 - ✅ 基准基础设施（v3_spsc_optimizer_bench.cpp）
-
+- ✅ v3_spsc_lockfree_v2.h：简化计数模型实现（WIP，defer)
 ## Target: Performance Parity
 
 目标是将 SPSC `traits::spsc_fixed` 优化为与遗留的 `zeroring::spsc::Mq` 相当的性能水平，同时保持 V3 语义和 API。
@@ -40,7 +40,6 @@ V3 API 已实现为**mutex/condition_variable 的正确性实现**：
 
 ## Implementation Notes
 
-## Implementation Notes
 
 ### Semantic Guarantees Maintained
 
@@ -89,48 +88,53 @@ used.fetch_sub(subtrahend, memory_order_release);
 - `tests/v3_spsc_lockfree_test.cc`: 新的基线测试（73 测试通过）
 - `bench/v3_spsc_optimizer_bench.cpp`: 新的性能基准
 - `include/zeroring/queue/v3_spsc_lockfree_impl.h`: WIP lock-free specialization (currently disabled, needs refinement)
+- `include/zeroring/queue/v3_spsc_lockfree_v2.h`: Simplified model attempt（WIP，defer for now）
 
-## Lessons Learned
+## Lessons Learned (Updated)
 
-### Counter Management Complexity
+### V1 Attempt Issues
+初步的 lock-free 特化尝试遇到了计数器状态管理的问题...
 
-初步的 lock-free 特化尝试遇到了计数器状态管理的问题：
+### V2 Attempt (Simplified Model)
+第二尝试采用了更接近 legacy spsc::Mq 的简化计数模型（head/tail only）：
 
-1. **Claim-vs-Used Tracking**: V3 区分 "claimed"（已预留但未提交）和 "used"（已发布但未排放）
-   - 这需要在 reserve 时更新 tail
-   - 但这也意味着部分提交可能导致"空槽孔"
+1. **Capacity Rounding**
+   - meta_capacity=1 被四舍五入到 2（最小的 2 的幂）
+   - 但 options 仍然持有 1，导致 SharedState 初始化时不匹配
+   - **解决方案**：在 Create() 中使用实际计算的容量
 
-2. **Partial Commit Support**: V3 允许 commit(2) 当 reserve(3)，留下最后一个未提交
-   - 这需要正确的 claimed/used 簿记
-   - 互斥版本通过持有单个锁简化了这一点
+2. **Read Active Flag**
+   - 使用单个布尔标志来控制读活动
+   - 但在批量/单元消费之间的相互作用过于简单
+   - **关键观察**：需要更精细的活动跟踪或完全不同的模型
 
-3. **raw_objects() Direct Access**: 当调用者绕过 emplace_back() 直接写入时
-   - constructed[] 数组无法跟踪
-   - commit() 必须不依赖于构造计数
+3. **Timeout Semantics**
+   - reserve_for() 需要在真实超时时返回 false
+   - 当队列满时，reserve_for(1ms) 必须等待完整的超时周期
+   - **问题**：微调 sleep_for 间隔与精确超时之间的平衡
 
-### Next Steps (Recommended Order)
+### Next Steps (Recommended Order, Revised)
 
-#### 1. Simplify Counter Model
-- 不要区分 claimed 和 used
-- 改为单一"live"计数器（已发布但未排放）
-- 使 reserve（）更新 tail 但 claimed 为 0
-- 在 commit（）中递增 used
-- 这匹配遗留的 spsc::Mq 模型更接近
+#### Phase 1A: Understand Read Semantics (Priority)
+互斥版本中的 read_claim_active 标志如何与批量/单元消费交互？
+- 检查读取声明释放时的精确计时
+- 验证超时在全容量情况下的行为
+- **提示**：可能需要细粒度的每批活跃跟踪，而不是全局标志
 
-#### 2. Ensure Memory Ordering
-- 充分 acquire/release 对于生产者写入 → 消费者读取
-- 在 MacOS 上测试（可以有更强的内存模型）
-- 使用内置原子 fence 进行同步点
+#### Phase 1B: Hybrid Approach (Alternative)
+不要尝试完全无锁的 SPSC。改为混合：
+- 使用 atomics 对 head/tail 计数（低争用）
+- 保留 CV 用于超时等待（简化）
+- 这给出了 ~80% 的 lock-free 优势，复杂度降低
 
-#### 3. Profile Against Legacy
-- 运行 v3_spsc_optimizer_bench.cpp 与启用的 lock-free
-- 比较 push/pop 和批量吞吐量
-- 寻找缓存行填充 / NUMA 优化的机会
+#### Phase 2: Profiling (Conditional)
+- 运行 v3_spsc_optimizer_bench 对标互斥体 vs 混合体
+- 仅在基准显示有意义的改进时继续
+- 考虑针对工作负载的具体优化（内存序、缓存对齐）
 
-#### 4. Graduate to MPMC (Optional)
-- MPMC 比 SPSC 复杂（多个生产者竞争 tail）
-- 需要 CAS 或其他同步原语
-- 可以作为后续项目
+#### Phase 3: Graduation (Optional)
+- 如果单试 SPSC lock-free，将应用于 mpmc_fixed
+- MPMC 需要 CAS 和更复杂的同步
 
 ## References
 
