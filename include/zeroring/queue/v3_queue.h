@@ -1006,3 +1006,4 @@ inline Queue<T, Traits>::Queue(const QueueOptions& options)
 }  // namespace zeroring
 
 #include "v3_spsc_lockfree_impl.h"
+#include "v3_mpmc_impl.h"

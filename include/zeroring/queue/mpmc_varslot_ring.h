@@ -130,8 +130,10 @@ class VarSlotMq : public std::enable_shared_from_this<VarSlotMq<T>> {
                 "zeroring::mpmc::VarSlotMq SlotMeta should remain compact");
 
  public:
-  static_assert(std::is_trivially_copyable_v<T>, "zeroring::mpmc::VarSlotMq<T> requires trivially copyable T");
   static_assert(std::is_default_constructible_v<T>, "zeroring::mpmc::VarSlotMq<T> requires default constructible T");
+  static_assert(std::is_destructible_v<T>, "zeroring::mpmc::VarSlotMq<T> requires destructible T");
+  static_assert(std::is_move_assignable_v<T> || std::is_copy_assignable_v<T>,
+                "zeroring::mpmc::VarSlotMq<T> requires copy- or move-assignable T");
   static constexpr uint32_t kMaxMetaCapacity = uint32_t{1} << 31;
   static constexpr uint32_t kMaxPayloadCapacity = uint32_t{1} << 31;
 

@@ -4,10 +4,36 @@
 
 #include <atomic>
 #include <chrono>
+#include <string>
 #include <thread>
 #include <vector>
 
 using SlotMq = zeroring::mpmc::SlotMq<uint32_t>;
+
+namespace {
+
+struct TrackedObject {
+  static std::atomic<int> live_count;
+
+  int value{0};
+
+  TrackedObject() { live_count.fetch_add(1, std::memory_order_relaxed); }
+  explicit TrackedObject(int v) : value(v) { live_count.fetch_add(1, std::memory_order_relaxed); }
+  TrackedObject(const TrackedObject& other) : value(other.value) { live_count.fetch_add(1, std::memory_order_relaxed); }
+  TrackedObject(TrackedObject&& other) noexcept : value(other.value) {
+    live_count.fetch_add(1, std::memory_order_relaxed);
+    other.value = 0;
+  }
+  TrackedObject& operator=(const TrackedObject&) = default;
+  TrackedObject& operator=(TrackedObject&&) noexcept = default;
+  ~TrackedObject() { live_count.fetch_sub(1, std::memory_order_relaxed); }
+
+  static void ResetCounters() { live_count.store(0, std::memory_order_relaxed); }
+};
+
+std::atomic<int> TrackedObject::live_count{0};
+
+}  // namespace
 
 TEST(MpmcSlotRingTest, basic_round_trip) {
   const auto queue = SlotMq::Create(64);
@@ -26,6 +52,66 @@ TEST(MpmcSlotRingTest, basic_round_trip) {
   ASSERT_EQ(packet.data[0], 42u);
   ASSERT_FALSE(batch.next());
   consumer.Release(batch);
+}
+
+TEST(MpmcSlotRingTest, class_object_round_trip) {
+  using SlotStringMq = zeroring::mpmc::SlotMq<std::string>;
+  const auto queue = SlotStringMq::CreateWithPayload(16, 2);
+  SlotStringMq::Producer producer(queue);
+  SlotStringMq::Consumer consumer(queue);
+
+  auto reservation = producer.Reserve(2);
+  ASSERT_TRUE(reservation);
+  reservation.data[0] = "hello";
+  reservation.data[1] = "slot-class";
+  producer.Commit(reservation, 2);
+
+  auto batch = consumer.Read();
+  ASSERT_TRUE(batch);
+  auto packet0 = batch.next();
+  ASSERT_TRUE(packet0);
+  ASSERT_EQ(packet0.size, 1u);
+  ASSERT_EQ(packet0.data[0], "hello");
+  auto packet1 = batch.next();
+  ASSERT_TRUE(packet1);
+  ASSERT_EQ(packet1.size, 1u);
+  ASSERT_EQ(packet1.data[0], "slot-class");
+  ASSERT_FALSE(batch.next());
+  consumer.Release(batch);
+}
+
+TEST(MpmcSlotRingTest, class_object_lifecycle_balanced_after_queue_destruction) {
+  using SlotTrackedMq = zeroring::mpmc::SlotMq<TrackedObject>;
+  TrackedObject::ResetCounters();
+
+  {
+    const auto queue = SlotTrackedMq::CreateWithPayload(32, 2);
+    SlotTrackedMq::Producer producer(queue);
+    SlotTrackedMq::Consumer consumer(queue);
+
+    auto reservation = producer.Reserve(2);
+    ASSERT_TRUE(reservation);
+    reservation.data[0] = TrackedObject(101);
+    reservation.data[1] = TrackedObject(202);
+    producer.Commit(reservation, 2);
+
+    auto batch = consumer.Read();
+    ASSERT_TRUE(batch);
+    auto packet0 = batch.next();
+    ASSERT_TRUE(packet0);
+    ASSERT_EQ(packet0.size, 1u);
+    ASSERT_EQ(packet0.data[0].value, 101);
+    auto packet1 = batch.next();
+    ASSERT_TRUE(packet1);
+    ASSERT_EQ(packet1.size, 1u);
+    ASSERT_EQ(packet1.data[0].value, 202);
+    ASSERT_FALSE(batch.next());
+    consumer.Release(batch);
+
+    ASSERT_GT(TrackedObject::live_count.load(std::memory_order_relaxed), 0);
+  }
+
+  ASSERT_EQ(TrackedObject::live_count.load(std::memory_order_relaxed), 0);
 }
 
 TEST(MpmcSlotRingTest, reserve_more_than_one_is_unsupported) {

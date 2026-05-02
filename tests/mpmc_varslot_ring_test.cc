@@ -6,11 +6,37 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_set>
 #include <vector>
 
 using VarSlotMq = zeroring::mpmc::VarSlotMq<uint32_t>;
+
+namespace {
+
+struct TrackedObject {
+  static std::atomic<int> live_count;
+
+  int value{0};
+
+  TrackedObject() { live_count.fetch_add(1, std::memory_order_relaxed); }
+  explicit TrackedObject(int v) : value(v) { live_count.fetch_add(1, std::memory_order_relaxed); }
+  TrackedObject(const TrackedObject& other) : value(other.value) { live_count.fetch_add(1, std::memory_order_relaxed); }
+  TrackedObject(TrackedObject&& other) noexcept : value(other.value) {
+    live_count.fetch_add(1, std::memory_order_relaxed);
+    other.value = 0;
+  }
+  TrackedObject& operator=(const TrackedObject&) = default;
+  TrackedObject& operator=(TrackedObject&&) noexcept = default;
+  ~TrackedObject() { live_count.fetch_sub(1, std::memory_order_relaxed); }
+
+  static void ResetCounters() { live_count.store(0, std::memory_order_relaxed); }
+};
+
+std::atomic<int> TrackedObject::live_count{0};
+
+}  // namespace
 
 // ─── Stress helpers ──────────────────────────────────────────────────────────
 
@@ -180,6 +206,64 @@ TEST(MpmcVarSlotRingTest, basic_round_trip_variable_packet) {
   ASSERT_EQ(packet.data[3], 13u);
   ASSERT_FALSE(batch.next());
   consumer.Release(batch);
+}
+
+TEST(MpmcVarSlotRingTest, class_object_round_trip_variable_packet) {
+  using VarSlotStringMq = zeroring::mpmc::VarSlotMq<std::string>;
+  const auto queue = VarSlotStringMq::CreateWithLayout(16, 64);
+  VarSlotStringMq::Producer producer(queue);
+  VarSlotStringMq::Consumer consumer(queue);
+
+  auto reservation = producer.Reserve(3);
+  ASSERT_TRUE(reservation);
+  reservation.data[0] = "hello";
+  reservation.data[1] = "varslot";
+  reservation.data[2] = "class";
+  producer.Commit(reservation, 3);
+
+  auto batch = consumer.Read();
+  ASSERT_TRUE(batch);
+  auto packet = batch.next();
+  ASSERT_TRUE(packet);
+  ASSERT_EQ(packet.size, 3u);
+  ASSERT_EQ(packet.data[0], "hello");
+  ASSERT_EQ(packet.data[1], "varslot");
+  ASSERT_EQ(packet.data[2], "class");
+  ASSERT_FALSE(batch.next());
+  consumer.Release(batch);
+}
+
+TEST(MpmcVarSlotRingTest, class_object_lifecycle_balanced_after_queue_destruction) {
+  using VarSlotTrackedMq = zeroring::mpmc::VarSlotMq<TrackedObject>;
+  TrackedObject::ResetCounters();
+
+  {
+    const auto queue = VarSlotTrackedMq::CreateWithLayout(16, 64);
+    VarSlotTrackedMq::Producer producer(queue);
+    VarSlotTrackedMq::Consumer consumer(queue);
+
+    auto reservation = producer.Reserve(3);
+    ASSERT_TRUE(reservation);
+    reservation.data[0] = TrackedObject(7);
+    reservation.data[1] = TrackedObject(8);
+    reservation.data[2] = TrackedObject(9);
+    producer.Commit(reservation, 3);
+
+    auto batch = consumer.Read();
+    ASSERT_TRUE(batch);
+    auto packet = batch.next();
+    ASSERT_TRUE(packet);
+    ASSERT_EQ(packet.size, 3u);
+    ASSERT_EQ(packet.data[0].value, 7);
+    ASSERT_EQ(packet.data[1].value, 8);
+    ASSERT_EQ(packet.data[2].value, 9);
+    ASSERT_FALSE(batch.next());
+    consumer.Release(batch);
+
+    ASSERT_GT(TrackedObject::live_count.load(std::memory_order_relaxed), 0);
+  }
+
+  ASSERT_EQ(TrackedObject::live_count.load(std::memory_order_relaxed), 0);
 }
 
 TEST(MpmcVarSlotRingTest, wrap_on_keeps_payload_contiguous) {
