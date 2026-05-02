@@ -228,7 +228,7 @@ class Queue<T, traits::mpmc_fixed> {
         : queue_(queue), producer_(queue ? queue->ring_ : std::shared_ptr<mpmc::SlotMq<T>>{}) {}
 
     Reservation reserve(size_t count) noexcept {
-      if (!queue_ || queue_->closed_.load(std::memory_order_acquire) || count == 0) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_relaxed) || count == 0) {
         return {};
       }
       auto r = producer_.Reserve(count);
@@ -244,11 +244,11 @@ class Queue<T, traits::mpmc_fixed> {
     }
 
     Reservation reserve_for(size_t count, std::chrono::nanoseconds timeout) noexcept {
-      if (!queue_ || queue_->closed_.load(std::memory_order_acquire) || count == 0) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_relaxed) || count == 0) {
         return {};
       }
       auto r = producer_.ReserveOrWaitFor(count, detail::ToMillisCeil(timeout));
-      if (!r || queue_->closed_.load(std::memory_order_acquire)) {
+      if (!r || queue_->closed_.load(std::memory_order_relaxed)) {
         return {};
       }
       auto* rs = new ReservationState{};
@@ -304,14 +304,14 @@ class Queue<T, traits::mpmc_fixed> {
     }
 
     bool try_push(const T& value) noexcept {
-      if (!queue_ || queue_->closed_.load(std::memory_order_acquire)) {
+      if (!queue_) {
         return false;
       }
       return producer_.TryPush(value);
     }
 
     bool try_push(T&& value) noexcept {
-      if (!queue_ || queue_->closed_.load(std::memory_order_acquire)) {
+      if (!queue_) {
         return false;
       }
       return producer_.TryPush(std::move(value));
@@ -358,7 +358,7 @@ class Queue<T, traits::mpmc_fixed> {
         return {};
       }
       auto packet = consumer_.ReadOrWait(detail::ToMillisCeil(timeout),
-                                         [this] { return queue_->closed_.load(std::memory_order_acquire); });
+                                         [this] { return queue_->closed_.load(std::memory_order_relaxed); });
       if (!packet) {
         return {};
       }
@@ -391,7 +391,7 @@ class Queue<T, traits::mpmc_fixed> {
         if (try_pop(out)) {
           return true;
         }
-        if (queue_ && queue_->closed_.load(std::memory_order_acquire)) {
+        if (queue_ && queue_->closed_.load(std::memory_order_relaxed)) {
           return false;
         }
         std::this_thread::yield();
@@ -401,7 +401,7 @@ class Queue<T, traits::mpmc_fixed> {
 
     void pop(T& out) {
       while (!try_pop(out)) {
-        if (queue_ && queue_->closed_.load(std::memory_order_acquire)) {
+        if (queue_ && queue_->closed_.load(std::memory_order_relaxed)) {
           return;
         }
         std::this_thread::yield();
@@ -418,7 +418,7 @@ class Queue<T, traits::mpmc_fixed> {
   }
 
   void close() noexcept { closed_.store(true, std::memory_order_release); }
-  bool is_closed() const noexcept { return closed_.load(std::memory_order_acquire); }
+  bool is_closed() const noexcept { return closed_.load(std::memory_order_relaxed); }
 
  private:
   struct ReservationState {
@@ -646,7 +646,7 @@ class Queue<T, traits::mpmc_variable> {
         : queue_(queue), producer_(queue ? queue->ring_ : std::shared_ptr<mpmc::VarSlotMq<T>>{}) {}
 
     Reservation reserve(size_t count) noexcept {
-      if (!queue_ || queue_->closed_.load(std::memory_order_acquire) || count == 0) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_relaxed) || count == 0) {
         return {};
       }
       auto r = producer_.Reserve(count);
@@ -662,11 +662,11 @@ class Queue<T, traits::mpmc_variable> {
     }
 
     Reservation reserve_for(size_t count, std::chrono::nanoseconds timeout) noexcept {
-      if (!queue_ || queue_->closed_.load(std::memory_order_acquire) || count == 0) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_relaxed) || count == 0) {
         return {};
       }
       auto r = producer_.ReserveOrWaitFor(count, detail::ToMillisCeil(timeout));
-      if (!r || queue_->closed_.load(std::memory_order_acquire)) {
+      if (!r || queue_->closed_.load(std::memory_order_relaxed)) {
         return {};
       }
       auto* rs = new ReservationState{};
@@ -722,14 +722,14 @@ class Queue<T, traits::mpmc_variable> {
     }
 
     bool try_push(const T& value) noexcept {
-      if (!queue_ || queue_->closed_.load(std::memory_order_acquire)) {
+      if (!queue_) {
         return false;
       }
       return producer_.TryPush(value);
     }
 
     bool try_push(T&& value) noexcept {
-      if (!queue_ || queue_->closed_.load(std::memory_order_acquire)) {
+      if (!queue_) {
         return false;
       }
       return producer_.TryPush(std::move(value));
@@ -776,7 +776,7 @@ class Queue<T, traits::mpmc_variable> {
         return {};
       }
       auto packet = consumer_.ReadOrWait(detail::ToMillisCeil(timeout),
-                                         [this] { return queue_->closed_.load(std::memory_order_acquire); });
+                                         [this] { return queue_->closed_.load(std::memory_order_relaxed); });
       if (!packet) {
         return {};
       }
@@ -809,7 +809,7 @@ class Queue<T, traits::mpmc_variable> {
         if (try_pop(out)) {
           return true;
         }
-        if (queue_ && queue_->closed_.load(std::memory_order_acquire)) {
+        if (queue_ && queue_->closed_.load(std::memory_order_relaxed)) {
           return false;
         }
         std::this_thread::yield();
@@ -819,7 +819,7 @@ class Queue<T, traits::mpmc_variable> {
 
     void pop(T& out) {
       while (!try_pop(out)) {
-        if (queue_ && queue_->closed_.load(std::memory_order_acquire)) {
+        if (queue_ && queue_->closed_.load(std::memory_order_relaxed)) {
           return;
         }
         std::this_thread::yield();
@@ -836,7 +836,7 @@ class Queue<T, traits::mpmc_variable> {
   }
 
   void close() noexcept { closed_.store(true, std::memory_order_release); }
-  bool is_closed() const noexcept { return closed_.load(std::memory_order_acquire); }
+  bool is_closed() const noexcept { return closed_.load(std::memory_order_relaxed); }
 
  private:
   struct ReservationState {
