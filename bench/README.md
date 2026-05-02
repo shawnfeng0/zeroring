@@ -127,6 +127,25 @@ This run compares `VarSlotMq` (shared arena + variable-size packet reservation) 
 ./build/bench/varslot_compare --messages=120000 --csv=bench/results/varslot_compare.csv
 ```
 
+## v3 MPMC adapter overhead comparison
+
+This run compares direct MPMC queue APIs versus `v3` trait adapters to quantify
+semantic-layer overhead:
+
+- queues: `SlotMq` / `VarSlotMq`
+- modes: `direct` and `v3`
+- default configs: `1x1`, `4x1`, `4x4`
+- metric: throughput (`msg/s`)
+
+```bash
+./build/bench/v3_mpmc_adapter_compare --messages=200000 --csv=bench/results/v3_mpmc_adapter_compare.csv
+```
+
+Optional arguments:
+
+- `--capacity=<N>` queue capacity (default: `65536`)
+- `--configs=<PxC,...>` config matrix override
+
 ## Producer claim contention comparison
 
 This focused benchmark isolates producer-side claim pressure for `SlotMq` and `VarSlotMq` by using non-blocking

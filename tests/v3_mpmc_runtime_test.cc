@@ -20,10 +20,8 @@ TEST(V3MpmcRuntimeTest, fixed_round_trip_with_class_object) {
 
   auto reservation = producer.reserve(2);
   ASSERT_TRUE(reservation);
-  auto* ptr = reservation.raw_objects();
-  ASSERT_NE(ptr, nullptr);
-  ptr[0] = "fixed-a";
-  ptr[1] = "fixed-b";
+  reservation.emplace_back("fixed-a");
+  reservation.emplace_back("fixed-b");
   reservation.commit(2);
 
   auto batch = consumer.read();
@@ -51,11 +49,9 @@ TEST(V3MpmcRuntimeTest, variable_round_trip_with_class_object) {
 
   auto reservation = producer.reserve(3);
   ASSERT_TRUE(reservation);
-  auto* ptr = reservation.raw_objects();
-  ASSERT_NE(ptr, nullptr);
-  ptr[0] = "var-a";
-  ptr[1] = "var-b";
-  ptr[2] = "var-c";
+  reservation.emplace_back("var-a");
+  reservation.emplace_back("var-b");
+  reservation.emplace_back("var-c");
   reservation.commit(3);
 
   auto batch = consumer.read();

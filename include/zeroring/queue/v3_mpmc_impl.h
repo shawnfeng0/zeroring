@@ -224,14 +224,14 @@ class Queue<T, traits::mpmc_fixed> {
 
   class Producer {
    public:
-    explicit Producer(const std::shared_ptr<Queue>& queue) noexcept : queue_(queue) {}
+    explicit Producer(const std::shared_ptr<Queue>& queue) noexcept
+        : queue_(queue), producer_(queue ? queue->ring_ : std::shared_ptr<mpmc::SlotMq<T>>{}) {}
 
     Reservation reserve(size_t count) noexcept {
       if (!queue_ || queue_->closed_.load(std::memory_order_acquire) || count == 0) {
         return {};
       }
-      typename mpmc::SlotMq<T>::Producer producer(queue_->ring_);
-      auto r = producer.Reserve(count);
+      auto r = producer_.Reserve(count);
       if (!r) {
         return {};
       }
@@ -247,8 +247,7 @@ class Queue<T, traits::mpmc_fixed> {
       if (!queue_ || queue_->closed_.load(std::memory_order_acquire) || count == 0) {
         return {};
       }
-      typename mpmc::SlotMq<T>::Producer producer(queue_->ring_);
-      auto r = producer.ReserveOrWaitFor(count, detail::ToMillisCeil(timeout));
+      auto r = producer_.ReserveOrWaitFor(count, detail::ToMillisCeil(timeout));
       if (!r || queue_->closed_.load(std::memory_order_acquire)) {
         return {};
       }
@@ -305,33 +304,17 @@ class Queue<T, traits::mpmc_fixed> {
     }
 
     bool try_push(const T& value) noexcept {
-      auto r = reserve(1);
-      if (!r) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_acquire)) {
         return false;
       }
-      T* ptr = r.raw_objects();
-      if (ptr == nullptr) {
-        r.cancel();
-        return false;
-      }
-      ptr[0] = value;
-      r.commit(1);
-      return true;
+      return producer_.TryPush(value);
     }
 
     bool try_push(T&& value) noexcept {
-      auto r = reserve(1);
-      if (!r) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_acquire)) {
         return false;
       }
-      T* ptr = r.raw_objects();
-      if (ptr == nullptr) {
-        r.cancel();
-        return false;
-      }
-      ptr[0] = std::move(value);
-      r.commit(1);
-      return true;
+      return producer_.TryPush(std::move(value));
     }
 
     void push(const T& value) { emplace(value); }
@@ -341,24 +324,24 @@ class Queue<T, traits::mpmc_fixed> {
       if (!queue_) {
         return;
       }
-      typename mpmc::SlotMq<T>::Producer producer(queue_->ring_);
-      producer.Flush(detail::ToMillisCeil(timeout));
+      producer_.Flush(detail::ToMillisCeil(timeout));
     }
 
    private:
     std::shared_ptr<Queue> queue_;
+    typename mpmc::SlotMq<T>::Producer producer_;
   };
 
   class Consumer {
    public:
-    explicit Consumer(const std::shared_ptr<Queue>& queue) noexcept : queue_(queue) {}
+    explicit Consumer(const std::shared_ptr<Queue>& queue) noexcept
+        : queue_(queue), consumer_(queue ? queue->ring_ : std::shared_ptr<mpmc::SlotMq<T>>{}) {}
 
     Batch read() noexcept {
       if (!queue_) {
         return {};
       }
-      typename mpmc::SlotMq<T>::Consumer consumer(queue_->ring_);
-      auto packet = consumer.Read();
+      auto packet = consumer_.Read();
       if (!packet) {
         return {};
       }
@@ -374,9 +357,8 @@ class Queue<T, traits::mpmc_fixed> {
       if (!queue_) {
         return {};
       }
-      typename mpmc::SlotMq<T>::Consumer consumer(queue_->ring_);
-      auto packet = consumer.ReadOrWait(detail::ToMillisCeil(timeout),
-                                        [this] { return queue_->closed_.load(std::memory_order_acquire); });
+      auto packet = consumer_.ReadOrWait(detail::ToMillisCeil(timeout),
+                                         [this] { return queue_->closed_.load(std::memory_order_acquire); });
       if (!packet) {
         return {};
       }
@@ -400,8 +382,7 @@ class Queue<T, traits::mpmc_fixed> {
       if (!queue_) {
         return false;
       }
-      typename mpmc::SlotMq<T>::Consumer consumer(queue_->ring_);
-      return consumer.TryPop(out);
+      return consumer_.TryPop(out);
     }
 
     bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept {
@@ -429,6 +410,7 @@ class Queue<T, traits::mpmc_fixed> {
 
    private:
     std::shared_ptr<Queue> queue_;
+    typename mpmc::SlotMq<T>::Consumer consumer_;
   };
 
   static std::shared_ptr<Queue> Create(const QueueOptions& options = QueueOptions{}) {
@@ -660,14 +642,14 @@ class Queue<T, traits::mpmc_variable> {
 
   class Producer {
    public:
-    explicit Producer(const std::shared_ptr<Queue>& queue) noexcept : queue_(queue) {}
+    explicit Producer(const std::shared_ptr<Queue>& queue) noexcept
+        : queue_(queue), producer_(queue ? queue->ring_ : std::shared_ptr<mpmc::VarSlotMq<T>>{}) {}
 
     Reservation reserve(size_t count) noexcept {
       if (!queue_ || queue_->closed_.load(std::memory_order_acquire) || count == 0) {
         return {};
       }
-      typename mpmc::VarSlotMq<T>::Producer producer(queue_->ring_);
-      auto r = producer.Reserve(count);
+      auto r = producer_.Reserve(count);
       if (!r) {
         return {};
       }
@@ -683,8 +665,7 @@ class Queue<T, traits::mpmc_variable> {
       if (!queue_ || queue_->closed_.load(std::memory_order_acquire) || count == 0) {
         return {};
       }
-      typename mpmc::VarSlotMq<T>::Producer producer(queue_->ring_);
-      auto r = producer.ReserveOrWaitFor(count, detail::ToMillisCeil(timeout));
+      auto r = producer_.ReserveOrWaitFor(count, detail::ToMillisCeil(timeout));
       if (!r || queue_->closed_.load(std::memory_order_acquire)) {
         return {};
       }
@@ -741,33 +722,17 @@ class Queue<T, traits::mpmc_variable> {
     }
 
     bool try_push(const T& value) noexcept {
-      auto r = reserve(1);
-      if (!r) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_acquire)) {
         return false;
       }
-      T* ptr = r.raw_objects();
-      if (ptr == nullptr) {
-        r.cancel();
-        return false;
-      }
-      ptr[0] = value;
-      r.commit(1);
-      return true;
+      return producer_.TryPush(value);
     }
 
     bool try_push(T&& value) noexcept {
-      auto r = reserve(1);
-      if (!r) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_acquire)) {
         return false;
       }
-      T* ptr = r.raw_objects();
-      if (ptr == nullptr) {
-        r.cancel();
-        return false;
-      }
-      ptr[0] = std::move(value);
-      r.commit(1);
-      return true;
+      return producer_.TryPush(std::move(value));
     }
 
     void push(const T& value) { emplace(value); }
@@ -777,24 +742,24 @@ class Queue<T, traits::mpmc_variable> {
       if (!queue_) {
         return;
       }
-      typename mpmc::VarSlotMq<T>::Producer producer(queue_->ring_);
-      producer.Flush(detail::ToMillisCeil(timeout));
+      producer_.Flush(detail::ToMillisCeil(timeout));
     }
 
    private:
     std::shared_ptr<Queue> queue_;
+    typename mpmc::VarSlotMq<T>::Producer producer_;
   };
 
   class Consumer {
    public:
-    explicit Consumer(const std::shared_ptr<Queue>& queue) noexcept : queue_(queue) {}
+    explicit Consumer(const std::shared_ptr<Queue>& queue) noexcept
+        : queue_(queue), consumer_(queue ? queue->ring_ : std::shared_ptr<mpmc::VarSlotMq<T>>{}) {}
 
     Batch read() noexcept {
       if (!queue_) {
         return {};
       }
-      typename mpmc::VarSlotMq<T>::Consumer consumer(queue_->ring_);
-      auto packet = consumer.Read();
+      auto packet = consumer_.Read();
       if (!packet) {
         return {};
       }
@@ -810,9 +775,8 @@ class Queue<T, traits::mpmc_variable> {
       if (!queue_) {
         return {};
       }
-      typename mpmc::VarSlotMq<T>::Consumer consumer(queue_->ring_);
-      auto packet = consumer.ReadOrWait(detail::ToMillisCeil(timeout),
-                                        [this] { return queue_->closed_.load(std::memory_order_acquire); });
+      auto packet = consumer_.ReadOrWait(detail::ToMillisCeil(timeout),
+                                         [this] { return queue_->closed_.load(std::memory_order_acquire); });
       if (!packet) {
         return {};
       }
@@ -836,8 +800,7 @@ class Queue<T, traits::mpmc_variable> {
       if (!queue_) {
         return false;
       }
-      typename mpmc::VarSlotMq<T>::Consumer consumer(queue_->ring_);
-      return consumer.TryPop(out);
+      return consumer_.TryPop(out);
     }
 
     bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept {
@@ -865,6 +828,7 @@ class Queue<T, traits::mpmc_variable> {
 
    private:
     std::shared_ptr<Queue> queue_;
+    typename mpmc::VarSlotMq<T>::Consumer consumer_;
   };
 
   static std::shared_ptr<Queue> Create(const QueueOptions& options = QueueOptions{}) {
