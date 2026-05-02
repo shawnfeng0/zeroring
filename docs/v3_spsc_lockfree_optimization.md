@@ -2,6 +2,9 @@
 
 ## Current Status (May 1, 2026 - Phase 1B Complete)
 
+> Profiling-backed rationale for recent hot-path edits is tracked in
+> `docs/profiling/v3_spsc_hotspots_20260502.md`.
+
 V3 API 已实现为**mutex/condition_variable 的正确性实现**：
 - ✅ 完整的 API 表面（Reservation/Batch RAII）
 - ✅ 对象生命周期管理（lazy construction，explicit destruction）
@@ -179,4 +182,3 @@ used.fetch_sub(subtrahend, memory_order_release);
 - `include/zeroring/queue/spsc_ring.h`: Legacy lock-free 实现
 - `docs/v3_api_state_machine.md`: V3 语义契约
 - 现有 v3 测试：确保所有都通过（目前 73/73）
-
