@@ -13,6 +13,9 @@ TEST(V3ApiSurfaceTest, queue_options_have_expected_defaults) {
   ASSERT_EQ(options.payload_capacity, 1024u);
   ASSERT_TRUE(options.enable_wrap);
   ASSERT_EQ(options.wait_strategy, zeroring::v3::WaitStrategy::kHybridSpinThenPark);
+  ASSERT_EQ(options.spin_limit, 64u);
+  ASSERT_EQ(options.yield_after, 0u);
+  ASSERT_EQ(options.park_duration, std::chrono::microseconds(50));
   ASSERT_EQ(options.telemetry, zeroring::v3::TelemetryLevel::kBasic);
   ASSERT_NE(options.memory, nullptr);
 }

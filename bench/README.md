@@ -251,3 +251,106 @@ python3 bench/compare_notify_focus.py \
 
 This is intended for before/after comparisons of wakeup and wait-strategy changes without modifying the main benchmark executable.
 
+## Focused v3 SPSC micro-optimization comparison
+
+When changing only the `v3` SPSC hot path, the full project matrix is overkill and too noisy.
+This pair of helper scripts creates an apples-to-apples source tree before the micro-optimization patch,
+then compares the focused `v3_spsc_optimizer_bench` binary before/after:
+
+- optimization scope:
+  - deadline-check throttling in `reserve_for` / `read_for` / `pop_for`
+  - `try_emplace` `nothrow` fast path
+  - `SharedState` cacheline layout isolation
+- benchmark scope:
+  - `legacy_push_pop`, `v3_push_pop`
+  - `legacy_push_pop_threaded`, `v3_push_pop_threaded`
+  - `legacy_batch`, `v3_batch_compat`, `v3_batch_fast`
+  - `legacy_batch_threaded`, `v3_batch_threaded_compat`, `v3_batch_threaded_fast`
+
+Example:
+
+```bash
+python3 bench/prepare_v3_spsc_pre_micro_source.py \
+  --src=/path/to/zeroring \
+  --dst=/tmp/zeroring_v3_spsc_pre_micro
+
+cmake -S /tmp/zeroring_v3_spsc_pre_micro -B /tmp/zeroring_v3_spsc_pre_micro/build -DZERORING_BUILD_BENCHMARKS=ON
+cmake --build /tmp/zeroring_v3_spsc_pre_micro/build --target v3_spsc_optimizer_bench -j8
+
+cmake --build build --target v3_spsc_optimizer_bench -j8
+
+python3 bench/compare_v3_spsc_focus.py \
+  --before-bin=/tmp/zeroring_v3_spsc_pre_micro/build/bench/v3_spsc_optimizer_bench \
+  --after-bin=./build/bench/v3_spsc_optimizer_bench \
+  --iters=2000000 \
+  --batch-iters=100000 \
+  --batch-size=64 \
+  --capacity=4096 \
+  --runs=3 \
+  --warmup=1 \
+  --repetitions=3 \
+  --csv=bench/results/v3_spsc_micro_opt_compare.csv \
+  --md=bench/results/v3_spsc_micro_opt_compare.md
+```
+
+This is the recommended path when you want to validate a low-risk `v3` SPSC hot-path tweak without conflating it with unrelated repo-wide changes.
+
+## v3 SPSC wait-parameter sweep
+
+When `threaded compat` throughput is noisy, use the wait-parameter sweep before changing queue logic.
+This helper scans `wait_strategy`, `spin_limit`, `yield_after`, and `park_us`, then re-runs the top candidates in a longer stable pass.
+
+```bash
+python3 bench/sweep_v3_spsc_wait_params.py \
+  --bench-bin=./build/bench/v3_spsc_optimizer_bench \
+  --iters=400000 \
+  --batch-iters=30000 \
+  --runs=1 \
+  --warmup=0 \
+  --top-k=5 \
+  --stable-repetitions=3 \
+  --stable-iters=1500000 \
+  --stable-batch-iters=80000 \
+  --stable-runs=3 \
+  --stable-warmup=1 \
+  --csv=bench/results/v3_spsc_wait_sweep.csv \
+  --md=bench/results/v3_spsc_wait_sweep.md
+```
+
+The script always includes the shipped default config in the stable re-check set, so the final report can make a direct before/after recommendation.
+
+Current policy after the `2026-05-02` scans:
+
+- keep the public shipped default conservative: `hybrid + spin=64 + yield=0 + park=50us`
+- use the sweep report to identify host-specific candidate configs for local tuning
+- do **not** change library defaults based on short-run sweep data alone; require follow-up profiling (`xctrace` or `sample`) plus CPU/throughput/stability evidence
+
+In other words: treat `bench/results/v3_spsc_wait_sweep_20260502.{csv,md}` as a tuning guide, not as automatic proof that one new global default should ship everywhere.
+
+## Focused v3 SPSC case profiling (`sample`)
+
+For `threaded compat` hotspot work, `v3_spsc_optimizer_bench` now supports selecting only the relevant cases:
+
+```bash
+./build/bench/v3_spsc_optimizer_bench \
+  --only=legacy_batch_threaded,v3_batch_threaded_compat
+```
+
+This keeps profiling runs short and avoids unrelated benchmark noise.
+
+Use the helper below to run the selected case and attach macOS `sample` automatically:
+
+```bash
+python3 bench/profile_v3_spsc_case_with_sample.py \
+  --bench-bin=./build/bench/v3_spsc_optimizer_bench \
+  --only=legacy_batch_threaded,v3_batch_threaded_compat \
+  --iters=2000000 \
+  --batch-iters=120000 \
+  --runs=2 \
+  --warmup=1 \
+  --sample-seconds=4 \
+  --output-prefix=bench/results/v3_spsc_threaded_compat_profile
+```
+
+If `sample` cannot attach due `task_for_pid` restrictions, the script still saves benchmark output and emits a summary note with the exact error.
+

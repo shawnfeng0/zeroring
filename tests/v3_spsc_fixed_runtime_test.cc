@@ -137,5 +137,40 @@ TEST(V3SpscFixedRuntimeTest, close_rejects_new_reserve_and_allows_drain) {
   ASSERT_FALSE(consumer.try_pop(out));
 }
 
+TEST(V3SpscFixedRuntimeTest, trivial_bulk_batch_fast_path_round_trip) {
+  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+
+  zeroring::v3::QueueOptions options;
+  options.meta_capacity = 16;
+  auto queue = Queue::Create(options);
+  Queue::Producer producer(queue);
+  Queue::Consumer consumer(queue);
+
+  int src[6] = {1, 2, 3, 4, 5, 6};
+  int dst[6] = {0, 0, 0, 0, 0, 0};
+
+  ASSERT_TRUE(producer.try_push_batch(src, 6));
+  ASSERT_EQ(consumer.try_pop_batch(dst, 6), 6u);
+  for (size_t i = 0; i < 6; ++i) {
+    ASSERT_EQ(dst[i], src[i]);
+  }
+}
+
+TEST(V3SpscFixedRuntimeTest, non_trivial_bulk_batch_fast_path_rejects) {
+  using Queue = zeroring::v3::Queue<std::string, zeroring::v3::traits::spsc_fixed>;
+
+  zeroring::v3::QueueOptions options;
+  options.meta_capacity = 8;
+  auto queue = Queue::Create(options);
+  Queue::Producer producer(queue);
+  Queue::Consumer consumer(queue);
+
+  std::string src[2] = {"a", "b"};
+  std::string dst[2];
+
+  ASSERT_FALSE(producer.try_push_batch(src, 2));
+  ASSERT_EQ(consumer.try_pop_batch(dst, 2), 0u);
+}
+
 }  // namespace
 

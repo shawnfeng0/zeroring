@@ -55,6 +55,13 @@ struct QueueOptions {
   size_t payload_capacity{1024};
   bool enable_wrap{true};
   WaitStrategy wait_strategy{WaitStrategy::kHybridSpinThenPark};
+  // Used by low-level wait loops in queue specializations.
+  // `spin_limit` controls relax-iterations before yielding/parking in hybrid mode.
+  size_t spin_limit{64};
+  // Additional yields after spin_limit and before parking in hybrid mode.
+  // 0 keeps the previous behavior (spin then park directly).
+  size_t yield_after{0};
+  std::chrono::nanoseconds park_duration{std::chrono::microseconds(50)};
   std::pmr::memory_resource* memory{std::pmr::get_default_resource()};
   TelemetryLevel telemetry{TelemetryLevel::kBasic};
 };
