@@ -1,5 +1,6 @@
 #include "zeroring/queue/mpmc_slot_ring.h"
 #include "zeroring/queue/mpmc_varslot_ring.h"
+#include "zeroring/queue/mpmc_varslot_ring_v2.h"
 
 #include <algorithm>
 #include <array>
@@ -105,6 +106,24 @@ struct QueueRunner<zeroring::mpmc::VarSlotMq<Message>, false> {
   static std::shared_ptr<Queue> Create(const BenchOptions &opt, const size_t) {
     // Keep payload capacity equal to SlotMq capacity for apples-to-apples payload budget.
     return Queue::CreateWithLayout(opt.queue_capacity, opt.queue_capacity, false, true);
+  }
+
+  static size_t RealSize(const typename Queue::Reservation &reservation, const size_t claim) {
+    return std::min(claim, reservation.capacity);
+  }
+};
+
+template <typename Message>
+struct QueueRunner<zeroring::mpmc::VarSlotMqV2<Message>, false> {
+  using Queue = zeroring::mpmc::VarSlotMqV2<Message>;
+  using Producer = typename Queue::Producer;
+  using Consumer = typename Queue::Consumer;
+
+  static std::shared_ptr<Queue> Create(const BenchOptions &opt, const size_t) {
+    // Convert V1-style payload capacity into a V2 total budget so effective
+    // payload room is comparable across varslotmq and varslotmq_v2.
+    const size_t meta_elements = (opt.queue_capacity * Queue::kMetaBytesPerDescriptor + sizeof(Message) - 1) / sizeof(Message);
+    return Queue::Create(opt.queue_capacity + meta_elements, false, true);
   }
 
   static size_t RealSize(const typename Queue::Reservation &reservation, const size_t claim) {
@@ -321,12 +340,13 @@ int main(int argc, char **argv) {
   const auto configs = BuildConfigs(opt);
 
   std::vector<CaseResult> results;
-  results.reserve(reserve_sizes.size() * configs.size() * 2);
+  results.reserve(reserve_sizes.size() * configs.size() * 3);
 
   for (const auto reserve_size : reserve_sizes) {
     for (const auto cfg : configs) {
       results.push_back(RunCase<zeroring::mpmc::SlotMq<Message>, true, Message>(opt, cfg, reserve_size, "slotmq"));
       results.push_back(RunCase<zeroring::mpmc::VarSlotMq<Message>, false, Message>(opt, cfg, reserve_size, "varslotmq"));
+      results.push_back(RunCase<zeroring::mpmc::VarSlotMqV2<Message>, false, Message>(opt, cfg, reserve_size, "varslotmq_v2"));
     }
   }
 
