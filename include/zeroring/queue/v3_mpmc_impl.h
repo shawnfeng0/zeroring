@@ -247,16 +247,33 @@ class Queue<T, traits::mpmc_fixed> {
       if (!queue_ || queue_->closed_.load(std::memory_order_relaxed) || count == 0) {
         return {};
       }
-      auto r = producer_.ReserveOrWaitFor(count, detail::ToMillisCeil(timeout));
-      if (!r || queue_->closed_.load(std::memory_order_relaxed)) {
-        return {};
+      const auto deadline = std::chrono::steady_clock::now() + timeout;
+      constexpr auto kPollSlice = std::chrono::milliseconds(1);
+      while (true) {
+        if (queue_->closed_.load(std::memory_order_relaxed)) {
+          return {};
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          return {};
+        }
+        const auto remain = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
+        const auto slice = std::min(remain, std::chrono::duration_cast<std::chrono::nanoseconds>(kPollSlice));
+        auto r = producer_.ReserveOrWaitFor(count, detail::ToMillisCeil(slice));
+        if (!r) {
+          continue;
+        }
+        if (queue_->closed_.load(std::memory_order_relaxed)) {
+          producer_.Commit(r, 0);
+          return {};
+        }
+        auto* rs = new ReservationState{};
+        rs->owner = queue_;
+        rs->reservation = r;
+        rs->capacity = r.capacity;
+        rs->active = true;
+        return Reservation(rs);
       }
-      auto* rs = new ReservationState{};
-      rs->owner = queue_;
-      rs->reservation = r;
-      rs->capacity = r.capacity;
-      rs->active = true;
-      return Reservation(rs);
     }
 
     Reservation reserve_until(size_t count, std::chrono::steady_clock::time_point deadline) noexcept {
@@ -304,14 +321,14 @@ class Queue<T, traits::mpmc_fixed> {
     }
 
     bool try_push(const T& value) noexcept {
-      if (!queue_) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_relaxed)) {
         return false;
       }
       return producer_.TryPush(value);
     }
 
     bool try_push(T&& value) noexcept {
-      if (!queue_) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_relaxed)) {
         return false;
       }
       return producer_.TryPush(std::move(value));
@@ -417,7 +434,12 @@ class Queue<T, traits::mpmc_fixed> {
     return std::shared_ptr<Queue>(new Queue(options));
   }
 
-  void close() noexcept { closed_.store(true, std::memory_order_release); }
+  void close() noexcept {
+    const bool was_closed = closed_.exchange(true, std::memory_order_acq_rel);
+    if (!was_closed && ring_) {
+      ring_->Notify();
+    }
+  }
   bool is_closed() const noexcept { return closed_.load(std::memory_order_relaxed); }
 
  private:
@@ -665,16 +687,33 @@ class Queue<T, traits::mpmc_variable> {
       if (!queue_ || queue_->closed_.load(std::memory_order_relaxed) || count == 0) {
         return {};
       }
-      auto r = producer_.ReserveOrWaitFor(count, detail::ToMillisCeil(timeout));
-      if (!r || queue_->closed_.load(std::memory_order_relaxed)) {
-        return {};
+      const auto deadline = std::chrono::steady_clock::now() + timeout;
+      constexpr auto kPollSlice = std::chrono::milliseconds(1);
+      while (true) {
+        if (queue_->closed_.load(std::memory_order_relaxed)) {
+          return {};
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          return {};
+        }
+        const auto remain = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
+        const auto slice = std::min(remain, std::chrono::duration_cast<std::chrono::nanoseconds>(kPollSlice));
+        auto r = producer_.ReserveOrWaitFor(count, detail::ToMillisCeil(slice));
+        if (!r) {
+          continue;
+        }
+        if (queue_->closed_.load(std::memory_order_relaxed)) {
+          producer_.Commit(r, 0);
+          return {};
+        }
+        auto* rs = new ReservationState{};
+        rs->owner = queue_;
+        rs->reservation = r;
+        rs->capacity = r.capacity;
+        rs->active = true;
+        return Reservation(rs);
       }
-      auto* rs = new ReservationState{};
-      rs->owner = queue_;
-      rs->reservation = r;
-      rs->capacity = r.capacity;
-      rs->active = true;
-      return Reservation(rs);
     }
 
     Reservation reserve_until(size_t count, std::chrono::steady_clock::time_point deadline) noexcept {
@@ -722,14 +761,14 @@ class Queue<T, traits::mpmc_variable> {
     }
 
     bool try_push(const T& value) noexcept {
-      if (!queue_) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_relaxed)) {
         return false;
       }
       return producer_.TryPush(value);
     }
 
     bool try_push(T&& value) noexcept {
-      if (!queue_) {
+      if (!queue_ || queue_->closed_.load(std::memory_order_relaxed)) {
         return false;
       }
       return producer_.TryPush(std::move(value));
@@ -835,7 +874,12 @@ class Queue<T, traits::mpmc_variable> {
     return std::shared_ptr<Queue>(new Queue(options));
   }
 
-  void close() noexcept { closed_.store(true, std::memory_order_release); }
+  void close() noexcept {
+    const bool was_closed = closed_.exchange(true, std::memory_order_acq_rel);
+    if (!was_closed && ring_) {
+      ring_->Notify();
+    }
+  }
   bool is_closed() const noexcept { return closed_.load(std::memory_order_relaxed); }
 
  private:

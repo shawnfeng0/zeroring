@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -230,8 +231,20 @@ class Queue<T, traits::spsc_fixed> {
     std::chrono::nanoseconds park_duration{std::chrono::microseconds(50)};
 
     explicit SharedState(size_t cap, const QueueOptions& options) {
-      capacity = 1;
-      while (capacity < cap) capacity <<= 1;
+      constexpr size_t kMaxCapacity = size_t{1} << 31;
+      if (cap > kMaxCapacity) {
+        throw std::overflow_error("zeroring::v3::spsc_fixed capacity exceeds 32-bit index space");
+      }
+
+      uint64_t rounded = 1;
+      while (rounded < cap) {
+        rounded <<= 1;
+      }
+      if (rounded > kMaxCapacity || rounded > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        throw std::overflow_error("zeroring::v3::spsc_fixed capacity exceeds supported range");
+      }
+
+      capacity = static_cast<uint32_t>(rounded);
       mask = capacity - 1;
       storage = new Storage[capacity];
       wait_strategy = options.wait_strategy;
@@ -482,8 +495,11 @@ inline T* Queue<T, traits::spsc_fixed>::Reservation::raw_objects() noexcept {
 template <typename T>
 template <typename... Args>
 inline T& Queue<T, traits::spsc_fixed>::Reservation::emplace_back(Args&&... args) {
-  return construct_at(static_cast<ReservationState*>(opaque_)->constructed_prefix,
-                      std::forward<Args>(args)...);
+  auto* rs = static_cast<ReservationState*>(opaque_);
+  if (!rs || !rs->active) {
+    throw std::runtime_error("v3 Reservation is not active");
+  }
+  return construct_at(rs->constructed_prefix, std::forward<Args>(args)...);
 }
 
 template <typename T>

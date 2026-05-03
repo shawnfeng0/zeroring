@@ -4,7 +4,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -216,6 +219,35 @@ TEST_F(V3BehaviorContractTest, pop_move_semantics_and_object_lifetime) {
   ASSERT_TRUE(consumer.pop_for(out, std::chrono::milliseconds(1)));
   ASSERT_EQ(out, "y");
   ASSERT_FALSE(consumer.try_pop(out));
+}
+
+TEST_F(V3BehaviorContractTest, spsc_fixed_rejects_oversized_capacity) {
+  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+
+  if constexpr (sizeof(size_t) <= 4) {
+    GTEST_SKIP() << "host size_t too small to express oversized test capacity";
+  } else {
+    zeroring::v3::QueueOptions options;
+    options.meta_capacity = (size_t{1} << 31) + 1;
+    ASSERT_THROW((void)Queue::Create(options), std::overflow_error);
+  }
+}
+
+TEST_F(V3BehaviorContractTest, moved_from_reservation_fails_safely) {
+  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+
+  zeroring::v3::QueueOptions options;
+  options.meta_capacity = 4;
+  auto queue = Queue::Create(options);
+  Queue::Producer producer(queue);
+
+  auto reservation = producer.reserve(1);
+  ASSERT_TRUE(reservation);
+  auto moved = std::move(reservation);
+  ASSERT_TRUE(moved);
+  ASSERT_THROW((void)reservation.emplace_back(1), std::runtime_error);
+
+  moved.cancel();
 }
 
 }  // namespace
