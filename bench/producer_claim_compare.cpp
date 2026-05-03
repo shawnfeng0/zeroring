@@ -128,7 +128,7 @@ struct QueueRunner<zeroring::mpmc::VarSlotMq<Message>, false> {
   using Consumer = typename Queue::Consumer;
 
   static std::shared_ptr<Queue> Create(const BenchOptions &opt, const size_t) {
-    return Queue::CreateWithLayout(opt.queue_capacity, opt.queue_capacity, false, true);
+    return Queue::Create(opt.queue_capacity, false, true);
   }
 
   static size_t RealSize(const typename Queue::Reservation &reservation, const size_t claim) {

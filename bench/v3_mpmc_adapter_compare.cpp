@@ -91,7 +91,7 @@ struct DirectVarAdapter {
   using Consumer = typename Queue::Consumer;
 
   static std::shared_ptr<Queue> Create(const BenchOptions& opt) {
-    return Queue::CreateWithLayout(opt.queue_capacity, opt.queue_capacity);
+    return Queue::Create(opt.queue_capacity, opt.queue_capacity);
   }
 
   static bool TryPush(Producer& producer, uint64_t value) {

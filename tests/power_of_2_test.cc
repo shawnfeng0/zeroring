@@ -51,7 +51,6 @@ TEST(IsAllZero, IsAllZero) {
 TEST(PowOfTwo, RejectsOversizedQueueCapacities) {
   ASSERT_THROW((void)zeroring::spsc::Mq<uint8_t>::Create((size_t{1} << 31) + 1), std::overflow_error);
   ASSERT_THROW((void)zeroring::mpmc::SlotMq<uint8_t>::Create((size_t{1} << 30) + 1), std::overflow_error);
-  ASSERT_THROW((void)zeroring::mpmc::VarSlotMq<uint8_t>::CreateWithLayout((size_t{1} << 31) + 1, 8), std::overflow_error);
-  ASSERT_THROW((void)zeroring::mpmc::VarSlotMq<uint8_t>::CreateWithLayout(8, (size_t{1} << 31) + 1), std::overflow_error);
+  ASSERT_THROW((void)zeroring::mpmc::VarSlotMq<uint8_t>::Create((size_t{1} << 31) + 1), std::overflow_error);
 }
 

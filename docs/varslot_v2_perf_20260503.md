@@ -1,12 +1,12 @@
-# VarSlotMqV2 performance check (2026-05-03)
+# VarSlotMq performance check (2026-05-03)
 
 ## Goal
 
-Verify `VarSlotMqV2` throughput is close to `VarSlotMq` after the one-budget sizing and test integration changes.
+Verify `VarSlotMq` throughput is close to `VarSlotMq` after the one-budget sizing and test integration changes.
 
 ## What changed for fair comparison
 
-`bench/varslot_compare.cpp` now creates `VarSlotMqV2` with an adjusted total budget so effective payload room is comparable to `VarSlotMq::CreateWithLayout(payload=capacity, meta=capacity)`.
+`bench/varslot_compare.cpp` now creates `VarSlotMq` with an adjusted total budget so effective payload room is comparable to `VarSlotMq::Create(payload=capacity, meta=capacity)`.
 
 Formula used in benchmark factory:
 

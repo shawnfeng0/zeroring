@@ -1,11 +1,11 @@
-# VarSlotMqV2 架构对比与深度分析
+# VarSlotMq 架构对比与深度分析
 
 ## 内存架构对比
 
 ### V1 (VarSlotMq) - 分离式布局
 
 ```
-创建: CreateWithLayout(meta_slots=64, payload_slots=128)
+创建: Create(meta_slots=64, payload_slots=128)
 
 ┌─────────────────────────────────────────────────────────┐
 │                    Arena (分离分配)                      │
@@ -27,7 +27,7 @@
   ✗ 用户需要预知 meta 槽需求
 ```
 
-### V2 (VarSlotMqV2) - 连续式 BipBuffer 布局
+### V2 (VarSlotMq) - 连续式 BipBuffer 布局
 
 ```
 创建: Create(total_capacity=256)
@@ -144,7 +144,7 @@ explicit VarSlotMq(size_t meta_slots, size_t payload_slots, Private p)
 ### V2 初始化
 
 ```cpp
-explicit VarSlotMqV2(size_t total_capacity, Private p)
+explicit VarSlotMq(size_t total_capacity, Private p)
     : total_capacity_(CheckedRoundUpPowOfTwo(total_capacity, ...)),
       capacity_mask_(total_capacity_ - 1),
       meta_last_(static_cast<uint32_t>(total_capacity_)),
@@ -210,11 +210,11 @@ class Producer {
 };
 ```
 
-### VarSlotMqV2 中的 `meta_last_` 用法
+### VarSlotMq 中的 `meta_last_` 用法
 
 ```cpp
 // 当前实现：保留用于未来扩展
-class VarSlotMqV2 {
+class VarSlotMq {
   alignas(...) std::atomic<uint32_t> meta_last_;  // BipBuffer 风格
   
   // 未来可能的用法：

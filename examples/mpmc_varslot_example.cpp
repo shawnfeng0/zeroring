@@ -9,7 +9,7 @@ struct Message {
 };
 
 int main() {
-  auto queue = zeroring::mpmc::VarSlotMq<Message>::CreateWithLayout(64, 256);
+  auto queue = zeroring::mpmc::VarSlotMq<Message>::Create(64, 256);
   zeroring::mpmc::VarSlotMq<Message>::Producer producer(queue);
   zeroring::mpmc::VarSlotMq<Message>::Consumer consumer(queue);
 

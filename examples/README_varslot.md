@@ -1,6 +1,6 @@
-# VarSlotMqV2 Example
+# VarSlotMq Example
 
-This example lives in `examples/varslot_v2_example.cpp` and provides a tiny runnable smoke test for the experimental `VarSlotMqV2` API.
+This example lives in `examples/varslot_v2_example.cpp` and provides a tiny runnable smoke test for the experimental `VarSlotMq` API.
 
 ## What it checks
 
@@ -26,10 +26,10 @@ cd /Users/shawn.feng/CLionProjects/zeroring
 Expected success tail:
 
 ```text
-All VarSlotMqV2 example checks passed.
+All VarSlotMq example checks passed.
 ```
 
 ## Notes
 
-`VarSlotMqV2` is still separate from the production `VarSlotMq` test matrix. This example is intended as a lightweight runtime sanity check while the redesign evolves.
+`VarSlotMq` is still separate from the production `VarSlotMq` test matrix. This example is intended as a lightweight runtime sanity check while the redesign evolves.
 

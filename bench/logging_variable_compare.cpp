@@ -410,7 +410,7 @@ CaseResult RunVarSlotCase(const BenchOptions &opt, const CaseConfig cfg) {
   result.total_messages = cfg.producers * opt.messages_per_producer;
 
   const auto max_words = opt.distribution.max_bytes / kWordBytes;
-  const auto queue = Queue::CreateWithLayout(opt.queue_capacity, opt.queue_capacity * max_words, false, true);
+  const auto queue = Queue::Create(opt.queue_capacity + + opt.queue_capacity * max_words / sizeof(unsigned long long), false, true);
   std::atomic<uint64_t> consumed{0};
   std::atomic<size_t> logical_bytes{0};
   std::atomic<size_t> reserved_bytes{0};

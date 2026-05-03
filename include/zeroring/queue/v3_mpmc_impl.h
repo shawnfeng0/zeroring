@@ -904,10 +904,7 @@ class Queue<T, traits::mpmc_variable> {
   std::atomic<bool> closed_{false};
 
   explicit Queue(const QueueOptions& options)
-      : ring_(mpmc::VarSlotMq<T>::CreateWithLayout(options.meta_capacity,
-                                                   options.payload_capacity,
-                                                   true,
-                                                   options.enable_wrap)) {}
+      : ring_(mpmc::VarSlotMq<T>::Create(options.meta_capacity + options.payload_capacity / sizeof(T), true, options.enable_wrap)) {}
 };
 
 }  // namespace v3

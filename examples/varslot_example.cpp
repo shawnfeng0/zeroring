@@ -6,11 +6,11 @@
 #include <stdexcept>
 #include <string>
 
-#include "zeroring/queue/mpmc_varslot_ring_v2.h"
+#include "zeroring/queue/mpmc_varslot_ring.h"
 
 namespace {
 
-using Queue = zeroring::mpmc::VarSlotMqV2<uint32_t>;
+using Queue = zeroring::mpmc::VarSlotMq<uint32_t>;
 
 void Require(bool condition, const std::string& message) {
   if (!condition) {
@@ -121,9 +121,9 @@ void RunWrapDemo() {
 }
 
 void PrintApiSummary() {
-  std::cout << "VarSlotMqV2 example" << std::endl;
-  std::cout << "  old: VarSlotMq<T>::CreateWithLayout(meta_slots, payload_slots)" << std::endl;
-  std::cout << "  new: VarSlotMqV2<T>::Create(total_capacity, enable_notify, enable_wrap)" << std::endl;
+  std::cout << "VarSlotMq example" << std::endl;
+  std::cout << "  old: VarSlotMq<T>::Create(meta_slots, payload_slots)" << std::endl;
+  std::cout << "  new: VarSlotMq<T>::Create(total_capacity, enable_notify, enable_wrap)" << std::endl;
   std::cout << "  idea: one total buffer budget + meta/payload boundary tracked like a BipBuffer-style marker" << std::endl;
 }
 
@@ -135,10 +135,10 @@ int main() {
     RunReserveCommitReadReleaseDemo();
     RunPushPopDemo();
     RunWrapDemo();
-    std::cout << "\nAll VarSlotMqV2 example checks passed." << std::endl;
+    std::cout << "\nAll VarSlotMq example checks passed." << std::endl;
     return 0;
   } catch (const std::exception& ex) {
-    std::cerr << "VarSlotMqV2 example failed: " << ex.what() << std::endl;
+    std::cerr << "VarSlotMq example failed: " << ex.what() << std::endl;
     return 1;
   }
 }

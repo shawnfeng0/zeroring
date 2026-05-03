@@ -1,4 +1,4 @@
-# VarSlotMqV2 快速参考
+# VarSlotMq 快速参考
 
 ## 🚀 快速开始
 
@@ -6,7 +6,7 @@
 #include "zeroring/queue/mpmc_varslot_ring_v2.h"
 
 // 1. 创建队列（只需一个参数！）
-auto mq = zeroring::mpmc::VarSlotMqV2<uint32_t>::Create(
+auto mq = zeroring::mpmc::VarSlotMq<uint32_t>::Create(
     256  // total_capacity - 自动分配 meta 和 payload
 );
 
@@ -57,11 +57,11 @@ total_capacity = meta_slots * (16 / sizeof(T)) + payload_slots
 **例子**：
 ```cpp
 // V1
-VarSlotMq<uint32_t>::CreateWithLayout(64, 128)
+VarSlotMq<uint32_t>::Create(64, 128)
 
 // 转换为 V2
 // meta: 64 * (16 / 4) + 128 = 256 + 128 = 384
-VarSlotMqV2<uint32_t>::Create(384)
+VarSlotMq<uint32_t>::Create(384)
 ```
 
 ## 📝 API 速查
@@ -189,7 +189,7 @@ auto res = producer->Reserve(10);  // <= total_capacity
 
 ```cpp
 // 启用/禁用通知（用于线程唤醒）
-VarSlotMqV2<T>::Create(capacity, enable_notify=true, enable_wrap=true);
+VarSlotMq<T>::Create(capacity, enable_notify=true, enable_wrap=true);
 
 // enable_notify:
 //   true  = 低延迟，使用 LiteNotifier
@@ -239,7 +239,7 @@ VarSlotMqV2<T>::Create(capacity, enable_notify=true, enable_wrap=true);
 
 ---
 
-**版本**: VarSlotMqV2  
+**版本**: VarSlotMq  
 **更新**: 2026-05-02  
 **状态**: 生产就绪
 

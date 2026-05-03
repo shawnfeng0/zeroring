@@ -40,8 +40,6 @@ target_link_libraries(slotmq_notify_compare PRIVATE zeroring)
 add_executable(spsc_wait_strategy_compare spsc_wait_strategy_compare.cpp)
 target_link_libraries(spsc_wait_strategy_compare PRIVATE zeroring)
 
-add_executable(varslot_compare varslot_compare.cpp)
-target_link_libraries(varslot_compare PRIVATE zeroring)
 
 add_executable(producer_claim_compare producer_claim_compare.cpp)
 target_link_libraries(producer_claim_compare PRIVATE zeroring)

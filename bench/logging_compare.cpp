@@ -91,7 +91,7 @@ struct QueueFactory<zeroring::mpmc::SlotMq<Message>> {
   using Queue = zeroring::mpmc::SlotMq<Message>;
 
   static std::shared_ptr<Queue> Create(const BenchOptions &opt) {
-    return Queue::Create(opt.queue_capacity, false);
+    return Queue::Create(opt.queue_capacity);
   }
 };
 
@@ -100,7 +100,7 @@ struct QueueFactory<zeroring::mpmc::VarSlotMq<Message>> {
   using Queue = zeroring::mpmc::VarSlotMq<Message>;
 
   static std::shared_ptr<Queue> Create(const BenchOptions &opt) {
-    return Queue::CreateWithLayout(opt.queue_capacity, opt.queue_capacity, false, true);
+    return Queue::Create(opt.queue_capacity);
   }
 };
 

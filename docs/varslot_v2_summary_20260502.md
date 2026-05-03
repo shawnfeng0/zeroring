@@ -1,4 +1,4 @@
-# VarSlotMqV2 设计总结 - 2026-05-02
+# VarSlotMq 设计总结 - 2026-05-02
 
 ## 执行摘要
 
@@ -13,7 +13,7 @@
 
 ### 1. 核心实现文件
 - **`include/zeroring/queue/mpmc_varslot_ring_v2.h`** (898 行)
-  - `VarSlotMqV2<T>` - 重新设计的消息队列
+  - `VarSlotMq<T>` - 重新设计的消息队列
   - `VarSlotProducerV2<T>` - 生产者实现
   - `VarSlotConsumerV2<T>` - 消费者实现
   - `VarSlotDataPacketV2<T>` - 数据包管理
@@ -45,13 +45,13 @@
 
 ```cpp
 // V1: 需要分别指定 meta 和 payload 大小
-auto mq = VarSlotMq<uint32_t>::CreateWithLayout(
+auto mq = VarSlotMq<uint32_t>::Create(
     /*meta_slots*/ 64,
     /*payload_slots*/ 128
 );
 
 // V2: 单一总容量参数，自动分配
-auto mq = VarSlotMqV2<uint32_t>::Create(
+auto mq = VarSlotMq<uint32_t>::Create(
     /*total_capacity*/ 256
 );
 ```
@@ -81,7 +81,7 @@ After (V2): 连续单一分配，BipBuffer 风格
 
 ```cpp
 template <typename T>
-class VarSlotMqV2 {
+class VarSlotMq {
   // ...
   
   // BipBuffer 分界点（类似 SPSC 的 last_）
@@ -100,9 +100,9 @@ class VarSlotMqV2 {
 
 ## 与 SPSC BipBuffer 的对齐
 
-VarSlotMqV2 的设计参考了 SPSC 队列中的 BipBuffer 算法：
+VarSlotMq 的设计参考了 SPSC 队列中的 BipBuffer 算法：
 
-| 概念 | SPSC 实现 | VarSlotMqV2 实现 |
+| 概念 | SPSC 实现 | VarSlotMq 实现 |
 |------|---------|-----------------|
 | 分界指针 | `last_` | `meta_last_` |
 | Wrap-around 处理 | 更新 `last_` 防止区块重叠 | 标记 payload/metadata 边界 |
@@ -114,7 +114,7 @@ VarSlotMqV2 的设计参考了 SPSC 队列中的 BipBuffer 算法：
 ### 初始化特性
 
 ```cpp
-explicit VarSlotMqV2(size_t total_capacity, Private p)
+explicit VarSlotMq(size_t total_capacity, Private p)
     : total_capacity_(CheckedRoundUpPowOfTwo(total_capacity, ...)),
       capacity_mask_(total_capacity_ - 1),
       // ... 其他成员
@@ -222,7 +222,7 @@ examples/
 
 ## 总体评价
 
-**VarSlotMqV2 完全满足你的需求：**
+**VarSlotMq 完全满足你的需求：**
 
 1. ✅ Meta slots 大小不需预先设置
 2. ✅ 外部仅需设置一次总 buffer 大小  

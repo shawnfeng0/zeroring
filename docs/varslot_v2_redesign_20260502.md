@@ -1,4 +1,4 @@
-# VarSlotMqV2 重新设计方案
+# VarSlotMq 重新设计方案
 
 ## 问题描述
 
@@ -31,10 +31,10 @@
 #### 1. 单一参数化初始化
 ```cpp
 // 旧 API
-auto mq = VarSlotMq::CreateWithLayout(meta_slots=64, payload_slots=128);
+auto mq = VarSlotMq::Create(meta_slots=64, payload_slots=128);
 
 // 新 API  
-auto mq = VarSlotMqV2::Create(total_capacity=128);
+auto mq = VarSlotMq::Create(total_capacity=128);
 ```
 
 #### 2. `meta_last_` 作为 BipBuffer 分界点
@@ -90,7 +90,7 @@ SPSC BipBuffer 中的 `last_` 用途：
 - 标记 wrap-around 时的分界点
 - 防止两个缓冲区块重叠
 
-VarSlotMqV2 中的 `meta_last_` 用途：
+VarSlotMq 中的 `meta_last_` 用途：
 - 标记 payload 和 metadata 的分界点
 - 在未来可扩展为动态增长 metadata 区域
 - 保留与 SPSC 一致的语义
@@ -101,13 +101,13 @@ VarSlotMqV2 中的 `meta_last_` 用途：
 
 ```cpp
 // 原始 API
-auto mq = VarSlotMq::CreateWithLayout(
+auto mq = VarSlotMq::Create(
   /*meta_slots*/ 64, 
   /*payload_slots*/ 128
 );
 
 // 新 API
-auto mq = VarSlotMqV2::Create(
+auto mq = VarSlotMq::Create(
   /*total_capacity*/ 128  // 自动分配 64 个 meta 槽，~ 64 个 payload 元素
 );
 ```
@@ -116,8 +116,8 @@ auto mq = VarSlotMqV2::Create(
 
 Producer / Consumer 的 API 基本不变：
 ```cpp
-auto producer = std::make_shared<VarSlotMqV2::Producer>(mq);
-auto consumer = std::make_shared<VarSlotMqV2::Consumer>(mq);
+auto producer = std::make_shared<VarSlotMq::Producer>(mq);
+auto consumer = std::make_shared<VarSlotMq::Consumer>(mq);
 
 auto reservation = producer.Reserve(size);
 if (reservation) {

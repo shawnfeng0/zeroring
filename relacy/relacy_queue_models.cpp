@@ -218,7 +218,7 @@ struct VarSlotSinglePacketTest : rl::test_suite<VarSlotSinglePacketTest, 2> {
   std::atomic<uint32_t> bad_observation;
 
   void before() {
-	q = zeroring::mpmc::VarSlotMq<uint32_t>::CreateWithLayout(8, 16, false, true);
+	q = zeroring::mpmc::VarSlotMq<uint32_t>::Create(8, 16, false, true);
 	produced_ok.store(0, std::memory_order_relaxed);
 	consumed_mask.store(0, std::memory_order_relaxed);
 	bad_observation.store(0, std::memory_order_relaxed);
@@ -276,7 +276,7 @@ struct VarSlotMqMCTest : rl::test_suite<VarSlotMqMCTest, 3> {
   std::atomic<uint32_t> bad_observation;
 
   void before() {
-	q = zeroring::mpmc::VarSlotMq<uint32_t>::CreateWithLayout(8, 16, false, true);
+	q = zeroring::mpmc::VarSlotMq<uint32_t>::Create(8, 16, false, true);
 	produced_ok.store(0, std::memory_order_relaxed);
 	consumed_mask.store(0, std::memory_order_relaxed);
 	bad_observation.store(0, std::memory_order_relaxed);

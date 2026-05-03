@@ -1,14 +1,14 @@
-# VarSlotMqV2 迁移指南
+# VarSlotMq 迁移指南
 
 ## 概述
 
-本文档指导如何从 VarSlotMq (V1) 迁移到 VarSlotMqV2 (V2)。主要变更是将两个参数的初始化改为单一 `total_capacity` 参数。
+本文档指导如何从 VarSlotMq (V1) 迁移到 VarSlotMq (V2)。主要变更是将两个参数的初始化改为单一 `total_capacity` 参数。
 
 ## 关键变更总结
 
-| 方面 | V1 (VarSlotMq) | V2 (VarSlotMqV2) |
+| 方面 | V1 (VarSlotMq) | V2 (VarSlotMq) |
 |------|---|---|
-| **初始化** | `CreateWithLayout(meta_slots, payload_slots)` | `Create(total_capacity)` |
+| **初始化** | `Create(meta_slots, payload_slots)` | `Create(total_capacity)` |
 | **内存布局** | 分离的 meta 数组和 payload 数组 | 连续分配，BipBuffer 风格 |
 | **分界点** | 无（固定大小） | `meta_last_` 原子变量 |
 | **参数数量** | 2 个参数 | 1 个参数 |
@@ -26,8 +26,8 @@ using VarSlotQueue = zeroring::mpmc::VarSlotMq<uint32_t>;
 
 **V2:**
 ```cpp
-#include "zeroring/queue/mpmc_varslot_ring_v2.h"
-using VarSlotQueue = zeroring::mpmc::VarSlotMqV2<uint32_t>;
+#include "zeroring/queue/mpmc_varslot_ring.h"
+using VarSlotQueue = zeroring::mpmc::VarSlotMq<uint32_t>;
 ```
 
 ### 2. 更新队列创建
@@ -35,7 +35,7 @@ using VarSlotQueue = zeroring::mpmc::VarSlotMqV2<uint32_t>;
 **V1 - 需要分别指定 meta 和 payload 大小：**
 ```cpp
 // meta_slots=64, payload_slots=128 → 总共 ~40KB (假设 uint32_t)
-auto mq = VarSlotMq<uint32_t>::CreateWithLayout(
+auto mq = VarSlotMq<uint32_t>::Create(
     /*meta_slots*/ 64,      // SlotMeta 数组大小
     /*payload_slots*/ 128   // 数据元素数组大小
 );
@@ -44,7 +44,7 @@ auto mq = VarSlotMq<uint32_t>::CreateWithLayout(
 **V2 - 单一总容量参数：**
 ```cpp
 // total_capacity=256 → 32个meta + 224个payload (自动分配)
-auto mq = VarSlotMqV2<uint32_t>::Create(
+auto mq = VarSlotMq<uint32_t>::Create(
     /*total_capacity*/ 256  // 总元素数
 );
 ```
@@ -66,7 +66,7 @@ V2_total_capacity = V1_meta_slots * sizeof(SlotMeta) / sizeof(T) + V1_payload_sl
 // V2_total = 256 + 128 = 384
 
 // V2:
-auto mq = VarSlotMqV2<uint32_t>::Create(384);
+auto mq = VarSlotMq<uint32_t>::Create(384);
 ```
 
 ### 3. 更新 Producer/Consumer 创建
@@ -112,7 +112,7 @@ class LoggingSystem {
  public:
   LoggingSystem() {
     // 假设日志系统估计需要 128 个元数据槽和 1024 个有效载荷
-    mq_ = VarSlotMq<uint8_t>::CreateWithLayout(
+    mq_ = VarSlotMq<uint8_t>::Create(
         /*meta_slots*/ 128,
         /*payload_slots*/ 1024
     );
@@ -134,17 +134,17 @@ class LoggingSystem {
   LoggingSystem() {
     // 转换: meta=128槽 (128*16/1=2048 bytes) + payload=1024 bytes = 3072 bytes
     // 用 uint8_t 表示: 3072 个元素
-    mq_ = VarSlotMqV2<uint8_t>::Create(
+    mq_ = VarSlotMq<uint8_t>::Create(
         /*total_capacity*/ 3072
     );
-    producer_ = std::make_shared<VarSlotMqV2<uint8_t>::Producer>(mq_);
-    consumer_ = std::make_shared<VarSlotMqV2<uint8_t>::Consumer>(mq_);
+    producer_ = std::make_shared<VarSlotMq<uint8_t>::Producer>(mq_);
+    consumer_ = std::make_shared<VarSlotMq<uint8_t>::Consumer>(mq_);
   }
   
  private:
-  std::shared_ptr<VarSlotMqV2<uint8_t>> mq_;
-  std::shared_ptr<VarSlotMqV2<uint8_t>::Producer> producer_;
-  std::shared_ptr<VarSlotMqV2<uint8_t>::Consumer> consumer_;
+  std::shared_ptr<VarSlotMq<uint8_t>> mq_;
+  std::shared_ptr<VarSlotMq<uint8_t>::Producer> producer_;
+  std::shared_ptr<VarSlotMq<uint8_t>::Consumer> consumer_;
 };
 ```
 
@@ -153,7 +153,7 @@ class LoggingSystem {
 **V1：**
 ```cpp
 TEST(VarSlotBench, SmallMessages) {
-  const auto queue = VarSlotMq<uint8_t>::CreateWithLayout(
+  const auto queue = VarSlotMq<uint8_t>::Create(
       /*meta_slots*/ 64,
       /*payload_slots*/ 512
   );
@@ -165,7 +165,7 @@ TEST(VarSlotBench, SmallMessages) {
 ```cpp
 TEST(VarSlotBench, SmallMessages) {
   // 转换: 64 * 16 / 1 + 512 = 1536 字节 (uint8_t)
-  const auto queue = VarSlotMqV2<uint8_t>::Create(
+  const auto queue = VarSlotMq<uint8_t>::Create(
       /*total_capacity*/ 1536
   );
   // ... 基准测试代码保持不变
@@ -227,7 +227,7 @@ payload_slots_available ≈ total_capacity - (kInitialMetaSlots * 16 / sizeof(T)
 **A:** 不建议。如果需要支持两个版本，使用不同的类型名或命名空间，例如：
 ```cpp
 using LogQueueV1 = zeroring::mpmc::VarSlotMq<uint8_t>;
-using LogQueueV2 = zeroring::mpmc::VarSlotMqV2<uint8_t>;
+using LogQueueV2 = zeroring::mpmc::VarSlotMq<uint8_t>;
 ```
 
 ### Q3: 如何处理已有系统中大量 V1 代码？

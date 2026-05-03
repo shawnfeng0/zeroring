@@ -149,7 +149,7 @@ using SlotQueue = zeroring::mpmc::SlotMq<Message>;
 auto slotmq = SlotQueue::CreateWithPayload(1024, 8);  // up to 8 messages per reserve request
 
 using VarQueue = zeroring::mpmc::VarSlotMq<Message>;
-auto varmq = VarQueue::CreateWithLayout(1024, 4096);  // metadata entries + payload slots
+auto varmq = VarQueue::Create(1024, 4096);  // metadata entries + payload slots
 ```
 
 ### 32-bit architecture notes
