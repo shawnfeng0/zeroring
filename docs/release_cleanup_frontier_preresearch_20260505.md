@@ -6,6 +6,8 @@
 
 当前结论：**值得继续，但建议先作为结构性改造方向，而不是直接替换现有实现。**
 
+补充状态（2026-05-05 晚些时候）：最小 Phase A 已落地——实现中已新增 `release_cleanup_seq_`，并将 `EmptyEpoch()` / active payload overlap 的物理安全判定迁到 cleanup frontier；但现有 topology / release guard 仍完整保留，guard 精简尚未开始。
+
 ---
 
 ## 当前实现的关键事实

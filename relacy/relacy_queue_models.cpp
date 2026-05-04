@@ -883,6 +883,74 @@ struct VarSlotReleaseCleanupFrontierRetuneModel : rl::test_suite<VarSlotReleaseC
 	}
 };
 
+struct VarSlotCleanupFrontierContiguousModel : rl::test_suite<VarSlotCleanupFrontierContiguousModel, 3> {
+	std::atomic<uint32_t> release_seq;
+	std::atomic<uint32_t> release_cleanup_seq;
+	std::atomic<uint32_t> cleaned0;
+	std::atomic<uint32_t> cleaned1;
+	std::atomic<uint32_t> bad_frontier;
+
+	void before() {
+	  release_seq.store(2, std::memory_order_relaxed);
+	  release_cleanup_seq.store(0, std::memory_order_relaxed);
+	  cleaned0.store(0, std::memory_order_relaxed);
+	  cleaned1.store(0, std::memory_order_relaxed);
+	  bad_frontier.store(0, std::memory_order_relaxed);
+	}
+
+	void try_advance_cleanup() {
+	  auto cleanup = release_cleanup_seq.load(std::memory_order_acquire);
+	  while (cleanup < release_seq.load(std::memory_order_acquire)) {
+		const uint32_t done = cleanup == 0 ? cleaned0.load(std::memory_order_acquire) : cleaned1.load(std::memory_order_acquire);
+		if (done == 0) {
+		  break;
+		}
+		auto expected = cleanup;
+		if (!release_cleanup_seq.compare_exchange_strong(expected, cleanup + 1, std::memory_order_acq_rel,
+											 std::memory_order_acquire)) {
+		  cleanup = expected;
+		  continue;
+		}
+		++cleanup;
+	  }
+	}
+
+	void thread(unsigned thread_index) {
+	  if (thread_index == 0) {
+		std::this_thread::yield();
+		cleaned0.store(1, std::memory_order_release);
+		try_advance_cleanup();
+		return;
+	  }
+
+	  if (thread_index == 1) {
+		cleaned1.store(1, std::memory_order_release);
+		try_advance_cleanup();
+		if (release_cleanup_seq.load(std::memory_order_acquire) > 1 && cleaned0.load(std::memory_order_acquire) == 0) {
+		  bad_frontier.store(1, std::memory_order_release);
+		}
+		return;
+	  }
+
+	  std::this_thread::yield();
+	  const auto cleanup = release_cleanup_seq.load(std::memory_order_acquire);
+	  if (cleanup == 2) {
+		RL_ASSERT(cleaned0.load(std::memory_order_acquire) == 1);
+		RL_ASSERT(cleaned1.load(std::memory_order_acquire) == 1);
+	  }
+	}
+
+	void after() {
+	  RL_ASSERT(bad_frontier.load(std::memory_order_acquire) == 0);
+	  const auto cleanup = release_cleanup_seq.load(std::memory_order_acquire);
+	  RL_ASSERT(cleanup <= 2);
+	  if (cleanup == 2) {
+		RL_ASSERT(cleaned0.load(std::memory_order_acquire) == 1);
+		RL_ASSERT(cleaned1.load(std::memory_order_acquire) == 1);
+	  }
+	}
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -934,6 +1002,7 @@ int main(int argc, char** argv) {
   ok = ok && RunModel<VarSlotOnlineGrowOverlapModel>(cfg);
 	ok = ok && RunModel<VarSlotReleaseInflightBlocksTopologyChangeModel>(cfg);
 	ok = ok && RunModel<VarSlotReleaseCleanupFrontierRetuneModel>(cfg);
+	ok = ok && RunModel<VarSlotCleanupFrontierContiguousModel>(cfg);
   return ok ? 0 : 1;
 }
 

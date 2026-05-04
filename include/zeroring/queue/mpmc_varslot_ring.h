@@ -176,7 +176,7 @@ class VarSlotMq {
   }
 
   bool EmptyEpoch() const {
-    const auto released = release_seq_.load(std::memory_order_acquire);
+    const auto released = release_cleanup_seq_.load(std::memory_order_acquire);
     return release_operations_inflight_.load(std::memory_order_acquire) == 0 &&
            prod_seq_.load(std::memory_order_acquire) == released &&
            cons_seq_.load(std::memory_order_acquire) == released;
@@ -209,7 +209,7 @@ class VarSlotMq {
       return false;
     }
 
-    const uint32_t released = release_seq_.load(std::memory_order_acquire);
+    const uint32_t released = release_cleanup_seq_.load(std::memory_order_acquire);
     const uint32_t produced = prod_seq_.load(std::memory_order_acquire);
     for (uint32_t sequence = released; sequence < produced; ++sequence) {
       auto &meta = meta_at(sequence);
@@ -466,6 +466,7 @@ class VarSlotMq {
         prod_seq_.store(0, std::memory_order_relaxed);
         cons_seq_.store(0, std::memory_order_relaxed);
         release_seq_.store(0, std::memory_order_relaxed);
+        release_cleanup_seq_.store(0, std::memory_order_relaxed);
         payload_head_.store(0, std::memory_order_relaxed);
         payload_tail_.store(0, std::memory_order_relaxed);
         EndTopologyChange(topology_epoch);
@@ -483,6 +484,25 @@ class VarSlotMq {
       return true;
     }
     return RetuneForEmptyEpoch(request_elements);
+  }
+
+  void TryAdvanceReleaseCleanup() {
+    uint32_t cleanup_sequence = release_cleanup_seq_.load(std::memory_order_acquire);
+    while (cleanup_sequence < release_seq_.load(std::memory_order_acquire)) {
+      const uint32_t virtual_meta_capacity = virtual_meta_capacity_.load(std::memory_order_acquire);
+      auto &meta = meta_at(cleanup_sequence);
+      if (meta.turn.load(std::memory_order_acquire) != FreeTurn(cleanup_sequence + virtual_meta_capacity, virtual_meta_capacity)) {
+        break;
+      }
+
+      uint32_t expected_cleanup = cleanup_sequence;
+      if (!release_cleanup_seq_.compare_exchange_strong(expected_cleanup, cleanup_sequence + 1, std::memory_order_acq_rel,
+                                                        std::memory_order_acquire)) {
+        cleanup_sequence = expected_cleanup;
+        continue;
+      }
+      ++cleanup_sequence;
+    }
   }
 
   void DrainLiveObjects() {
@@ -514,6 +534,7 @@ class VarSlotMq {
   alignas(varslot_v2_detail::kCacheLineSize) std::atomic<uint32_t> prod_seq_{0};
   alignas(varslot_v2_detail::kCacheLineSize) std::atomic<uint32_t> cons_seq_{0};
   alignas(varslot_v2_detail::kCacheLineSize) std::atomic<uint32_t> release_seq_{0};
+  alignas(varslot_v2_detail::kCacheLineSize) std::atomic<uint32_t> release_cleanup_seq_{0};
   alignas(varslot_v2_detail::kCacheLineSize) std::atomic<uint64_t> payload_head_{0};
   alignas(varslot_v2_detail::kCacheLineSize) std::atomic<uint64_t> payload_tail_{0};
 
@@ -981,6 +1002,7 @@ class VarSlotConsumerV2 {
       meta.size = 0;
       meta.claimed.store(0, std::memory_order_release);
       meta.turn.store(VarSlotMq<T>::FreeTurn(release_sequence + virtual_meta_capacity, virtual_meta_capacity), std::memory_order_release);
+      ring->TryAdvanceReleaseCleanup();
       ++release_sequence;
       advanced = true;
     }
