@@ -302,7 +302,8 @@ sizeof(RecordHeader) + payload_size + alignment/padding
 - 如果新的 metadata frontier 会覆盖 active payload span，则 reserve 失败，等待 release 或下一 empty epoch retune。
 - 每条 descriptor 记录 payload claim 的物理起点与 claim 当时的 payload frontier，因此 wrapped record 的高地址 tail gap 也会被视为 active claimed span，不能被 online metadata grow 覆盖。
 - producer / consumer 热路径不再依赖 `reserve_mutex_ / metadata_mutex_ / release_mutex_` 或 `CpuRelax` 自旋退避；普通 `Reserve()/Read()/Release()` 以单次 CAS 尝试推进，失败快速返回给上层重试/等待策略。
-- empty-epoch retune 与 online metadata grow 使用原子 topology epoch + in-flight operation 计数做低频协调；epoch / in-flight handshake 使用 Relacy 模型覆盖的 `seq_cst` 顺序，避免 grow 漏看已经进入 claim window 的 producer。
+- empty-epoch retune 与 online metadata grow 使用原子 topology epoch + in-flight operation 计数做低频协调；`Release()` 现在同时受 topology operation guard 与 release in-flight guard 约束，避免 topology change 在 odd epoch 后又被后到的 release 触碰 metadata。
+- 对 topology/release handshake 做过 acquire/release / acq_rel 局部降级评估，但 Relacy 能构造 producer claim window 与 release admission 被 topology 漏看的反例；当前实现因此保留 `seq_cst` 顺序作为正确性边界。
 - notifier wait predicate 必须保持 side-effect-free：不能在 `LiteNotifier::wait_for()` predicate 内调用 `Reserve()/Read()/ReadOne()`，因为这些函数会 claim descriptor；之前的 MPMC liveness 卡死就是 predicate 内 `Read()` 成功 claim 后被外层循环覆盖，导致 packet 永远不 release。
 - payload admission 会先做 side-effect-free preflight，再 claim descriptor；普通容量失败不发布 tombstone，只有极少数 descriptor 已 claim 后的 payload-head CAS 竞争失败才发布 empty descriptor 以保持 FIFO 可推进。
 
@@ -459,7 +460,7 @@ timeout 30 ./build_tsan/tests/zeroring_tests
 - `virtual_meta_capacity_` 保持 sequence 到 metadata slot 的稳定映射；
 - `active_meta_capacity_` 与 `payload_capacity_bytes_` 在安全边界内动态调整；
 - empty epoch retune 用于根据下一次 request 重新选择 metadata/payload 比例；
-- topology change 通过 producer/consumer read operation guard 与 release in-flight guard 避免和 metadata 重构并发。
+- topology change 通过 producer/consumer/read/release operation guard 与 release in-flight guard 避免和 metadata 重构并发；`Release()` 在 odd epoch 会短暂让出并重试，而不是静默越过 topology gate。
 
 已补充并通过的关键验收包括：
 
@@ -468,7 +469,7 @@ timeout 30 ./build_tsan/tests/zeroring_tests
 - mixed payload wrap-around 正确性；
 - 2P/2C、4P/4C exactly-once 压力测试，检查无丢失、无重复、无伪造；
 - mixed payload exactly-once 压力测试，检查 payload size 与内容完整性；
-- TSAN 全量 CTest 与 bounded Relacy protocol 验证。
+- TSAN 全量 CTest、20x focused fresh-process TSAN，以及包含 topology/release gate 的 strict Relacy model 验证。
 
-后续若继续增强，重点应从“固定 `metadata : payload` 比例调优”转为：更高 fanout / 更大随机 payload / 更长时间的 soak 测试，以及必要时将 Relacy model 扩展到 topology epoch 与 release in-flight guard。
+后续若继续增强，重点应从“固定 `metadata : payload` 比例调优”转为：更高 fanout / 更大随机 payload / 更长时间的 soak 测试；若还想继续降低同步成本，需要先引入不同于当前双门闩的 handshake（例如显式 release cleanup frontier），否则 topology/release gate 仍应保持 `seq_cst`。
 

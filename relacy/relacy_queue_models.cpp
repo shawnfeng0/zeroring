@@ -749,6 +749,63 @@ struct VarSlotOnlineGrowOverlapModel : rl::test_suite<VarSlotOnlineGrowOverlapMo
   }
 };
 
+struct VarSlotReleaseInflightBlocksTopologyChangeModel : rl::test_suite<VarSlotReleaseInflightBlocksTopologyChangeModel, 2> {
+	std::atomic<uint32_t> topology_epoch;
+	std::atomic<uint32_t> operations_inflight;
+	std::atomic<uint32_t> release_operations_inflight;
+	std::atomic<uint32_t> release_active;
+	std::atomic<uint32_t> bad_overlap;
+
+	void before() {
+	  topology_epoch.store(0, std::memory_order_relaxed);
+	  operations_inflight.store(0, std::memory_order_relaxed);
+	  release_operations_inflight.store(0, std::memory_order_relaxed);
+	  release_active.store(0, std::memory_order_relaxed);
+	  bad_overlap.store(0, std::memory_order_relaxed);
+	}
+
+	void thread(unsigned thread_index) {
+	  if (thread_index == 0) {
+		auto epoch = topology_epoch.load(std::memory_order_seq_cst);
+		if ((epoch & 1u) != 0) return;
+		operations_inflight.fetch_add(1, std::memory_order_seq_cst);
+		if (topology_epoch.load(std::memory_order_seq_cst) != epoch) {
+		  operations_inflight.fetch_sub(1, std::memory_order_seq_cst);
+		  return;
+		}
+		release_operations_inflight.fetch_add(1, std::memory_order_seq_cst);
+		release_active.store(1, std::memory_order_release);
+		std::this_thread::yield();
+		release_active.store(0, std::memory_order_release);
+		release_operations_inflight.fetch_sub(1, std::memory_order_seq_cst);
+		operations_inflight.fetch_sub(1, std::memory_order_seq_cst);
+		return;
+	  }
+
+	  if (release_operations_inflight.load(std::memory_order_seq_cst) != 0) {
+		return;
+	  }
+
+	  auto epoch = topology_epoch.load(std::memory_order_seq_cst);
+	  if ((epoch & 1u) != 0) return;
+	  if (!topology_epoch.compare_exchange_strong(epoch, epoch + 1, std::memory_order_seq_cst,
+											 std::memory_order_seq_cst)) {
+		return;
+	  }
+	  if (operations_inflight.load(std::memory_order_seq_cst) == 0 &&
+		  release_operations_inflight.load(std::memory_order_seq_cst) == 0) {
+		if (release_active.load(std::memory_order_acquire) != 0) {
+		  bad_overlap.store(1, std::memory_order_release);
+		}
+	  }
+	  topology_epoch.store(epoch + 2, std::memory_order_seq_cst);
+	}
+
+	void after() {
+	  RL_ASSERT(bad_overlap.load(std::memory_order_acquire) == 0);
+	}
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -798,6 +855,7 @@ int main(int argc, char** argv) {
   ok = ok && RunModel<VarSlotLockFreeHolBlockingModel>(cfg);
   ok = ok && RunModel<VarSlotLockFreeCancelRecoveryModel>(cfg);
   ok = ok && RunModel<VarSlotOnlineGrowOverlapModel>(cfg);
+	ok = ok && RunModel<VarSlotReleaseInflightBlocksTopologyChangeModel>(cfg);
   return ok ? 0 : 1;
 }
 
