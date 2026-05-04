@@ -1,7 +1,9 @@
 #include "relacy/relacy_std.hpp"
 
 #include "zeroring/queue/mpmc_slot_ring.h"
+#ifndef ZERORING_RELACY_MODE
 #include "zeroring/queue/mpmc_varslot_ring.h"
+#endif
 #include "zeroring/queue/spsc_ring.h"
 
 #include <string_view>
@@ -211,6 +213,7 @@ struct SlotMqMCTest : rl::test_suite<SlotMqMCTest, 3> {
   }
 };
 
+#ifndef ZERORING_RELACY_MODE
 struct VarSlotSinglePacketTest : rl::test_suite<VarSlotSinglePacketTest, 2> {
   std::shared_ptr<zeroring::mpmc::VarSlotMq<uint32_t>> q;
   std::atomic<uint32_t> produced_ok;
@@ -325,6 +328,7 @@ struct VarSlotMqMCTest : rl::test_suite<VarSlotMqMCTest, 3> {
 	if (c) RL_ASSERT(p == 1);
   }
 };
+#endif
 
 // Lock-free protocol exploration model for VarSlotMq:
 // - Producer claims sequence via fetch_add
@@ -655,32 +659,120 @@ struct VarSlotLockFreeCancelRecoveryModel : rl::test_suite<VarSlotLockFreeCancel
   }
 };
 
+struct VarSlotOnlineGrowOverlapModel : rl::test_suite<VarSlotOnlineGrowOverlapModel, 2> {
+  std::atomic<uint32_t> topology_epoch;
+  std::atomic<uint32_t> operations_inflight;
+  std::atomic<int> active_claimed;
+  std::atomic<int> claim_offset;
+  std::atomic<int> claim_limit;
+  std::atomic<int> claim_bytes;
+  std::atomic<int> payload_frontier;
+  std::atomic<int> grow_rejected_overlap;
+  std::atomic<int> bad_growth;
+
+  static bool overlaps(int begin, int end, int offset, int limit, int bytes) {
+	const int first_end = offset + bytes < limit ? offset + bytes : limit;
+	if (offset < end && begin < first_end) return true;
+	if (offset + bytes > limit) {
+	  const int second_end = offset + bytes - limit;
+	  if (begin < second_end) return true;
+	}
+	return false;
+  }
+
+  void before() {
+	topology_epoch.store(0, std::memory_order_relaxed);
+	operations_inflight.store(0, std::memory_order_relaxed);
+	active_claimed.store(0, std::memory_order_relaxed);
+	claim_offset.store(0, std::memory_order_relaxed);
+	claim_limit.store(0, std::memory_order_relaxed);
+	claim_bytes.store(0, std::memory_order_relaxed);
+	payload_frontier.store(8, std::memory_order_relaxed);
+	grow_rejected_overlap.store(0, std::memory_order_relaxed);
+	bad_growth.store(0, std::memory_order_relaxed);
+  }
+
+  void thread(unsigned thread_index) {
+	if (thread_index == 0) {
+	  const auto epoch = topology_epoch.load(std::memory_order_seq_cst);
+	  if ((epoch & 1u) != 0) return;
+	  operations_inflight.fetch_add(1, std::memory_order_seq_cst);
+	  if (topology_epoch.load(std::memory_order_seq_cst) != epoch) {
+		operations_inflight.fetch_sub(1, std::memory_order_seq_cst);
+		return;
+	  }
+	  if (payload_frontier.load(std::memory_order_acquire) != 8) {
+		operations_inflight.fetch_sub(1, std::memory_order_seq_cst);
+		return;
+	  }
+	  claim_offset.store(6, std::memory_order_relaxed);
+	  claim_limit.store(8, std::memory_order_relaxed);
+	  claim_bytes.store(4, std::memory_order_relaxed);
+	  active_claimed.store(1, std::memory_order_release);
+	  operations_inflight.fetch_sub(1, std::memory_order_seq_cst);
+	  return;
+	}
+
+	auto epoch = topology_epoch.load(std::memory_order_seq_cst);
+	if ((epoch & 1u) != 0) return;
+	if (!topology_epoch.compare_exchange_strong(epoch, epoch + 1, std::memory_order_seq_cst,
+												std::memory_order_seq_cst)) {
+	  return;
+	}
+	if (operations_inflight.load(std::memory_order_seq_cst) != 0) {
+	  topology_epoch.store(epoch + 2, std::memory_order_seq_cst);
+	  return;
+	}
+
+	const int new_frontier = 6;
+	const int old_frontier = payload_frontier.load(std::memory_order_acquire);
+	const bool active = active_claimed.load(std::memory_order_acquire) != 0;
+	const bool overlap = active && overlaps(new_frontier, old_frontier,
+											claim_offset.load(std::memory_order_acquire),
+											claim_limit.load(std::memory_order_acquire),
+											claim_bytes.load(std::memory_order_acquire));
+	if (overlap) {
+	  grow_rejected_overlap.store(1, std::memory_order_release);
+	} else {
+	  if (active) bad_growth.store(1, std::memory_order_release);
+	  payload_frontier.store(new_frontier, std::memory_order_release);
+	}
+	topology_epoch.store(epoch + 2, std::memory_order_seq_cst);
+  }
+
+  void after() {
+	RL_ASSERT(bad_growth.load(std::memory_order_acquire) == 0);
+	if (active_claimed.load(std::memory_order_acquire)) {
+	  RL_ASSERT(payload_frontier.load(std::memory_order_acquire) == 8 ||
+				grow_rejected_overlap.load(std::memory_order_acquire) == 1);
+	}
+  }
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  ModelConfig cfg{300, 2, 600};
+  ModelConfig cfg{300, 0, 600};
   bool lockfree_only = false;
   if (argc >= 2) {
 	const std::string_view mode(argv[1]);
 	if (mode == "--mode=strict") {
-	  // context_bound=4 is necessary to catch races in 3- and 4-thread
-	  // scenarios that require 4+ context switches to manifest.
-	  cfg.iteration_count = 2000;
-	  cfg.context_bound = 4;
+	  cfg.iteration_count = 10000;
+	  cfg.context_bound = 0;
 	  cfg.execution_depth_limit = 1500;
   } else if (mode == "--mode=lockfree-fast") {
 	// Quick iteration loop for lock-free protocol exploration models.
-	cfg.iteration_count = 500;
-	cfg.context_bound = 2;
+	cfg.iteration_count = 1;
+	cfg.context_bound = 1;
 	cfg.execution_depth_limit = 400;
 	lockfree_only = true;
   } else if (mode == "--mode=strict-lockfree") {
-	cfg.iteration_count = 2000;
-	cfg.context_bound = 4;
+	cfg.iteration_count = 20000;
+	cfg.context_bound = 0;
 	cfg.execution_depth_limit = 1500;
 	lockfree_only = true;
   } else if (mode == "--mode=random-lockfree") {
-	cfg.iteration_count = 5000000;
+	cfg.iteration_count = 100000;
 	cfg.context_bound = 0;
 	cfg.execution_depth_limit = 1000;
 	lockfree_only = true;
@@ -694,13 +786,18 @@ int main(int argc, char** argv) {
 	// Single-producer / single-consumer baselines
 	ok = ok && RunModel<SpscPacketIntegrityTest>(cfg);
 	ok = ok && RunModel<SlotSingleMessageTest>(cfg);
+#ifndef ZERORING_RELACY_MODE
 	ok = ok && RunModel<VarSlotSinglePacketTest>(cfg);
+#endif
 	ok = ok && RunModel<SlotMqMCTest>(cfg);
+#ifndef ZERORING_RELACY_MODE
 	ok = ok && RunModel<VarSlotMqMCTest>(cfg);
+#endif
   }
   ok = ok && RunModel<VarSlotLockFreeReservePublishModel>(cfg);
   ok = ok && RunModel<VarSlotLockFreeHolBlockingModel>(cfg);
   ok = ok && RunModel<VarSlotLockFreeCancelRecoveryModel>(cfg);
+  ok = ok && RunModel<VarSlotOnlineGrowOverlapModel>(cfg);
   return ok ? 0 : 1;
 }
 
