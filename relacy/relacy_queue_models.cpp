@@ -614,7 +614,7 @@ struct VarSlotLockFreeCancelRecoveryModel : rl::test_suite<VarSlotLockFreeCancel
 	  if (state == 3) {
 		// Drain cancelled reservations in-order to avoid HOL deadlock.
 		auto expected = sequence;
-		if (cons_seq.compare_exchange_weak(expected, sequence + 1, std::memory_order_acq_rel,
+		if (cons_seq.compare_exchange_strong(expected, sequence + 1, std::memory_order_acq_rel,
 									  std::memory_order_acquire)) {
 		  descriptor_state[sequence].store(0, std::memory_order_release);
 		}
@@ -626,7 +626,7 @@ struct VarSlotLockFreeCancelRecoveryModel : rl::test_suite<VarSlotLockFreeCancel
 	  }
 
 	  auto expected = sequence;
-	  if (!cons_seq.compare_exchange_weak(expected, sequence + 1, std::memory_order_acq_rel,
+	  if (!cons_seq.compare_exchange_strong(expected, sequence + 1, std::memory_order_acq_rel,
 								   std::memory_order_acquire)) {
 		continue;
 	  }
