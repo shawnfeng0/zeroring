@@ -806,6 +806,83 @@ struct VarSlotReleaseInflightBlocksTopologyChangeModel : rl::test_suite<VarSlotR
 	}
 };
 
+struct VarSlotReleaseCleanupFrontierRetuneModel : rl::test_suite<VarSlotReleaseCleanupFrontierRetuneModel, 2> {
+	std::atomic<uint32_t> prod_seq;
+	std::atomic<uint32_t> cons_seq;
+	std::atomic<uint32_t> release_seq;
+	std::atomic<uint32_t> release_cleanup_seq;
+	std::atomic<uint32_t> topology_epoch;
+	std::atomic<uint32_t> operations_inflight;
+	std::atomic<uint32_t> payload_tail;
+	std::atomic<uint32_t> metadata_cleared;
+	std::atomic<uint32_t> retune_entered;
+	std::atomic<uint32_t> bad_state;
+
+	void before() {
+	  prod_seq.store(1, std::memory_order_relaxed);
+	  cons_seq.store(1, std::memory_order_relaxed);
+	  release_seq.store(0, std::memory_order_relaxed);
+	  release_cleanup_seq.store(0, std::memory_order_relaxed);
+	  topology_epoch.store(0, std::memory_order_relaxed);
+	  operations_inflight.store(0, std::memory_order_relaxed);
+	  payload_tail.store(0, std::memory_order_relaxed);
+	  metadata_cleared.store(0, std::memory_order_relaxed);
+	  retune_entered.store(0, std::memory_order_relaxed);
+	  bad_state.store(0, std::memory_order_relaxed);
+	}
+
+	void thread(unsigned thread_index) {
+	  if (thread_index == 0) {
+		auto epoch = topology_epoch.load(std::memory_order_seq_cst);
+		if ((epoch & 1u) != 0) return;
+		operations_inflight.fetch_add(1, std::memory_order_seq_cst);
+		if (topology_epoch.load(std::memory_order_seq_cst) != epoch) {
+		  operations_inflight.fetch_sub(1, std::memory_order_seq_cst);
+		  return;
+		}
+
+		release_seq.store(1, std::memory_order_release);
+		std::this_thread::yield();
+		payload_tail.store(1, std::memory_order_release);
+		metadata_cleared.store(1, std::memory_order_release);
+		release_cleanup_seq.store(1, std::memory_order_release);
+		operations_inflight.fetch_sub(1, std::memory_order_seq_cst);
+		return;
+	  }
+
+	  const auto cleanup = release_cleanup_seq.load(std::memory_order_acquire);
+	  if (prod_seq.load(std::memory_order_acquire) != cleanup ||
+		  cons_seq.load(std::memory_order_acquire) != cleanup) {
+		return;
+	  }
+
+	  auto epoch = topology_epoch.load(std::memory_order_seq_cst);
+	  if ((epoch & 1u) != 0) return;
+	  if (!topology_epoch.compare_exchange_strong(epoch, epoch + 1, std::memory_order_seq_cst,
+											 std::memory_order_seq_cst)) {
+		return;
+	  }
+	  if (operations_inflight.load(std::memory_order_seq_cst) == 0) {
+		retune_entered.store(1, std::memory_order_release);
+		if (payload_tail.load(std::memory_order_acquire) != cleanup ||
+			metadata_cleared.load(std::memory_order_acquire) != 1 ||
+			release_seq.load(std::memory_order_acquire) != cleanup) {
+		  bad_state.store(1, std::memory_order_release);
+		}
+	  }
+	  topology_epoch.store(epoch + 2, std::memory_order_seq_cst);
+	}
+
+	void after() {
+	  RL_ASSERT(bad_state.load(std::memory_order_acquire) == 0);
+	  if (retune_entered.load(std::memory_order_acquire) != 0) {
+		RL_ASSERT(release_cleanup_seq.load(std::memory_order_acquire) == 1);
+		RL_ASSERT(payload_tail.load(std::memory_order_acquire) == 1);
+		RL_ASSERT(metadata_cleared.load(std::memory_order_acquire) == 1);
+	  }
+	}
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -856,6 +933,7 @@ int main(int argc, char** argv) {
   ok = ok && RunModel<VarSlotLockFreeCancelRecoveryModel>(cfg);
   ok = ok && RunModel<VarSlotOnlineGrowOverlapModel>(cfg);
 	ok = ok && RunModel<VarSlotReleaseInflightBlocksTopologyChangeModel>(cfg);
+	ok = ok && RunModel<VarSlotReleaseCleanupFrontierRetuneModel>(cfg);
   return ok ? 0 : 1;
 }
 

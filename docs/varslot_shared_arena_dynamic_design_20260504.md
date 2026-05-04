@@ -472,5 +472,5 @@ timeout 30 ./build_tsan/tests/zeroring_tests
 - mixed payload exactly-once 压力测试，检查 payload size 与内容完整性；
 - TSAN 全量 CTest、20x focused fresh-process TSAN，以及包含 topology/release gate 的 strict Relacy model 验证。
 
-后续若继续增强，重点应从“固定 `metadata : payload` 比例调优”转为：更高 fanout / 更大随机 payload / 更长时间的 soak 测试；若还想继续降低同步成本，需要先引入不同于当前双门闩的 handshake（例如显式 release cleanup frontier），否则 topology/release gate 仍应保持 `seq_cst`。
+后续若继续增强，重点应从“固定 `metadata : payload` 比例调优”转为：更高 fanout / 更大随机 payload / 更长时间的 soak 测试；若还想继续降低同步成本，需要先引入不同于当前双门闩的 handshake（例如显式 release cleanup frontier），否则 topology/release gate 仍应保持 `seq_cst`。相关预研见：`docs/release_cleanup_frontier_preresearch_20260505.md`。
 
