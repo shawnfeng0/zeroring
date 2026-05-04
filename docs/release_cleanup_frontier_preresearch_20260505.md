@@ -6,7 +6,7 @@
 
 当前结论：**值得继续，但建议先作为结构性改造方向，而不是直接替换现有实现。**
 
-补充状态（2026-05-05 晚些时候）：最小 Phase A 已落地——实现中已新增 `release_cleanup_seq_`，并将 `EmptyEpoch()` / active payload overlap 的物理安全判定迁到 cleanup frontier；但现有 topology / release guard 仍完整保留，guard 精简尚未开始。
+补充状态（2026-05-05 晚些时候）：最小 Phase A 已落地——实现中已新增 `release_cleanup_seq_`，并将 `EmptyEpoch()` / active payload overlap 的物理安全判定迁到 cleanup frontier。随后完成了一步 Phase B 收敛：`release_operations_inflight_` / `ReleaseOperationGuard` 已移除，当前 topology/release 协议形状收敛为 `OperationGuard + release_cleanup_seq_`。
 
 ---
 
@@ -18,12 +18,11 @@
 - 推进后才做：
   - `payload_tail_` 回收
   - `meta.payload_offset / claim_offset / claim_limit / claimed / turn` 清理
-- 为了避免 `RetuneForEmptyEpoch()` / online metadata grow 与 release cleanup 并发，现状依赖：
+- 为了避免 `RetuneForEmptyEpoch()` / online metadata grow 与 release cleanup 并发，当前实现依赖：
   - `OperationGuard`
-  - `ReleaseOperationGuard`
   - `topology_epoch_`
   - `operations_inflight_`
-  - `release_operations_inflight_`
+  - `release_cleanup_seq_`
 
 这套协议已通过 TSAN / Relacy 验证，但 topology/release admission handshake 经 Relacy 评估后仍需要 `seq_cst`。
 
@@ -38,7 +37,7 @@
 
 因此 empty epoch / topology retune / active payload overlap 等逻辑，不能只看 `release_seq_`。
 
-这也是当前必须额外维护 `release_operations_inflight_` 并在 topology change 前后做全序 gate 的根因之一。
+这也是最初需要额外维护 `release_operations_inflight_` 并在 topology change 前后做全序 gate 的根因之一；在 cleanup frontier 落地后，这层额外计数已可以移除。
 
 ---
 
@@ -129,7 +128,6 @@ release_cleanup_seq_
 
 此阶段先不删除：
 
-- `release_operations_inflight_`
 - `OperationGuard`
 - topology `seq_cst` gate
 
@@ -147,7 +145,6 @@ release_cleanup_seq_
 
 当 `release_cleanup_seq_` 已覆盖所有“物理 cleanup 完成”语义后，再重新回答：
 
-- `release_operations_inflight_` 是否仍必要？
 - topology gate 是否还能收窄？
 - 哪些位置的 `seq_cst` 可以安全缩减？
 
@@ -220,4 +217,4 @@ release_cleanup_seq_
 1. 先引入 `release_cleanup_seq_`；
 2. 保持现有 guard 不动；
 3. 用模型和测试把 frontier 语义站稳；
-4. 再评估能否删减 `release_operations_inflight_` 或局部收窄 topology gate。
+4. 再评估能否局部收窄 topology gate。

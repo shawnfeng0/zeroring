@@ -177,8 +177,7 @@ class VarSlotMq {
 
   bool EmptyEpoch() const {
     const auto released = release_cleanup_seq_.load(std::memory_order_acquire);
-    return release_operations_inflight_.load(std::memory_order_acquire) == 0 &&
-           prod_seq_.load(std::memory_order_acquire) == released &&
+    return prod_seq_.load(std::memory_order_acquire) == released &&
            cons_seq_.load(std::memory_order_acquire) == released;
   }
 
@@ -272,14 +271,6 @@ class VarSlotMq {
     operations_inflight_.fetch_sub(1, std::memory_order_seq_cst);
   }
 
-  void EnterReleaseOperation() {
-    release_operations_inflight_.fetch_add(1, std::memory_order_seq_cst);
-  }
-
-  void LeaveReleaseOperation() {
-    release_operations_inflight_.fetch_sub(1, std::memory_order_seq_cst);
-  }
-
   class OperationGuard {
    public:
     explicit OperationGuard(VarSlotMq *ring) : ring_(ring), active_(ring != nullptr && ring->TryEnterOperation()) {}
@@ -315,51 +306,7 @@ class VarSlotMq {
     bool active_{false};
   };
 
-  class ReleaseOperationGuard {
-   public:
-    explicit ReleaseOperationGuard(VarSlotMq *ring) : ring_(ring) {
-      if (ring_ != nullptr) {
-        ring_->EnterReleaseOperation();
-        active_ = true;
-      }
-    }
-    ReleaseOperationGuard(const ReleaseOperationGuard &) = delete;
-    ReleaseOperationGuard &operator=(const ReleaseOperationGuard &) = delete;
-    ReleaseOperationGuard(ReleaseOperationGuard &&other) noexcept : ring_(other.ring_), active_(other.active_) {
-      other.ring_ = nullptr;
-      other.active_ = false;
-    }
-    ReleaseOperationGuard &operator=(ReleaseOperationGuard &&other) noexcept {
-      if (this != &other) {
-        Reset();
-        ring_ = other.ring_;
-        active_ = other.active_;
-        other.ring_ = nullptr;
-        other.active_ = false;
-      }
-      return *this;
-    }
-    ~ReleaseOperationGuard() { Reset(); }
-
-    explicit operator bool() const noexcept { return active_; }
-
-    void Reset() {
-      if (active_) {
-        ring_->LeaveReleaseOperation();
-        active_ = false;
-      }
-    }
-
-   private:
-    VarSlotMq *ring_{nullptr};
-    bool active_{false};
-  };
-
   bool TryBeginTopologyChange(uint32_t &epoch) {
-    if (release_operations_inflight_.load(std::memory_order_seq_cst) != 0) {
-      return false;
-    }
-
     epoch = topology_epoch_.load(std::memory_order_seq_cst);
     if ((epoch & 1u) != 0) {
       return false;
@@ -367,8 +314,7 @@ class VarSlotMq {
     if (!topology_epoch_.compare_exchange_strong(epoch, epoch + 1, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
       return false;
     }
-    if (operations_inflight_.load(std::memory_order_seq_cst) == 0 &&
-        release_operations_inflight_.load(std::memory_order_seq_cst) == 0) {
+    if (operations_inflight_.load(std::memory_order_seq_cst) == 0) {
       return true;
     }
     topology_epoch_.store(epoch + 2, std::memory_order_seq_cst);
@@ -545,7 +491,6 @@ class VarSlotMq {
   std::atomic<uint32_t> virtual_meta_capacity_{1};
   std::atomic<uint32_t> topology_epoch_{0};
   std::atomic<uint32_t> operations_inflight_{0};
-  std::atomic<uint32_t> release_operations_inflight_{0};
   size_t constructed_meta_capacity_{0};
 
   const bool enable_wrap_{true};
@@ -921,7 +866,6 @@ class VarSlotConsumerV2 {
         continue;
       }
 
-      typename VarSlotMq<T>::ReleaseOperationGuard release_operation(ring_.get());
       for (size_t i = 0; i < packet.count_; ++i) {
         const uint32_t sequence = packet.sequence_ + static_cast<uint32_t>(i);
         auto &meta = ring_->meta_at(sequence);
@@ -935,7 +879,6 @@ class VarSlotConsumerV2 {
       }
 
       const bool advanced = AdvanceRelease(ring_.get());
-      release_operation.Reset();
       operation.Reset();
       if (advanced && ring_->enable_notify_) {
         ring_->cons_notifier_.notify_all();

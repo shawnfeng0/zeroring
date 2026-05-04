@@ -302,10 +302,10 @@ sizeof(RecordHeader) + payload_size + alignment/padding
 - 如果新的 metadata frontier 会覆盖 active payload span，则 reserve 失败，等待 release 或下一 empty epoch retune。
 - 每条 descriptor 记录 payload claim 的物理起点与 claim 当时的 payload frontier，因此 wrapped record 的高地址 tail gap 也会被视为 active claimed span，不能被 online metadata grow 覆盖。
 - producer / consumer 热路径不再依赖 `reserve_mutex_ / metadata_mutex_ / release_mutex_` 或 `CpuRelax` 自旋退避；普通 `Reserve()/Read()/Release()` 以单次 CAS 尝试推进，失败快速返回给上层重试/等待策略。
-- empty-epoch retune 与 online metadata grow 使用原子 topology epoch + in-flight operation 计数做低频协调；`Release()` 现在同时受 topology operation guard 与 release in-flight guard 约束，避免 topology change 在 odd epoch 后又被后到的 release 触碰 metadata。
+- empty-epoch retune 与 online metadata grow 使用原子 topology epoch + in-flight operation 计数做低频协调；在引入 `release_cleanup_seq_` 后，`Release()` 继续受 topology `OperationGuard` 约束，但额外的 release in-flight 计数已收掉，topology admission 仅依赖 operation gate 与 cleanup frontier。
 - 对 topology/release handshake 做过 acquire/release / acq_rel 局部降级评估，但 Relacy 能构造 producer claim window 与 release admission 被 topology 漏看的反例；当前实现因此保留 `seq_cst` 顺序作为正确性边界。
 - 非绑定的 fast-path 过滤（例如 `EmptyEpoch()` 对 empty state 的预检查）仍可使用 acquire 读取；真正决定 topology admission 的握手仍集中在 `TryBeginTopologyChange()` 与 `Release()` 的 guard 上。
-- `release_cleanup_seq_` 的 Phase A 已实现：`AdvanceRelease()` 在 metadata/payload cleanup 可见后推进 cleanup frontier，`EmptyEpoch()` 与 active payload overlap 扫描已切换到 cleanup frontier，但现有 topology/release guard 仍保留，尚未进入 guard 精简阶段。
+- `release_cleanup_seq_` 的 Phase A/Phase B 收敛已实现：`AdvanceRelease()` 在 metadata/payload cleanup 可见后推进 cleanup frontier，`EmptyEpoch()` 与 active payload overlap 扫描已切换到 cleanup frontier；同时 `release_operations_inflight_` / `ReleaseOperationGuard` 已移除，topology gate 只保留 `OperationGuard` 这一层。
 - notifier wait predicate 必须保持 side-effect-free：不能在 `LiteNotifier::wait_for()` predicate 内调用 `Reserve()/Read()/ReadOne()`，因为这些函数会 claim descriptor；之前的 MPMC liveness 卡死就是 predicate 内 `Read()` 成功 claim 后被外层循环覆盖，导致 packet 永远不 release。
 - payload admission 会先做 side-effect-free preflight，再 claim descriptor；普通容量失败不发布 tombstone，只有极少数 descriptor 已 claim 后的 payload-head CAS 竞争失败才发布 empty descriptor 以保持 FIFO 可推进。
 

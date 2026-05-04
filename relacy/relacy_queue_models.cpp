@@ -749,17 +749,15 @@ struct VarSlotOnlineGrowOverlapModel : rl::test_suite<VarSlotOnlineGrowOverlapMo
   }
 };
 
-struct VarSlotReleaseInflightBlocksTopologyChangeModel : rl::test_suite<VarSlotReleaseInflightBlocksTopologyChangeModel, 2> {
+struct VarSlotReleaseOperationBlocksTopologyChangeModel : rl::test_suite<VarSlotReleaseOperationBlocksTopologyChangeModel, 2> {
 	std::atomic<uint32_t> topology_epoch;
 	std::atomic<uint32_t> operations_inflight;
-	std::atomic<uint32_t> release_operations_inflight;
 	std::atomic<uint32_t> release_active;
 	std::atomic<uint32_t> bad_overlap;
 
 	void before() {
 	  topology_epoch.store(0, std::memory_order_relaxed);
 	  operations_inflight.store(0, std::memory_order_relaxed);
-	  release_operations_inflight.store(0, std::memory_order_relaxed);
 	  release_active.store(0, std::memory_order_relaxed);
 	  bad_overlap.store(0, std::memory_order_relaxed);
 	}
@@ -773,16 +771,10 @@ struct VarSlotReleaseInflightBlocksTopologyChangeModel : rl::test_suite<VarSlotR
 		  operations_inflight.fetch_sub(1, std::memory_order_seq_cst);
 		  return;
 		}
-		release_operations_inflight.fetch_add(1, std::memory_order_seq_cst);
 		release_active.store(1, std::memory_order_release);
 		std::this_thread::yield();
 		release_active.store(0, std::memory_order_release);
-		release_operations_inflight.fetch_sub(1, std::memory_order_seq_cst);
 		operations_inflight.fetch_sub(1, std::memory_order_seq_cst);
-		return;
-	  }
-
-	  if (release_operations_inflight.load(std::memory_order_seq_cst) != 0) {
 		return;
 	  }
 
@@ -792,8 +784,7 @@ struct VarSlotReleaseInflightBlocksTopologyChangeModel : rl::test_suite<VarSlotR
 											 std::memory_order_seq_cst)) {
 		return;
 	  }
-	  if (operations_inflight.load(std::memory_order_seq_cst) == 0 &&
-		  release_operations_inflight.load(std::memory_order_seq_cst) == 0) {
+	  if (operations_inflight.load(std::memory_order_seq_cst) == 0) {
 		if (release_active.load(std::memory_order_acquire) != 0) {
 		  bad_overlap.store(1, std::memory_order_release);
 		}
@@ -1000,7 +991,7 @@ int main(int argc, char** argv) {
   ok = ok && RunModel<VarSlotLockFreeHolBlockingModel>(cfg);
   ok = ok && RunModel<VarSlotLockFreeCancelRecoveryModel>(cfg);
   ok = ok && RunModel<VarSlotOnlineGrowOverlapModel>(cfg);
-	ok = ok && RunModel<VarSlotReleaseInflightBlocksTopologyChangeModel>(cfg);
+	ok = ok && RunModel<VarSlotReleaseOperationBlocksTopologyChangeModel>(cfg);
 	ok = ok && RunModel<VarSlotReleaseCleanupFrontierRetuneModel>(cfg);
 	ok = ok && RunModel<VarSlotCleanupFrontierContiguousModel>(cfg);
   return ok ? 0 : 1;
