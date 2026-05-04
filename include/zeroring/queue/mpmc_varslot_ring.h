@@ -177,7 +177,7 @@ class VarSlotMq {
 
   bool EmptyEpoch() const {
     const auto released = release_seq_.load(std::memory_order_acquire);
-    return release_operations_inflight_.load(std::memory_order_seq_cst) == 0 &&
+    return release_operations_inflight_.load(std::memory_order_acquire) == 0 &&
            prod_seq_.load(std::memory_order_acquire) == released &&
            cons_seq_.load(std::memory_order_acquire) == released;
   }
