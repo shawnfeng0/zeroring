@@ -866,7 +866,6 @@ class VarSlotConsumerV2 {
     }
   }
 
- private:
   VarSlotDataPacketV2<T> ReadOne() {
     for (;;) {
       auto sequence = ring_->cons_seq_.load(std::memory_order_acquire);
