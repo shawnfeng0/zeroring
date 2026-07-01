@@ -243,3 +243,20 @@ http-client.private.env.json
 build_tsan/
 build_*_verify/
 bench/results/
+
+# Local debugging support and temp scripts
+/attach_gdb.py
+/attach_lldb.sh
+/debug_hang.py
+/debug_lldb.py
+/debug_print
+/debug_print.cpp
+/dldtool_log.txt
+/lldb_out.txt
+/patch.py
+/refactor.py
+/refactor_out.h
+/run_lldb.sh
+/test_debug.cpp
+/tmp_*
+
