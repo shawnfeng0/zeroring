@@ -243,4 +243,77 @@ TEST(MpmcVarSlotRingV2Test, metadata_window_grows_from_tail_under_pressure) {
   consumer.Release(batch);
 }
 
+TEST(MpmcVarSlotRingV2Test, mpmc_2x2_reserve8_internal_retry_pressure) {
+  const auto queue = VarSlotMq::Create(4096, false, true);
+
+  constexpr uint32_t kProducers = 2;
+  constexpr uint32_t kConsumers = 2;
+  constexpr uint32_t kMessagesPerProducer = 256;
+  constexpr uint32_t kTotal = kProducers * kMessagesPerProducer;
+  constexpr size_t kReserveSize = 8;
+
+  std::atomic<uint32_t> produced{0};
+  std::atomic<uint32_t> consumed{0};
+  std::atomic<uint32_t> bad{0};
+
+  std::vector<std::thread> producers;
+  std::vector<std::thread> consumers;
+
+  for (uint32_t c = 0; c < kConsumers; ++c) {
+    consumers.emplace_back([&] {
+      VarSlotMq::Consumer consumer(queue);
+      while (consumed.load(std::memory_order_acquire) < kTotal) {
+        auto batch = consumer.ReadOrWait(std::chrono::milliseconds(200), [&] {
+          return produced.load(std::memory_order_acquire) == kTotal;
+        });
+        if (!batch) {
+          continue;
+        }
+
+        uint32_t local = 0;
+        while (auto packet = batch.next()) {
+          ASSERT_EQ(packet.size, kReserveSize);
+          ++local;
+        }
+        consumed.fetch_add(local, std::memory_order_relaxed);
+        consumer.Release(batch);
+      }
+    });
+  }
+
+  for (uint32_t p = 0; p < kProducers; ++p) {
+    producers.emplace_back([&, p] {
+      VarSlotMq::Producer producer(queue);
+      for (uint32_t i = 0; i < kMessagesPerProducer; ++i) {
+        const uint32_t id = p * kMessagesPerProducer + i;
+        auto reservation = producer.ReserveOrWait(kReserveSize);
+        if (!reservation) {
+          bad.fetch_add(1, std::memory_order_relaxed);
+          queue->Notify();
+          return;
+        }
+
+        for (size_t j = 0; j < kReserveSize; ++j) {
+          reservation.data[j] = id + static_cast<uint32_t>(j);
+        }
+        producer.Commit(reservation, kReserveSize);
+        produced.fetch_add(1, std::memory_order_release);
+      }
+      producer.Flush();
+    });
+  }
+
+  for (auto &t : producers) {
+    t.join();
+  }
+  queue->Notify();
+  for (auto &t : consumers) {
+    t.join();
+  }
+
+  ASSERT_EQ(bad.load(std::memory_order_relaxed), 0u);
+  ASSERT_EQ(produced.load(std::memory_order_relaxed), kTotal);
+  ASSERT_EQ(consumed.load(std::memory_order_relaxed), kTotal);
+}
+
 

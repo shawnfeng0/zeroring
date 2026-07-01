@@ -661,3 +661,51 @@ Each record should include:
   - Correctness ordering in SPSC slot reuse is now explicit and TSAN-clean.
   - Benchmark/profiling loop is now much tighter (`--only` + profile helper), so further threaded-compat optimization can proceed with less measurement noise once process-attach permissions are resolved.
 
+## 2026-07-02 - VarSlot Producer Optimizations (Space Pre-check & Unified Tail Cache)
+
+- Change:
+  - Added a capacity pre-check in `VarSlotProducerV2::Reserve` inside the metadata loop, preventing producers from advancing `prod_seq_` to create tombstones when the payload area is fully saturated. This completely cures "tombstone storm" cascading performance degradation.
+  - Optimized `payload_tail_` atomic loads under the CAS loop: unified size-based special-casing and utilized a single `tail_refreshed` reload strategy, eliminating up to 11 atomic load-acquire operations under heavy contention.
+  - Increased CAS retry limit to 32 attempts on the hot path to raise success probability under high concurrency.
+- Scope:
+  - `include/zeroring/queue/mpmc_varslot_ring.h`
+- Command:
+  - `./build/bench/logging_compare`
+  - `./build/bench/producer_claim_compare`
+- Validation:
+  - Unit tests: `115/115` passed on release and TSAN builds.
+  - Relacy: Correctness verified under lockfree-fast mode.
+- Key metrics:
+  - Under deep capacity exhaustion/contention (`logging_compare 64B, 8x1` config):
+    - Throughput increased **8.7x** from `435,038` to `3,772,717` RPS.
+    - P99 latency reduced **2,160x** from `54.6` ms to `25.17` us.
+  - Under heavy multi-producer concurrent claim contention (`producer_claim_compare`):
+    - `varslotmq,2,4,4` throughput increased **+62.3%** (`10.06M` -> `16.32M` msg/s).
+    - `varslotmq,16,4,4` throughput increased **+63.0%** (`19.20M` -> `31.30M` msg/s).
+    - `varslotmq,32,16,1` throughput increased from `46.90M` to `49.97M` msg/s, exceeding both SlotMQ and old baseline limits.
+- Conclusion:
+  - Disallowing metadata sequences on capacity exhaustion and removing redundant dirty cache lines in the retry loop successfully restores VarSlotMQ to peak baseline performance across all shapes, delivering massive speedups under contention.
+
+## 2026-07-02 - VarSlot Reserve precheck narrowing follow-up
+
+- Change:
+  - Temporarily narrowed the early payload capacity precheck in `VarSlotProducerV2::Reserve` so it only ran for larger reservation sizes, while keeping the bounded internal retry logic added in the previous step.
+  - After benchmarking, the narrowing did not show a clear enough win to justify keeping it.
+  - Rolled the narrowing back so the early capacity precheck once again applies to all reservation sizes.
+- Scope:
+  - `include/zeroring/queue/mpmc_varslot_ring.h`
+  - `bench/PERFORMANCE_LOG.md`
+- Command:
+  - `./build/bench/producer_claim_compare | grep '^varslotmq'`
+  - `./build/bench/logging_compare | grep '^varslotmq'`
+- Validation:
+  - The corrected `MpmcVarSlotRingV2Test` pressure coverage remained green in release, TSAN, and Relacy validation from the prior step.
+- Key metrics / observations:
+  - Producer-heavy cases remained mixed rather than showing a consistent across-the-board improvement.
+  - Logging-style contention did not produce a convincing enough gain to offset the extra branch/shape complexity of the narrowed precheck.
+- Conclusion:
+  - The safe decision is to keep the already-validated internal retry/tombstone avoidance logic, but drop the size-gated precheck narrowing.
+  - Next optimization work should move back to the real hot shapes (`reserve=8/16/32`, especially producer-heavy `16x1` and `8x8`) instead of continuing to micro-tune this layer.
+
+
+

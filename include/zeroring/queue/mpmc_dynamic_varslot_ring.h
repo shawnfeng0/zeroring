@@ -18,6 +18,8 @@
 namespace zeroring {
 namespace mpmc {
 namespace varslot_v2_detail {
+#ifndef ZERORING_VARSLOT_V2_CONSTANTS_DEFINED
+#define ZERORING_VARSLOT_V2_CONSTANTS_DEFINED
 inline constexpr size_t kMaxConsumerClaimBatchDescriptors = 32;
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -26,6 +28,7 @@ inline constexpr size_t kCacheLineSize = 128;
 inline constexpr size_t kCacheLineSize = std::hardware_destructive_interference_size;
 #else
 inline constexpr size_t kCacheLineSize = 64;
+#endif
 #endif
 
 }  // namespace varslot_v2_detail
@@ -838,22 +841,28 @@ class DynamicVarSlotConsumerV2 {
       return DynamicVarSlotDataPacketV2<T>{ring_.get()};
     }
 
-    uint32_t sequence = ring_->cons_seq_.load(std::memory_order_acquire);
-    const uint32_t produced = ring_->prod_seq_.load(std::memory_order_acquire);
-    if (sequence >= produced) {
-      return DynamicVarSlotDataPacketV2<T>{ring_.get()};
-    }
+    while (true) {
+      uint32_t sequence = ring_->cons_seq_.load(std::memory_order_acquire);
+      const uint32_t produced = ring_->prod_seq_.load(std::memory_order_acquire);
+      if (sequence >= produced) {
+        return DynamicVarSlotDataPacketV2<T>{ring_.get()};
+      }
 
-    auto &meta = ring_->meta_at(sequence);
-    if (meta.turn.load(std::memory_order_acquire) != DynamicVarSlotMq<T>::PublishedTurn(sequence, ring_->virtual_meta_capacity_.load(std::memory_order_acquire))) {
-      return DynamicVarSlotDataPacketV2<T>{ring_.get()};
-    }
+      auto &meta = ring_->meta_at(sequence);
+      if (meta.turn.load(std::memory_order_acquire) != DynamicVarSlotMq<T>::PublishedTurn(sequence, ring_->virtual_meta_capacity_.load(std::memory_order_acquire))) {
+        return DynamicVarSlotDataPacketV2<T>{ring_.get()};
+      }
 
-    uint32_t expected = sequence;
-    if (ring_->cons_seq_.compare_exchange_strong(expected, sequence + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-      return DynamicVarSlotDataPacketV2<T>{ring_.get(), sequence, 1};
+      uint32_t expected = sequence;
+      if (ring_->cons_seq_.compare_exchange_strong(expected, sequence + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (meta.size == 0) {
+          meta.claimed.fetch_or(DynamicVarSlotMq<T>::kReleasedFlag, std::memory_order_release);
+          AdvanceRelease(ring_.get());
+          continue;
+        }
+        return DynamicVarSlotDataPacketV2<T>{ring_.get(), sequence, 1};
+      }
     }
-    return DynamicVarSlotDataPacketV2<T>{ring_.get()};
   }
 
   void Release(const DynamicVarSlotDataPacketV2<T> &packet) const {
