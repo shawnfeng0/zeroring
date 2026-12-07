@@ -1,0 +1,1085 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>zeroring v0.1 无锁并发图形交互实验室</title>
+  <style>
+    :root, [data-theme="dark"] {
+      --background: #0b1020;
+      --card: #131b2e;
+      --border: #273552;
+      --foreground: #e6edf7;
+      --muted-foreground: #93a4c3;
+      --primary: #3b82f6;
+      --primary-foreground: #ffffff;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --error: #ef4444;
+    }
+    [data-theme="light"] {
+      --background: #f4f7fb;
+      --card: #ffffff;
+      --border: #cbd5e1;
+      --foreground: #0f172a;
+      --muted-foreground: #5b6b86;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --success: #059669;
+      --warning: #d97706;
+      --error: #dc2626;
+    }
+    * { box-sizing: border-box; user-select: none; }
+    body {
+      margin: 0;
+      padding: 16px 20px;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 13.5px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 1260px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 13px 16px; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+    .btn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .hidden { display: none !important; }
+    canvas { display: block; width: 100%; touch-action: none; }
+    button {
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 8px;
+      padding: 6px 11px;
+      border: 1px solid var(--border);
+      background: var(--background);
+      color: var(--foreground);
+      transition: all 0.15s ease;
+    }
+    button:hover { opacity: 0.88; }
+    .tab-active { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+    .tab-idle { background: var(--background); color: var(--foreground); border-color: var(--border); }
+    .pill-bad { background: var(--error); border-color: var(--error); color: #fff; }
+    .pill-good { background: var(--success); border-color: var(--success); color: #fff; }
+    .pill-warn { background: var(--warning); border-color: var(--warning); color: #000; }
+    .seg-toggle { display: inline-flex; padding: 2px; border-radius: 9px; border: 1px solid var(--border); background: var(--background); gap: 3px; }
+    .cards-5 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+
+    <!-- Header -->
+    <header class="card row-between">
+      <div class="btn-row">
+        <span class="mono" style="padding:2px 8px; border-radius:6px; background:var(--primary); color:#fff; font-weight:700; font-size:12px;">zeroring v0.1</span>
+        <strong style="font-size:17px;">无锁并发图形交互实验室</strong>
+        <span style="color:var(--muted-foreground); font-size:12px;">少看字 · 直接拖拽时序条 &amp; 播放硬件动画（单文件离线可分享）</span>
+      </div>
+      <div class="btn-row">
+        <button id="nav-elect" onclick="switchView('elect')"></button>
+        <button id="nav-wrap" onclick="switchView('wrap')"></button>
+        <button id="nav-xray" onclick="switchView('xray')"></button>
+        <button id="nav-pool" onclick="switchView('pool')"></button>
+        <button onclick="toggleTheme()">🌗 主题</button>
+      </div>
+    </header>
+
+    <!-- VIEW 1: 4-THREAD ELECTION -->
+    <section id="view-elect" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="card row-between">
+        <div class="btn-row">
+          <span style="font-size:12px; font-weight:700; color:var(--muted-foreground);">一键排布：</span>
+          <button onclick="setElectPreset('stagger')">① 错峰：补缺口者收尾</button>
+          <button onclick="setElectPreset('chain')">② 连环插单：C2 留堂扫 3 趟</button>
+          <button onclick="setElectPreset('handoff')">③ 门缝交接：C2 下班 C4 接任</button>
+          <button onclick="setElectPreset('pileup')">④ 4 线程同时扎堆</button>
+        </div>
+        <div class="btn-row">
+          <div class="seg-toggle">
+            <button id="elect-mode-bad" onclick="setElectMode('bad')">❌ 单布尔锁 busy</button>
+            <button id="elect-mode-good" onclick="setElectMode('good')">✅ 票据计数 reclaim_tickets_</button>
+          </div>
+          <button id="elect-play-btn" class="tab-active" onclick="toggleElectPlay()">▶ 播放动画</button>
+        </div>
+      </div>
+
+      <div class="card"><canvas id="elect-stage-canvas" height="225"></canvas></div>
+
+      <div class="card" style="display:flex; flex-direction:column; gap:8px;">
+        <div class="row-between" style="font-size:12px;">
+          <strong>🖐️ 鼠标左右拖动任意消费者的释放时刻菱形滑块（C1 ~ C4），或拖动顶部时间指针</strong>
+          <span id="elect-verdict" class="mono" style="padding:3px 9px; border-radius:6px; border:1px solid var(--border); background:var(--background); font-weight:700;"></span>
+        </div>
+        <canvas id="elect-gantt-canvas" height="265"></canvas>
+      </div>
+    </section>
+
+    <!-- VIEW 2: CONTINUOUS MULTI-LAP SPINNER -->
+    <section id="view-wrap" class="hidden" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="card row-between">
+        <div class="btn-row">
+          <button id="wrap-run-btn" class="tab-active" onclick="toggleWrapSim()">⏸ 暂停旋转</button>
+          <button id="wrap-freeze-btn" onclick="toggleFreezeC1()" style="border:2px solid var(--warning);">⏸ 点此挂起慢消费者 C1（让 P1+C2 先跑两圈！）</button>
+          <button onclick="resetWrapSim()">↺ 重置</button>
+        </div>
+        <div class="seg-toggle">
+          <button id="wrap-mode-bad" onclick="setWrapMode('bad')">❌ 传统全局 prod_last_</button>
+          <button id="wrap-mode-good" onclick="setWrapMode('good')">✅ zeroring 内联 SKIP</button>
+        </div>
+      </div>
+      <div class="card"><canvas id="wrap-canvas" height="390"></canvas></div>
+    </section>
+
+    <!-- VIEW 3: XRAY & HAZARD SHIELD -->
+    <section id="view-xray" class="hidden" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="card row-between">
+        <div class="btn-row" style="gap:14px;">
+          <button id="xray-shield-btn" onclick="toggleXrayShield()"></button>
+          <label style="display:flex; align-items:center; gap:8px; font-size:12px; font-weight:700;">
+            <span>拖动推进第 2 圈大帧写入进度：</span>
+            <input id="xray-slider" type="range" min="0" max="100" value="65" oninput="drawXray()" style="width:180px; accent-color:var(--primary);" />
+          </label>
+        </div>
+        <button id="xray-c1-btn" onclick="toggleXrayC1()"></button>
+      </div>
+      <div class="card"><canvas id="xray-canvas" height="360"></canvas></div>
+    </section>
+
+    <!-- VIEW 4: ZERO-COPY POOL & ARCH -->
+    <section id="view-pool" class="hidden" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="card row-between">
+        <div class="btn-row">
+          <button class="tab-active" onclick="poolPublishFrame()">📸 发布新 64KB 图像帧 (DropOldest)</button>
+          <button id="pool-pin-btn" onclick="poolToggleSlowReader()"></button>
+          <button onclick="poolReset()">↺ 重置</button>
+        </div>
+        <span style="font-size:12px; color:var(--muted-foreground);">狂点“发布新图像帧”，观察写者空闲栈如何物理绕开慢读者钉住的块！</span>
+      </div>
+      <div class="card"><canvas id="pool-canvas" height="300"></canvas></div>
+
+      <div class="cards-5">
+        <div class="card"><div class="mono" style="font-weight:700; color:var(--primary);">SpscRing&lt;T&gt;</div><div style="font-weight:700; margin:3px 0;">单写单读 · 0 CAS</div><div style="color:var(--muted-foreground);">ISR 中断 → 线程，变长/对象零锁直传</div></div>
+        <div class="card"><div class="mono" style="font-weight:700; color:var(--primary);">MpscRing / Sharded</div><div style="font-weight:700; margin:3px 0;">多写单读日志</div><div style="color:var(--muted-foreground);">4B 内联头省内存 / 分片 0-CAS 极致吞吐</div></div>
+        <div class="card"><div class="mono" style="font-weight:700; color:var(--primary);">PubSubRing&lt;T&gt;</div><div style="font-weight:700; margin:3px 0;">单写多读广播</div><div style="color:var(--muted-foreground);">Seqlock 覆盖旧包 · 0-RMW 无限读者</div></div>
+        <div class="card"><div class="mono" style="font-weight:700; color:var(--primary);">MpmcRing&lt;T&gt;</div><div style="font-weight:700; margin:3px 0;">多写多读 &amp; Kafka 广播</div><div style="color:var(--muted-foreground);">4 态内联头 + 消费组/广播 + WaitAll/DropOldest</div></div>
+        <div class="card"><div class="mono" style="font-weight:700; color:var(--primary);">ChunkPool / Latest</div><div style="font-weight:700; margin:3px 0;">大块零拷贝共享</div><div style="color:var(--muted-foreground);">引用计数自动绕开在读块 · 0 字节拷贝</div></div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    function toggleTheme() {
+      const r = document.documentElement;
+      r.setAttribute('data-theme', r.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+      renderActiveView();
+    }
+
+    function palette() {
+      const s = getComputedStyle(document.documentElement);
+      return {
+        bg: s.getPropertyValue('--background').trim(),
+        card: s.getPropertyValue('--card').trim(),
+        border: s.getPropertyValue('--border').trim(),
+        fg: s.getPropertyValue('--foreground').trim(),
+        muted: s.getPropertyValue('--muted-foreground').trim(),
+        primary: s.getPropertyValue('--primary').trim(),
+        success: s.getPropertyValue('--success').trim(),
+        warning: s.getPropertyValue('--warning').trim(),
+        error: s.getPropertyValue('--error').trim(),
+        purple: '#a855f7'
+      };
+    }
+
+    function setupHiDPI(canvas, logicalHeight) {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(320, rect.width || 800);
+      const h = logicalHeight;
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { ctx, w, h };
+    }
+
+    function roundRect(ctx, x, y, w, h, r) {
+      const rr = Math.min(r, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + rr, y);
+      ctx.arcTo(x + w, y, x + w, y + h, rr);
+      ctx.arcTo(x + w, y + h, x, y + h, rr);
+      ctx.arcTo(x, y + h, x, y, rr);
+      ctx.arcTo(x, y, x + w, y, rr);
+      ctx.closePath();
+    }
+
+    let curView = 'elect';
+    function switchView(v) {
+      curView = v;
+      if (v !== 'elect') stopElectPlay();
+      const labels = {
+        elect: '👑 4 线程竞争谁收尾（可拖拽时序）',
+        wrap: '🔄 连续跨圈动态旋转环',
+        xray: '🛡️ 变长跨圈字节透视仪',
+        pool: '🚀 大块零拷贝池动画'
+      };
+      ['elect', 'wrap', 'xray', 'pool'].forEach(id => {
+        document.getElementById('view-' + id).classList.toggle('hidden', id !== v);
+        const btn = document.getElementById('nav-' + id);
+        btn.textContent = labels[id];
+        btn.className = id === v ? 'tab-active' : 'tab-idle';
+      });
+      renderActiveView();
+    }
+
+    function renderActiveView() {
+      if (curView === 'elect') drawElectAll();
+      if (curView === 'wrap') drawWrap();
+      if (curView === 'xray') drawXray();
+      if (curView === 'pool') drawPool();
+    }
+
+    // VIEW 1
+    const THREAD_COLORS = ['#3b82f6', '#f59e0b', '#a855f7', '#ec4899'];
+    const THREAD_NAMES = ['C1 [0..32)', 'C2 [32..64)', 'C3 [64..96)', 'C4 [96..128)'];
+    const PASS_DUR = 16;
+
+    let electMode = 'good';
+    let releaseTimes = [33, 22, 8, 45];
+    let playTime = 52;
+    let electPlaying = false;
+    let electRAF = null;
+    let draggingThread = -1;
+    let draggingScrubber = false;
+
+    function setElectMode(m) {
+      electMode = m;
+      document.getElementById('elect-mode-bad').className = m === 'bad' ? 'pill-bad' : '';
+      document.getElementById('elect-mode-good').className = m === 'good' ? 'pill-good' : '';
+      drawElectAll();
+    }
+
+    function setElectPreset(name) {
+      stopElectPlay();
+      if (name === 'stagger') releaseTimes = [72, 50, 10, 30];
+      else if (name === 'chain') releaseTimes = [33, 24, 6, 46];
+      else if (name === 'handoff') releaseTimes = [14, 8, 12, 44];
+      else if (name === 'pileup') releaseTimes = [31, 24, 33, 35];
+      playTime = 0;
+      toggleElectPlay();
+    }
+
+    function toggleElectPlay() {
+      if (electPlaying) { stopElectPlay(); return; }
+      if (playTime >= 98) playTime = 0;
+      electPlaying = true;
+      document.getElementById('elect-play-btn').textContent = '⏸ 暂停';
+      let last = performance.now();
+      function tick(now) {
+        if (!electPlaying) return;
+        const dt = (now - last) / 1000;
+        last = now;
+        playTime += dt * 22;
+        if (playTime >= 100) {
+          playTime = 100;
+          drawElectAll();
+          stopElectPlay();
+          return;
+        }
+        drawElectAll();
+        electRAF = requestAnimationFrame(tick);
+      }
+      electRAF = requestAnimationFrame(tick);
+    }
+
+    function stopElectPlay() {
+      electPlaying = false;
+      if (electRAF) cancelAnimationFrame(electRAF);
+      electRAF = null;
+      const btn = document.getElementById('elect-play-btn');
+      if (btn) btn.textContent = '▶ 播放动画';
+    }
+
+    function simulateElection() {
+      const order = [0, 1, 2, 3].map(id => ({ id, t: releaseTimes[id] }))
+        .sort((a, b) => a.t - b.t || a.id - b.id);
+      const passes = [];
+      const delegations = [];
+      const zeroedAt = [Infinity, Infinity, Infinity, Infinity];
+      let relPos = 0;
+
+      if (electMode === 'good') {
+        let i = 0;
+        while (i < order.length) {
+          const first = order[i];
+          const leader = first.id;
+          let passStart = first.t;
+          let ticketsInPass = 1;
+          let passIdx = 1;
+          i++;
+          while (true) {
+            const scanPoint = passStart + PASS_DUR * 0.45;
+            const passEnd = passStart + PASS_DUR;
+            const sweptFrom = relPos;
+            while (relPos < 4 && releaseTimes[relPos] <= scanPoint) {
+              zeroedAt[relPos] = scanPoint + (relPos - sweptFrom + 1) * 1.8;
+              relPos++;
+            }
+            const sweptTo = relPos;
+            let newArrivals = 0;
+            while (i < order.length && order[i].t <= passEnd) {
+              newArrivals++;
+              delegations.push({ fromId: order[i].id, t: order[i].t, toLeader: leader, passEnd, ticketNum: ticketsInPass + newArrivals });
+              i++;
+            }
+            passes.push({ leader, passIdx, start: passStart, scanPoint, end: passEnd, sweptFrom, sweptTo, ticketsInPass, remAfter: newArrivals });
+            if (newArrivals > 0) { ticketsInPass = newArrivals; passStart = passEnd; passIdx++; } else break;
+          }
+        }
+      } else {
+        let i = 0;
+        while (i < order.length) {
+          const first = order[i];
+          const leader = first.id;
+          const passStart = first.t;
+          const scanPoint = passStart + PASS_DUR * 0.35;
+          const passEnd = passStart + PASS_DUR;
+          i++;
+          const sweptFrom = relPos;
+          while (relPos < 4 && releaseTimes[relPos] <= scanPoint) {
+            zeroedAt[relPos] = scanPoint + (relPos - sweptFrom + 1) * 1.8;
+            relPos++;
+          }
+          const sweptTo = relPos;
+          let dropped = 0;
+          while (i < order.length && order[i].t <= passEnd) {
+            dropped++;
+            delegations.push({ fromId: order[i].id, t: order[i].t, toLeader: leader, passEnd, droppedBug: order[i].t > scanPoint });
+            i++;
+          }
+          passes.push({ leader, passIdx: 1, start: passStart, scanPoint, end: passEnd, sweptFrom, sweptTo, ticketsInPass: 1, remAfter: 0, hadDropBug: dropped > 0 && relPos < 4 });
+        }
+      }
+      const deadlocked = relPos < 4;
+      const finalCleaner = passes.slice().reverse().find(p => p.sweptTo === 4)?.leader ?? null;
+      return { passes, delegations, zeroedAt, finalRelPos: relPos, deadlocked, finalCleaner };
+    }
+
+    function drawElectStage(sim) {
+      const canvas = document.getElementById('elect-stage-canvas');
+      const { ctx, w, h } = setupHiDPI(canvas, 225);
+      const pal = palette();
+      ctx.clearRect(0, 0, w, h);
+
+      const t = playTime;
+      const activePass = sim.passes.find(p => t >= p.start && t <= p.end) || null;
+      let liveTickets = 0, activeTicketOwners = [];
+      if (activePass) {
+        liveTickets = activePass.ticketsInPass;
+        activeTicketOwners.push({ id: activePass.leader });
+        sim.delegations.forEach(d => {
+          if (d.toLeader === activePass.leader && d.passEnd === activePass.end && t >= d.t && electMode === 'good') {
+            liveTickets++;
+            activeTicketOwners.push({ id: d.fromId });
+          }
+        });
+      }
+
+      const leftW = w * 0.56;
+      ctx.fillStyle = pal.muted;
+      ctx.font = 'bold 12px sans-serif';
+      ctx.fillText('物理环形内存区 [0 .. 128B)   (观察谁的扫帚 🧹 把内存真正清零)', 12, 20);
+
+      const padX = 14, gap = 8;
+      const slotW = (leftW - padX * 2 - gap * 3) / 4;
+      const slotY = 42, slotH = 92;
+
+      let liveRelBlocks = 0;
+      for (let k = 0; k < 4; k++) if (t >= sim.zeroedAt[k]) liveRelBlocks = k + 1;
+
+      for (let k = 0; k < 4; k++) {
+        const x = padX + k * (slotW + gap);
+        const isZeroed = t >= sim.zeroedAt[k];
+        const isReleased = !isZeroed && t >= releaseTimes[k];
+
+        let fill = pal.primary + '28', stroke = THREAD_COLORS[k], stateText = 'COMMITTED', subText = `C${k + 1} 消费中`;
+        if (isReleased) { fill = pal.success + '33'; stroke = pal.success; stateText = 'RELEASED'; subText = `C${k + 1} 已归还帧头`; }
+        else if (isZeroed) { fill = pal.muted + '18'; stroke = pal.border; stateText = 'FREE (0x00)'; subText = '✅ 已清零可复用'; }
+        if (electMode === 'bad' && sim.deadlocked && t > 55 && isReleased) {
+          fill = pal.error + '38'; stroke = pal.error; stateText = '💥 孤儿内存!'; subText = '永远无人清零!';
+        }
+
+        roundRect(ctx, x, slotY, slotW, slotH, 10);
+        ctx.fillStyle = fill; ctx.fill();
+        ctx.lineWidth = 2; ctx.strokeStyle = stroke; ctx.stroke();
+
+        roundRect(ctx, x + 8, slotY + 8, 36, 18, 5);
+        ctx.fillStyle = THREAD_COLORS[k]; ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 11px monospace';
+        ctx.fillText(`C${k + 1}`, x + 18, slotY + 21);
+
+        ctx.fillStyle = pal.muted; ctx.font = '10.5px monospace';
+        ctx.fillText(`[${k * 32}..${(k + 1) * 32})`, x + 50, slotY + 21);
+        ctx.fillStyle = pal.fg; ctx.font = 'bold 12px monospace';
+        ctx.fillText(stateText, x + 8, slotY + 52);
+        ctx.fillStyle = pal.muted; ctx.font = '11px sans-serif';
+        ctx.fillText(subText, x + 8, slotY + 74);
+      }
+
+      let broomBlock = liveRelBlocks;
+      if (activePass && t >= activePass.scanPoint && activePass.sweptTo > activePass.sweptFrom) {
+        const prog = Math.min(1, (t - activePass.scanPoint) / (activePass.end - activePass.scanPoint));
+        broomBlock = activePass.sweptFrom + (activePass.sweptTo - activePass.sweptFrom) * prog;
+      }
+      const broomX = padX + Math.min(4, broomBlock) * (slotW + gap) - (broomBlock > 0 ? gap / 2 : 0);
+
+      roundRect(ctx, padX, slotY + slotH + 18, leftW - padX * 2, 8, 4);
+      ctx.fillStyle = pal.border; ctx.fill();
+      if (broomX > padX) {
+        roundRect(ctx, padX, slotY + slotH + 18, Math.min(leftW - padX * 2, broomX - padX), 8, 4);
+        ctx.fillStyle = pal.success; ctx.fill();
+      }
+      ctx.beginPath();
+      ctx.arc(Math.min(leftW - padX, Math.max(padX, broomX)), slotY + slotH + 22, 9, 0, Math.PI * 2);
+      ctx.fillStyle = activePass ? THREAD_COLORS[activePass.leader] : pal.success;
+      ctx.fill();
+      ctx.fillStyle = pal.fg; ctx.font = 'bold 11.5px monospace';
+      ctx.fillText(`🧹 release_pos_ = ${Math.round(broomBlock * 32)}B`, padX, slotY + slotH + 48);
+      if (activePass) {
+        ctx.fillStyle = THREAD_COLORS[activePass.leader]; ctx.font = 'bold 12px sans-serif';
+        ctx.fillText(`👑 当前掌帚清零人: C${activePass.leader + 1} (第 ${activePass.passIdx} 趟)`, padX + 185, slotY + slotH + 48);
+      }
+
+      const roomX = leftW + 14, roomW = w - roomX - 12, roomY = 14, roomH = h - 26;
+      roundRect(ctx, roomX, roomY, roomW, roomH, 12);
+      ctx.fillStyle = pal.bg; ctx.fill();
+      ctx.lineWidth = 1.5; ctx.strokeStyle = activePass ? THREAD_COLORS[activePass.leader] : pal.border; ctx.stroke();
+
+      ctx.fillStyle = pal.fg; ctx.font = 'bold 12.5px sans-serif';
+      ctx.fillText(electMode === 'good' ? '🏛️ 收尾值日室 (reclaim_tickets_ 票箱)' : '🏛️ 收尾值日室 (单布尔锁 busy)', roomX + 12, roomY + 22);
+
+      const throneX = roomX + 12, throneY = roomY + 34, throneW = roomW * 0.44, throneH = 88;
+      roundRect(ctx, throneX, throneY, throneW, throneH, 9);
+      ctx.fillStyle = activePass ? THREAD_COLORS[activePass.leader] + '24' : pal.card; ctx.fill();
+      ctx.strokeStyle = activePass ? THREAD_COLORS[activePass.leader] : pal.border; ctx.stroke();
+      ctx.fillStyle = pal.muted; ctx.font = '11px sans-serif';
+      ctx.fillText('当前值日生 (0→1 当选)', throneX + 10, throneY + 18);
+      if (activePass) {
+        ctx.fillStyle = THREAD_COLORS[activePass.leader]; ctx.font = 'bold 20px monospace';
+        ctx.fillText(`👑 C${activePass.leader + 1}`, throneX + 10, throneY + 50);
+        ctx.fillStyle = pal.fg; ctx.font = '11px sans-serif';
+        ctx.fillText(t < activePass.scanPoint ? '正在扫描帧头...' : '核销本趟票据出门中...', throneX + 10, throneY + 74);
+      } else {
+        ctx.fillStyle = pal.muted; ctx.font = 'bold 14px sans-serif';
+        ctx.fillText('空置 (无人值日)', throneX + 10, throneY + 52);
+        ctx.font = '11px sans-serif';
+        ctx.fillText('下个到达者将 0→1 当选', throneX + 10, throneY + 74);
+      }
+
+      const boxX = throneX + throneW + 10, boxY = throneY, boxW = roomW - throneW - 34, boxH = 88;
+      roundRect(ctx, boxX, boxY, boxW, boxH, 9);
+      ctx.fillStyle = pal.card; ctx.fill(); ctx.strokeStyle = pal.border; ctx.stroke();
+      ctx.fillStyle = pal.muted; ctx.font = '11px monospace';
+      ctx.fillText(electMode === 'good' ? `tickets = ${liveTickets}` : `busy = ${activePass ? 'true' : 'false'}`, boxX + 10, boxY + 18);
+
+      if (electMode === 'good') {
+        activeTicketOwners.forEach((tk, idx) => {
+          const tx = boxX + 10 + (idx % 2) * ((boxW - 24) / 2 + 4);
+          const ty = boxY + 26 + Math.floor(idx / 2) * 26;
+          roundRect(ctx, tx, ty, (boxW - 26) / 2, 21, 5);
+          ctx.fillStyle = THREAD_COLORS[tk.id]; ctx.fill();
+          ctx.fillStyle = '#fff'; ctx.font = 'bold 10.5px monospace';
+          ctx.fillText(`🎟️C${tk.id + 1}`, tx + 6, ty + 14.5);
+        });
+        if (!activeTicketOwners.length) {
+          ctx.fillStyle = pal.muted; ctx.font = '11px sans-serif';
+          ctx.fillText('票箱为 0', boxX + 10, boxY + 52);
+        }
+      } else {
+        ctx.fillStyle = activePass ? pal.warning : pal.muted; ctx.font = 'bold 12px sans-serif';
+        ctx.fillText(activePass ? '门已反锁！来者全退' : '未加锁', boxX + 10, boxY + 52);
+      }
+
+      sim.delegations.forEach(d => {
+        const age = t - d.t;
+        if (age >= 0 && age <= 5.0) {
+          const u = age / 5.0;
+          const startX = padX + d.fromId * (slotW + gap) + slotW / 2, startY = slotY + 20;
+          const endX = boxX + boxW / 2, endY = boxY + 45;
+          const px = startX + (endX - startX) * u;
+          const py = startY + (endY - startY) * u - Math.sin(u * Math.PI) * 32;
+          ctx.beginPath(); ctx.arc(px, py, 11, 0, Math.PI * 2);
+          ctx.fillStyle = THREAD_COLORS[d.fromId]; ctx.fill();
+          ctx.fillStyle = '#fff'; ctx.font = 'bold 10px monospace';
+          ctx.fillText(electMode === 'good' ? '+1' : '退!', px - 7, py + 3.5);
+        }
+      });
+
+      const ruleY = throneY + throneH + 24;
+      ctx.font = '11.5px sans-serif';
+      if (electMode === 'good') {
+        ctx.fillStyle = pal.fg;
+        ctx.fillText('⚡ 选举规则：票箱=0 时到达 → 0→1 戴皇冠进屋打扫；', roomX + 12, ruleY);
+        ctx.fillText('⚡ 票箱>0 时到达 → 投 +1 票 0ms 秒退，在岗值日生留堂扫到底！', roomX + 12, ruleY + 20);
+      } else {
+        ctx.fillStyle = pal.error;
+        ctx.fillText('💥 缺陷：C2 已扫过队头准备出门时，后来者见 busy=true 全退，无人补扫！', roomX + 12, ruleY + 10);
+      }
+    }
+
+    function ganttCoords(w) {
+      const leftLabelW = 112, rightPad = 24, topAxisH = 32, rowH = 52;
+      return {
+        leftLabelW, trackW: w - leftLabelW - rightPad, topAxisH, rowH,
+        tToX(t) { return leftLabelW + (Math.max(0, Math.min(100, t)) / 100) * (w - leftLabelW - rightPad); },
+        xToT(x) { return Math.max(4, Math.min(82, ((x - leftLabelW) / (w - leftLabelW - rightPad)) * 100)); }
+      };
+    }
+
+    function drawElectGantt(sim) {
+      const canvas = document.getElementById('elect-gantt-canvas');
+      const { ctx, w, h } = setupHiDPI(canvas, 265);
+      const pal = palette();
+      ctx.clearRect(0, 0, w, h);
+      const g = ganttCoords(w);
+
+      const verdictEl = document.getElementById('elect-verdict');
+      if (sim.deadlocked) {
+        verdictEl.textContent = `💥 发生死锁！仅清零至 ${sim.finalRelPos * 32}B，剩余内存永久孤儿化`;
+        verdictEl.style.borderColor = pal.error; verdictEl.style.color = pal.error;
+      } else {
+        const leaderPasses = sim.passes.filter(p => p.leader === sim.finalCleaner).length;
+        verdictEl.textContent = `✅ 最终收尾负责人：C${sim.finalCleaner + 1}（共连扫 ${leaderPasses} 趟，清零全部 128B）`;
+        verdictEl.style.borderColor = pal.success; verdictEl.style.color = pal.success;
+      }
+
+      ctx.strokeStyle = pal.border;
+      for (let tick = 0; tick <= 100; tick += 10) {
+        const x = g.tToX(tick);
+        ctx.beginPath(); ctx.moveTo(x, g.topAxisH - 6); ctx.lineTo(x, h - 10);
+        ctx.globalAlpha = tick % 20 === 0 ? 0.35 : 0.15; ctx.stroke(); ctx.globalAlpha = 1;
+        if (tick % 20 === 0) { ctx.fillStyle = pal.muted; ctx.font = '10.5px monospace'; ctx.fillText(`t=${tick}`, x - 12, 18); }
+      }
+
+      for (let r = 0; r < 4; r++) {
+        const cy = g.topAxisH + r * g.rowH + g.rowH / 2;
+        ctx.strokeStyle = pal.border; ctx.globalAlpha = 0.35;
+        ctx.beginPath(); ctx.moveTo(8, cy + g.rowH / 2); ctx.lineTo(w - 8, cy + g.rowH / 2); ctx.stroke(); ctx.globalAlpha = 1;
+
+        ctx.fillStyle = THREAD_COLORS[r]; ctx.font = 'bold 12px monospace';
+        ctx.fillText(THREAD_NAMES[r], 8, cy + 4);
+
+        const rx = g.tToX(releaseTimes[r]);
+        roundRect(ctx, g.leftLabelW, cy - 8, Math.max(4, rx - g.leftLabelW), 16, 4);
+        ctx.fillStyle = THREAD_COLORS[r] + '26'; ctx.fill();
+        ctx.strokeStyle = THREAD_COLORS[r] + '88'; ctx.stroke();
+
+        sim.passes.filter(p => p.leader === r).forEach(p => {
+          const sx = g.tToX(p.start), ex = g.tToX(p.end);
+          roundRect(ctx, sx, cy - 15, ex - sx, 30, 6);
+          ctx.fillStyle = p.hadDropBug ? pal.error + '44' : THREAD_COLORS[r] + '55'; ctx.fill();
+          ctx.lineWidth = 2; ctx.strokeStyle = p.hadDropBug ? pal.error : THREAD_COLORS[r]; ctx.stroke(); ctx.lineWidth = 1;
+
+          ctx.fillStyle = pal.fg; ctx.font = 'bold 10.5px sans-serif';
+          ctx.fillText(p.sweptTo > p.sweptFrom ? `👑第${p.passIdx}趟 清零[${p.sweptFrom * 32}..${p.sweptTo * 32})` : `👑第${p.passIdx}趟 见缺口`, sx + 5, cy + 3.5);
+          if (p.remAfter > 0) {
+            ctx.fillStyle = pal.warning; ctx.font = 'bold 10px sans-serif';
+            ctx.fillText(`余${p.remAfter}票→续扫`, ex - 54, cy - 18);
+          } else {
+            ctx.fillStyle = p.sweptTo === 4 ? pal.success : pal.muted; ctx.font = 'bold 10px sans-serif';
+            ctx.fillText(p.sweptTo === 4 ? '✅收尾归0' : '1→0卸任', ex + 3, cy + 4);
+          }
+        });
+
+        const del = sim.delegations.find(d => d.fromId === r);
+        if (del) {
+          ctx.fillStyle = del.droppedBug ? pal.error : pal.success; ctx.font = 'bold 10.5px sans-serif';
+          ctx.fillText(electMode === 'good' ? `⚡投#${del.ticketNum}票秒退!` : (del.droppedBug ? '💥见busy误退!' : '见busy返回'), rx + 12, cy + 4);
+        }
+
+        ctx.save(); ctx.translate(rx, cy); ctx.rotate(Math.PI / 4);
+        ctx.fillStyle = THREAD_COLORS[r]; ctx.fillRect(-7, -7, 14, 14);
+        ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(-7, -7, 14, 14);
+        ctx.restore();
+      }
+
+      sim.delegations.forEach(d => {
+        const x1 = g.tToX(d.t), y1 = g.topAxisH + d.fromId * g.rowH + g.rowH / 2;
+        const x2 = g.tToX(Math.min(d.passEnd - 1, d.t + 3)), y2 = g.topAxisH + d.toLeader * g.rowH + g.rowH / 2;
+        ctx.save();
+        ctx.strokeStyle = d.droppedBug ? pal.error : THREAD_COLORS[d.fromId];
+        ctx.lineWidth = 1.8; ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.quadraticCurveTo((x1 + x2) / 2 + 12, (y1 + y2) / 2, x2, y2); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath(); ctx.arc(x2, y2, 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = d.droppedBug ? pal.error : THREAD_COLORS[d.fromId]; ctx.fill();
+        ctx.restore();
+      });
+
+      const px = g.tToX(playTime);
+      ctx.strokeStyle = pal.primary; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(px, 6); ctx.lineTo(px, h - 6); ctx.stroke();
+      roundRect(ctx, px - 24, 3, 48, 18, 5); ctx.fillStyle = pal.primary; ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 10px monospace'; ctx.fillText(`t=${Math.round(playTime)}`, px - 15, 15);
+    }
+
+    function drawElectAll() {
+      const sim = simulateElection();
+      drawElectStage(sim);
+      drawElectGantt(sim);
+    }
+
+    (function bindGanttEvents() {
+      const canvas = document.getElementById('elect-gantt-canvas');
+      canvas.addEventListener('pointerdown', e => {
+        const rect = canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left, y = e.clientY - rect.top;
+        const g = ganttCoords(rect.width);
+        if (y < g.topAxisH) {
+          stopElectPlay(); draggingScrubber = true;
+          playTime = Math.max(0, Math.min(100, ((x - g.leftLabelW) / g.trackW) * 100));
+          canvas.setPointerCapture(e.pointerId); drawElectAll(); return;
+        }
+        const row = Math.floor((y - g.topAxisH) / g.rowH);
+        if (row >= 0 && row < 4) {
+          stopElectPlay(); draggingThread = row;
+          releaseTimes[row] = Math.round(g.xToT(x));
+          playTime = Math.max(playTime, releaseTimes[row] + PASS_DUR + 4);
+          canvas.setPointerCapture(e.pointerId); drawElectAll();
+        }
+      });
+      canvas.addEventListener('pointermove', e => {
+        const rect = canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left, y = e.clientY - rect.top;
+        const g = ganttCoords(rect.width);
+        if (draggingScrubber) { playTime = Math.max(0, Math.min(100, ((x - g.leftLabelW) / g.trackW) * 100)); drawElectAll(); return; }
+        if (draggingThread >= 0) { releaseTimes[draggingThread] = Math.round(g.xToT(x)); drawElectAll(); return; }
+        const row = Math.floor((y - g.topAxisH) / g.rowH);
+        canvas.style.cursor = (y < g.topAxisH || (row >= 0 && row < 4 && Math.abs(x - g.tToX(releaseTimes[row])) < 18)) ? 'ew-resize' : 'pointer';
+      });
+      const stopDrag = () => { draggingThread = -1; draggingScrubber = false; };
+      canvas.addEventListener('pointerup', stopDrag);
+      canvas.addEventListener('pointercancel', stopDrag);
+    })();
+
+    // VIEW 2: CONTINUOUS MULTI-LAP SPINNER
+    let wrapMode = 'bad', wrapRunning = true, wrapState = null;
+
+    function resetWrapSim() {
+      wrapState = { wp: 80, cp: 40, c1LocalHead: 40, c1Frozen: false, c1Livelocked: false, c1YieldSpins: 0, prodLast: 128, skipZones: [] };
+      updateFreezeBtn(); drawWrap();
+    }
+
+    function setWrapMode(m) {
+      wrapMode = m;
+      if (wrapState && m === 'good') wrapState.c1Livelocked = false;
+      document.getElementById('wrap-mode-bad').className = m === 'bad' ? 'pill-bad' : '';
+      document.getElementById('wrap-mode-good').className = m === 'good' ? 'pill-good' : '';
+      drawWrap();
+    }
+
+    function toggleWrapSim() {
+      wrapRunning = !wrapRunning;
+      document.getElementById('wrap-run-btn').textContent = wrapRunning ? '⏸ 暂停旋转' : '▶ 继续旋转';
+    }
+
+    function toggleFreezeC1() {
+      if (!wrapState) resetWrapSim();
+      wrapState.c1Frozen = !wrapState.c1Frozen;
+      if (wrapState.c1Frozen) {
+        wrapState.c1LocalHead = Math.floor(wrapState.cp);
+        wrapState.c1Livelocked = false;
+      } else if (wrapMode === 'bad' && (wrapState.prodLast - wrapState.c1LocalHead) > 128) {
+        wrapState.c1Livelocked = true;
+      } else {
+        wrapState.c1LocalHead = Math.floor(wrapState.cp);
+        wrapState.c1Livelocked = false;
+      }
+      updateFreezeBtn(); drawWrap();
+    }
+
+    function updateFreezeBtn() {
+      const btn = document.getElementById('wrap-freeze-btn');
+      if (!btn || !wrapState) return;
+      if (wrapState.c1Frozen) {
+        const diff = Math.round(wrapState.prodLast - wrapState.c1LocalHead);
+        btn.textContent = `🔥 点此唤醒 C1！（当前 prod_last - C1旧游标 = ${diff}B ${diff > 128 ? '> 128B 将触发活锁!' : ''}）`;
+        btn.className = 'pill-warn';
+      } else {
+        btn.textContent = '⏸ 点此挂起慢消费者 C1（让 P1+C2 先跑两圈！）';
+        btn.className = '';
+      }
+    }
+
+    function stepWrapPhysics(dt) {
+      if (!wrapState || !wrapRunning) return;
+      const prevWp = wrapState.wp;
+      wrapState.wp += 58 * dt;
+      wrapState.cp = wrapState.wp - 44;
+      const prevLap = Math.floor(prevWp / 128), curLap = Math.floor(wrapState.wp / 128);
+      if (curLap > prevLap) {
+        wrapState.prodLast = curLap * 128 - 16;
+        if (wrapState.c1Frozen) updateFreezeBtn();
+      }
+      if (!wrapState.c1Frozen) {
+        if (wrapMode === 'bad' && (wrapState.prodLast - wrapState.c1LocalHead) > 128) {
+          wrapState.c1Livelocked = true;
+          wrapState.c1YieldSpins += Math.round(dt * 1200);
+        } else {
+          wrapState.c1Livelocked = false;
+          wrapState.c1LocalHead = wrapState.cp;
+        }
+      }
+    }
+
+    function drawWrap() {
+      if (!wrapState) resetWrapSim();
+      const canvas = document.getElementById('wrap-canvas');
+      const { ctx, w, h } = setupHiDPI(canvas, 390);
+      const pal = palette();
+      ctx.clearRect(0, 0, w, h);
+
+      const s = wrapState, curLap = Math.floor(s.wp / 128), unconsumed = Math.round(s.wp - s.cp);
+      const cx = Math.min(185, w * 0.27), cy = 195, rIn = 72, rOut = 112;
+
+      ctx.beginPath(); ctx.arc(cx, cy, (rIn + rOut) / 2, 0, Math.PI * 2);
+      ctx.lineWidth = rOut - rIn; ctx.strokeStyle = pal.muted + '22'; ctx.stroke();
+
+      const aStart = ((s.cp % 128) / 128) * Math.PI * 2 - Math.PI / 2;
+      const aEnd = aStart + ((s.wp - s.cp) / 128) * Math.PI * 2;
+      ctx.beginPath(); ctx.arc(cx, cy, (rIn + rOut) / 2, aStart, aEnd);
+      ctx.lineWidth = rOut - rIn - 4; ctx.strokeStyle = pal.primary + 'aa'; ctx.stroke();
+
+      ctx.beginPath(); ctx.arc(cx, cy, (rIn + rOut) / 2, (112 / 128) * Math.PI * 2 - Math.PI / 2, Math.PI * 2 - Math.PI / 2);
+      ctx.lineWidth = rOut - rIn - 4; ctx.strokeStyle = pal.purple + '88'; ctx.stroke();
+
+      ctx.fillStyle = pal.fg; ctx.font = 'bold 20px monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`Lap ${curLap}`, cx, cy - 6);
+      ctx.fillStyle = pal.success; ctx.font = 'bold 11.5px monospace';
+      ctx.fillText(`未消费 ${unconsumed}B ≤ 128B`, cx, cy + 14);
+      ctx.fillStyle = pal.muted; ctx.font = '10.5px sans-serif';
+      ctx.fillText('(同一时刻绝不超 1 圈)', cx, cy + 31);
+      ctx.textAlign = 'left';
+
+      const drawOrbiter = (pos, radius, color, label) => {
+        const ang = ((pos % 128) / 128) * Math.PI * 2 - Math.PI / 2;
+        const ox = cx + Math.cos(ang) * radius, oy = cy + Math.sin(ang) * radius;
+        ctx.beginPath(); ctx.arc(ox, oy, 13, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 10px monospace'; ctx.textAlign = 'center';
+        ctx.fillText(label, ox, oy + 3.5); ctx.textAlign = 'left';
+      };
+      drawOrbiter(s.wp, rOut + 18, pal.primary, 'P1');
+      drawOrbiter(s.cp, rIn - 18, pal.success, 'C2');
+
+      const c1Ang = ((s.c1LocalHead % 128) / 128) * Math.PI * 2 - Math.PI / 2;
+      const jitter = s.c1Livelocked ? Math.sin(performance.now() / 35) * 6 : 0;
+      const c1x = cx + Math.cos(c1Ang) * (rOut + 22) + jitter, c1y = cy + Math.sin(c1Ang) * (rOut + 22);
+      ctx.beginPath(); ctx.arc(c1x, c1y, 16, 0, Math.PI * 2);
+      ctx.fillStyle = s.c1Livelocked ? pal.error : (s.c1Frozen ? pal.warning : '#06b6d4'); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 10.5px monospace'; ctx.textAlign = 'center';
+      ctx.fillText(s.c1Livelocked ? '💥C1' : (s.c1Frozen ? '⏸C1' : 'C1'), c1x, c1y + 4); ctx.textAlign = 'left';
+
+      const rx = cx + rOut + 52, rw = w - rx - 16;
+      ctx.fillStyle = pal.fg; ctx.font = 'bold 13px sans-serif';
+      ctx.fillText('多圈展开透视带（看快消费者 C2 + 生产者 P1 如何在 C1 挂起期间连续跨圈）', rx, 28);
+
+      const startLap = Math.max(0, curLap - 3);
+      for (let idx = 0; idx < 4; idx++) {
+        const lapNum = startLap + idx, y = 46 + idx * 52, lapBase = lapNum * 128, lapEnd = lapBase + 128;
+        ctx.fillStyle = pal.muted; ctx.font = 'bold 11.5px monospace';
+        ctx.fillText(`Lap ${lapNum} [${lapBase}..${lapEnd})`, rx, y + 14);
+        const barX = rx + 140, barW = Math.max(120, rw - 144);
+        roundRect(ctx, barX, y, barW, 28, 6); ctx.fillStyle = pal.bg; ctx.fill(); ctx.strokeStyle = pal.border; ctx.stroke();
+
+        const segS = Math.max(lapBase, s.cp), segE = Math.min(lapEnd, s.wp);
+        if (segE > segS) {
+          roundRect(ctx, barX + ((segS - lapBase) / 128) * barW, y + 3, ((segE - segS) / 128) * barW, 22, 4);
+          ctx.fillStyle = pal.primary + '88'; ctx.fill();
+        }
+        if (lapEnd <= s.wp) {
+          const skX = barX + (112 / 128) * barW, skW = (16 / 128) * barW;
+          roundRect(ctx, skX, y + 3, skW, 22, 4);
+          if (wrapMode === 'good') {
+            ctx.fillStyle = pal.purple + '99'; ctx.fill();
+            ctx.fillStyle = '#fff'; ctx.font = 'bold 10px monospace'; ctx.fillText('SKIP', skX + 3, y + 17);
+          } else {
+            const isLatest = Math.abs(s.prodLast - (lapBase + 112)) < 4;
+            ctx.fillStyle = isLatest ? pal.warning : pal.muted + '33'; ctx.fill();
+            ctx.fillStyle = isLatest ? '#000' : pal.muted; ctx.font = 'bold 9.5px monospace';
+            ctx.fillText(isLatest ? 'prod_last' : '已被覆盖!', skX + 2, y + 17);
+          }
+        }
+        if (s.c1LocalHead >= lapBase && s.c1LocalHead < lapEnd) {
+          const c1BarX = barX + ((s.c1LocalHead - lapBase) / 128) * barW;
+          ctx.fillStyle = s.c1Livelocked ? pal.error : pal.warning;
+          ctx.fillRect(c1BarX - 2, y - 4, 4, 36);
+          ctx.font = 'bold 10.5px monospace';
+          ctx.fillText(`C1旧游标=${Math.round(s.c1LocalHead)}`, c1BarX + 5, y + 18);
+        }
+      }
+
+      const diagY = 266;
+      roundRect(ctx, rx, diagY, rw, 108, 10);
+      ctx.fillStyle = s.c1Livelocked ? pal.error + '22' : pal.bg; ctx.fill();
+      ctx.lineWidth = 1.5; ctx.strokeStyle = s.c1Livelocked ? pal.error : pal.border; ctx.stroke();
+
+      ctx.font = 'bold 12.5px monospace';
+      if (wrapMode === 'bad') {
+        const diff = Math.round(s.prodLast - s.c1LocalHead);
+        ctx.fillStyle = diff > 128 ? pal.error : pal.fg;
+        ctx.fillText(`全局游标判定式: prod_last(${Math.round(s.prodLast)}) - C1.cons_head_(${Math.round(s.c1LocalHead)}) = ${diff}B  ${diff > 128 ? '> 128B !!' : '≤ 128B'}`, rx + 14, diagY + 26);
+        ctx.font = '12px sans-serif';
+        if (s.c1Livelocked) {
+          ctx.fillStyle = pal.error;
+          ctx.fillText(`💥 永久活锁已触发！C1 已空转 yield() ${s.c1YieldSpins} 次！因循环内不重读 cons_head_，差值永远 > 128！`, rx + 14, diagY + 54);
+          ctx.fillStyle = pal.fg;
+          ctx.fillText(`👉 点击右上角切换到 “✅ zeroring 内联 SKIP”，看 C1 如何瞬间自愈恢复！`, rx + 14, diagY + 82);
+        } else if (s.c1Frozen) {
+          ctx.fillStyle = pal.warning;
+          ctx.fillText(`⏸ C1 已挂起在 ${Math.round(s.c1LocalHead)}。等环转过 2 圈让差值 > 128B 后，点左上角“唤醒 C1”观看活锁爆发！`, rx + 14, diagY + 56);
+        } else {
+          ctx.fillStyle = pal.muted;
+          ctx.fillText(`👆 点击左上角按钮【挂起慢消费者 C1】，等 P1+C2 跨过两圈后再唤醒它试试！`, rx + 14, diagY + 56);
+        }
+      } else {
+        ctx.fillStyle = pal.success;
+        ctx.fillText(`zeroring 判定式: 无全局 prod_last_！wp(${Math.round(s.wp)}) - cp > 128 时自动重读最新 cons_pos_`, rx + 14, diagY + 26);
+        ctx.fillStyle = pal.fg; ctx.font = '12px sans-serif';
+        ctx.fillText(`✅ 每圈末尾的 SKIP|16 内联在自己的字节里，跨 1000 圈也互不覆盖，唤醒后立即对齐最新游标消费！`, rx + 14, diagY + 56);
+      }
+    }
+
+    (function startWrapLoop() {
+      let last = performance.now();
+      function loop(now) {
+        const dt = Math.min(0.05, (now - last) / 1000);
+        last = now;
+        if (curView === 'wrap') { stepWrapPhysics(dt); drawWrap(); }
+        requestAnimationFrame(loop);
+      }
+      requestAnimationFrame(loop);
+    })();
+
+    // VIEW 3: XRAY
+    let xrayShield = true, xrayC1Paused = true;
+    function toggleXrayShield() { xrayShield = !xrayShield; drawXray(); }
+    function toggleXrayC1() { xrayC1Paused = !xrayC1Paused; drawXray(); }
+
+    function drawXray() {
+      const sBtn = document.getElementById('xray-shield-btn');
+      sBtn.textContent = xrayShield ? '🛡️ ScanSlot Hazard Pin：已开启（物理阻挡跨圈覆盖）' : '⚠️ ScanSlot Hazard Pin：已关闭（允许跨圈直接覆盖）';
+      sBtn.className = xrayShield ? 'pill-good' : 'pill-bad';
+
+      document.getElementById('xray-c1-btn').textContent = xrayC1Paused
+        ? '🔍 C1 状态：正悬停在 @32B 准备读帧头（点击让 C1 读完移开）'
+        : '✅ C1 已移开并摘除 Pin（点击重新让 C1 悬停在 @32B）';
+
+      const rawProg = parseInt(document.getElementById('xray-slider').value, 10);
+      const canvas = document.getElementById('xray-canvas');
+      const { ctx, w, h } = setupHiDPI(canvas, 360);
+      const pal = palette();
+      ctx.clearRect(0, 0, w, h);
+
+      const leftX = 135, trackW = w - leftX - 30;
+      const bToX = b => leftX + (b / 128) * trackW;
+
+      for (let b = 0; b <= 128; b += 16) {
+        const x = bToX(b);
+        ctx.strokeStyle = pal.border; ctx.beginPath(); ctx.moveTo(x, 32); ctx.lineTo(x, 285);
+        ctx.globalAlpha = 0.35; ctx.stroke(); ctx.globalAlpha = 1;
+        ctx.fillStyle = pal.muted; ctx.font = 'bold 11px monospace'; ctx.fillText(`@${b}B`, x - 12, 24);
+      }
+
+      const y0 = 62;
+      ctx.fillStyle = pal.fg; ctx.font = 'bold 12.5px sans-serif'; ctx.fillText('第 0 圈物理身份', 14, y0 + 22);
+      ctx.fillStyle = pal.muted; ctx.font = '11px sans-serif'; ctx.fillText('(两帧 32B 小包)', 14, y0 + 40);
+
+      const drawSeg = (bStart, bEnd, y, color, title) => {
+        const x = bToX(bStart), sw = bToX(bEnd) - x;
+        roundRect(ctx, x + 1, y, Math.max(2, sw - 2), 46, 7);
+        ctx.fillStyle = color + '33'; ctx.fill();
+        ctx.lineWidth = 2; ctx.strokeStyle = color; ctx.stroke(); ctx.lineWidth = 1;
+        if (sw > 36) { ctx.fillStyle = pal.fg; ctx.font = 'bold 11.5px monospace'; ctx.fillText(title, x + 7, y + 27); }
+      };
+
+      drawSeg(0, 8, y0, pal.primary, 'HDR@0');
+      drawSeg(8, 32, y0, pal.muted, '小帧1 负载');
+      drawSeg(32, 40, y0, pal.primary, 'HDR@32');
+      drawSeg(40, 64, y0, pal.muted, '小帧2 负载');
+      drawSeg(64, 128, y0, pal.border, '后半环 [64..128)');
+
+      const x32 = bToX(32);
+      if (xrayC1Paused) {
+        roundRect(ctx, x32 - 4, y0 - 18, bToX(40) - x32 + 8, 82, 8);
+        ctx.strokeStyle = pal.warning; ctx.lineWidth = 2.5; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
+        ctx.fillStyle = pal.warning; ctx.font = 'bold 11.5px sans-serif';
+        ctx.fillText('🔍 C1 停在此处正要原子读 HDR@32', x32 - 30, y0 - 24);
+      }
+
+      const y1 = 175;
+      ctx.fillStyle = pal.fg; ctx.font = 'bold 12.5px sans-serif'; ctx.fillText('第 1 圈新帧写入', 14, y1 + 22);
+      ctx.fillStyle = pal.muted; ctx.font = '11px sans-serif'; ctx.fillText('(80B std::string 大帧)', 14, y1 + 40);
+
+      const blockedByShield = xrayShield && xrayC1Paused;
+      const desiredBytes = Math.round((rawProg / 100) * 80);
+      const actualBytes = blockedByShield ? 0 : desiredBytes;
+
+      if (blockedByShield) {
+        const sx = bToX(0);
+        roundRect(ctx, sx - 6, y0 - 6, 14, 175, 6); ctx.fillStyle = pal.success; ctx.fill();
+        ctx.fillStyle = pal.success; ctx.font = 'bold 12.5px sans-serif';
+        ctx.fillText('🛡️ ScanSlot Pin = (0 | 1u) 物理闸门落下！release_pos_ 钳制在 0，P1 跨圈写入在门外排队', sx + 16, y1 + 28);
+      } else if (actualBytes > 0) {
+        drawSeg(0, Math.min(8, actualBytes), y1, pal.warning, 'HDR@0');
+        if (actualBytes > 8) {
+          const hitRace = xrayC1Paused && actualBytes > 32;
+          drawSeg(8, actualBytes, y1, hitRace ? pal.error : pal.success,
+            hitRace ? '💥 std::string 非原子构造覆盖 @32B !!' : 'std::string 负载写入中...');
+        }
+      }
+
+      const hitCollision = !xrayShield && xrayC1Paused && actualBytes > 32;
+      roundRect(ctx, 14, 265, w - 28, 78, 10);
+      ctx.fillStyle = hitCollision ? pal.error + '26' : (blockedByShield ? pal.success + '1f' : pal.bg); ctx.fill();
+      ctx.strokeStyle = hitCollision ? pal.error : (blockedByShield ? pal.success : pal.border); ctx.lineWidth = 1.5; ctx.stroke();
+
+      ctx.font = 'bold 13px sans-serif';
+      if (hitCollision) {
+        ctx.fillStyle = pal.error;
+        ctx.fillText('💥 C++ Data Race 爆发！地址 @32B 在第 0 圈是 4B 原子帧头，在第 1 圈变成了 std::string 内部非原子字节！', 28, 294);
+        ctx.font = '12px sans-serif'; ctx.fillStyle = pal.fg;
+        ctx.fillText('C1 的 __atomic_load_n(@32) 与 P1 的 placement new std::string(@8..80) 正面相撞！点左上角开启 Hazard Pin 立即拦截！', 28, 320);
+      } else if (blockedByShield) {
+        ctx.fillStyle = pal.success;
+        ctx.fillText('✅ 物理类型稳定保护生效：因为 C1 挂着 Pin(0|1)，收割器不清零 [0..64)，第 1 圈大帧绝不会越过闸门踩坏 @32B！', 28, 294);
+        ctx.font = '12px sans-serif'; ctx.fillStyle = pal.fg;
+        ctx.fillText('👉 点击右上角“让 C1 读完移开”，闸门立即升起，第 1 圈 80B 大帧安全写入！', 28, 320);
+      } else {
+        ctx.fillStyle = pal.fg;
+        ctx.fillText('✅ 安全无冲突：C1 已不在旧圈悬停（或写入尚未到达 @32B），第 1 圈大帧正常构建。', 28, 304);
+      }
+    }
+
+    // VIEW 4: POOL
+    let poolState = null;
+    function poolReset() {
+      poolState = {
+        seq: 1,
+        chunks: [0, 1, 2, 3, 4].map(id => ({ id, ref: 0, frame: null })),
+        freeStack: [4, 3, 2, 1, 0],
+        ringSlots: [],
+        slowPinnedId: null,
+        lastSkippedMsg: '点击左上角“📸 发布新 64KB 图像帧”，再点“钉住慢读者”体验零拷贝自动绕行！'
+      };
+      poolPublishFrame(); poolPublishFrame();
+    }
+
+    function poolPublishFrame() {
+      if (!poolState) poolReset();
+      if (!poolState.freeStack.length) {
+        poolState.lastSkippedMsg = '⚠️ 空闲栈已空（所有块都被钉住）！';
+        drawPool(); return;
+      }
+      const cid = poolState.freeStack.pop();
+      const ch = poolState.chunks[cid];
+      ch.ref = 1; ch.frame = `帧 #${poolState.seq++}`;
+
+      if (poolState.ringSlots.length >= 2) {
+        const evictedId = poolState.ringSlots.shift();
+        const ev = poolState.chunks[evictedId];
+        ev.ref--;
+        if (ev.ref === 0) {
+          ev.frame = null; poolState.freeStack.push(evictedId);
+          poolState.lastSkippedMsg = `✅ 广播环挤出旧块 #${evictedId}（ref 1→0 自动归还空闲栈），新帧写入空闲块 #${cid}！`;
+        } else {
+          poolState.lastSkippedMsg = `🛡️ 广播环虽挤出旧块 #${evictedId}（ref 2→1），因慢读者仍钉着它，#${evictedId} 不回空闲栈！写者自动拿到 #${cid} 零干扰！`;
+        }
+      } else {
+        poolState.lastSkippedMsg = `✅ 从无锁空闲栈弹出 Chunk #${cid} 原地填充 64KB 数据，广播环仅写入 8B Token！`;
+      }
+      poolState.ringSlots.push(cid);
+      drawPool();
+    }
+
+    function poolToggleSlowReader() {
+      if (!poolState) poolReset();
+      if (poolState.slowPinnedId !== null) {
+        const cid = poolState.slowPinnedId; poolState.slowPinnedId = null;
+        const ch = poolState.chunks[cid]; ch.ref--;
+        if (ch.ref === 0) {
+          ch.frame = null; poolState.freeStack.push(cid);
+          poolState.lastSkippedMsg = `🔓 慢读者析构 SharedChunk，Chunk #${cid} 引用计数 1→0 自动回收到空闲栈顶！`;
+        } else {
+          poolState.lastSkippedMsg = `🔓 慢读者释放 Chunk #${cid}（仍在广播环中 ref=1）。`;
+        }
+      } else {
+        if (!poolState.ringSlots.length) return;
+        const target = poolState.ringSlots[0];
+        poolState.slowPinnedId = target;
+        poolState.chunks[target].ref++;
+        poolState.lastSkippedMsg = `🛡️ 慢读者通过 inc_not_zero 钉住 Chunk #${target}（ref=${poolState.chunks[target].ref}）！现在狂点“📸 发布新图像帧”，看写者如何自动绕开 #${target}！`;
+      }
+      drawPool();
+    }
+
+    function drawPool() {
+      if (!poolState) poolReset();
+      document.getElementById('pool-pin-btn').textContent = poolState.slowPinnedId === null
+        ? '🛡️ 让慢读者零拷贝钉住最老一帧 (SharedChunk)'
+        : `🔓 慢读者释放钉住的 Chunk #${poolState.slowPinnedId}`;
+
+      const canvas = document.getElementById('pool-canvas');
+      const { ctx, w, h } = setupHiDPI(canvas, 300);
+      const pal = palette();
+      ctx.clearRect(0, 0, w, h);
+
+      ctx.fillStyle = pal.fg; ctx.font = 'bold 12.5px sans-serif';
+      ctx.fillText('共享内存池 ChunkPool（5 × 64KB 真实图像块 —— 数据原地不动，全程 0 拷贝）', 14, 22);
+
+      const gap = 12, cw = (w - 28 - gap * 4) / 5, cy = 36, chH = 112;
+      poolState.chunks.forEach((c, i) => {
+        const x = 14 + i * (cw + gap);
+        const isPinned = poolState.slowPinnedId === i, inRing = poolState.ringSlots.includes(i);
+        let color = pal.muted, tag = '空闲栈待命';
+        if (isPinned) { color = pal.warning; tag = '🛡️ 慢读者直读中!'; }
+        else if (inRing) { color = pal.primary; tag = '📡 广播环最新帧'; }
+
+        roundRect(ctx, x, cy, cw, chH, 10);
+        ctx.fillStyle = c.ref === 0 ? pal.muted + '15' : color + '2b'; ctx.fill();
+        ctx.lineWidth = isPinned ? 2.5 : 1.5; ctx.strokeStyle = c.ref === 0 ? pal.border : color; ctx.stroke(); ctx.lineWidth = 1;
+
+        ctx.fillStyle = pal.fg; ctx.font = 'bold 13px monospace'; ctx.fillText(`Chunk #${i}`, x + 10, cy + 24);
+        ctx.fillStyle = c.ref > 0 ? color : pal.muted; ctx.font = 'bold 12px monospace'; ctx.fillText(`refcount = ${c.ref}`, x + 10, cy + 48);
+        ctx.fillStyle = pal.fg; ctx.font = 'bold 12px sans-serif'; ctx.fillText(c.frame || '空 (FREE)', x + 10, cy + 73);
+        ctx.fillStyle = pal.muted; ctx.font = '11px sans-serif'; ctx.fillText(tag, x + 10, cy + 96);
+      });
+
+      const by = 170;
+      roundRect(ctx, 14, by, w * 0.46, 74, 10); ctx.fillStyle = pal.bg; ctx.fill(); ctx.strokeStyle = pal.border; ctx.stroke();
+      ctx.fillStyle = pal.fg; ctx.font = 'bold 12px sans-serif';
+      ctx.fillText('📥 写者无锁空闲栈 (仅含 ref==0 的块，栈顶优先弹出)：', 26, by + 24);
+      ctx.fillStyle = pal.success; ctx.font = 'bold 13px monospace';
+      ctx.fillText(poolState.freeStack.length ? '[ ' + poolState.freeStack.slice().reverse().map(x => '#' + x).join(' → ') + ' ]' : '[ 空 ]', 26, by + 52);
+
+      const rx = 14 + w * 0.48;
+      roundRect(ctx, rx, by, w - rx - 14, 74, 10); ctx.fillStyle = pal.bg; ctx.fill(); ctx.strokeStyle = pal.border; ctx.stroke();
+      ctx.fillStyle = pal.fg; ctx.font = 'bold 12px sans-serif';
+      ctx.fillText('📡 8-Byte Token 广播环 (容量=2，满时仅淘汰最老 Token)：', rx + 12, by + 24);
+      ctx.fillStyle = pal.primary; ctx.font = 'bold 13px monospace';
+      ctx.fillText(poolState.ringSlots.map(x => `Token(→Chunk #${x})`).join('  |  '), rx + 12, by + 52);
+
+      ctx.fillStyle = pal.fg; ctx.font = 'bold 12.5px sans-serif';
+      ctx.fillText(poolState.lastSkippedMsg, 14, 276);
+    }
+
+    window.addEventListener('resize', renderActiveView);
+    resetWrapSim(); setWrapMode('bad'); setElectMode('good'); poolReset(); switchView('elect');
+  </script>
+</body>
+</html>
