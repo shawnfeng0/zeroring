@@ -61,6 +61,12 @@ class Waiter {
       notifier.wait_for(timeout, pred);
       return result;
     }
+    if (auto res = try_fn()) {
+      return res;
+    }
+    if (stop_fn()) {
+      return ResultT{};
+    }
     const auto now = MonotonicNow();
     const auto deadline = SafeAddDeadline(now, timeout);
     return wait_impl<true, true, ResultT>(notifier, deadline, static_cast<TryFn&&>(try_fn),

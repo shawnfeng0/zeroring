@@ -1544,3 +1544,61 @@ TEST(LostWakeupAndDeadlockTest, MpmcOutOfOrderCommitCompetingConsumersNoLostWake
     ASSERT_EQ(got_sum.load(std::memory_order_relaxed), static_cast<uint64_t>(round * 4u + 3u));
   }
 }
+
+// Verify CommonOptions::notify_watermark_bytes across SpscRing, MpscRing, and MpmcRing:
+// 1) Over-sized watermark is clamped to capacity/2 and full-ring backpressure always wakes
+//    even an untimed consumer (zero deadlock).
+// 2) Partial tail below watermark is cleanly drained via flush() / read_for() / close().
+TEST(LostWakeupAndDeadlockTest, NotifyWatermarkBatchWakeupAndFullRingNoDeadlock) {
+  auto run_ring = [](auto make_ring) {
+    auto ring = make_ring();
+    using Ring = typename decltype(ring)::element_type;
+    constexpr uint32_t kItems = 256u;
+    std::atomic<uint64_t> rx_count{0u};
+    std::atomic<uint64_t> rx_sum{0u};
+
+    std::thread consumer([&]() {
+      typename Ring::Consumer cons(ring);
+      while (auto b = cons.read()) {
+        b.consume_all([&](const uint32_t& v) {
+          rx_sum.fetch_add(v, std::memory_order_relaxed);
+          rx_count.fetch_add(1u, std::memory_order_release);
+        });
+      }
+    });
+
+    typename Ring::Producer prod(ring);
+    uint64_t expected_sum = 0u;
+    for (uint32_t i = 1u; i <= kItems; ++i) {
+      prod.push(i);
+      expected_sum += i;
+    }
+    ASSERT_TRUE(ring->flush(std::chrono::seconds(2)));
+    ring->close();
+    consumer.join();
+
+    ASSERT_EQ(rx_count.load(std::memory_order_acquire), kItems);
+    ASSERT_EQ(rx_sum.load(std::memory_order_relaxed), expected_sum);
+  };
+
+  run_ring([]() {
+    zeroring::SpscOptions opt{};
+    opt.capacity = 32u;
+    opt.notify_watermark_bytes = 4096u;  // Deliberately > capacity: must clamp + wake on full.
+    return zeroring::SpscRing<uint32_t>::Create(opt);
+  });
+
+  run_ring([]() {
+    zeroring::MpscOptions opt{};
+    opt.capacity_bytes = 256u;
+    opt.notify_watermark_bytes = 4096u;
+    return zeroring::MpscRing<uint32_t>::Create(opt);
+  });
+
+  run_ring([]() {
+    zeroring::MpmcOptions opt{};
+    opt.capacity_bytes = 256u;
+    opt.notify_watermark_bytes = 4096u;
+    return zeroring::MpmcRing<uint32_t>::Create(opt);
+  });
+}

@@ -81,6 +81,9 @@ class SpscRing {
 
       typename detail::SpscCore<T>::ReservePlan plan;
       if (ZERORING_UNLIKELY(!r.core_.plan_reserve(static_cast<uint32_t>(count), cached_out_, plan))) {
+        if (ZERORING_UNLIKELY(r.enable_notify_ && r.notify_watermark_mask_ != 0u)) {
+          r.prod_notifier_.notify_all();
+        }
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_reserve_fail();
         return {};
       }
@@ -176,15 +179,16 @@ class SpscRing {
         const uint32_t need = static_cast<uint32_t>(count);
         typename detail::SpscCore<T>::ReservePlan plan;
         if (ZERORING_UNLIKELY(!r.core_.plan_reserve(need, cached_out_, plan))) {
+          if (ZERORING_UNLIKELY(r.enable_notify_ && r.notify_watermark_mask_ != 0u)) {
+            r.prod_notifier_.notify_all();
+          }
           if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_reserve_fail();
           return false;
         }
 
         detail::CopyConstructRange(r.core_.slot(plan.data_offset), values, count, []() noexcept {});
         r.core_.publish_commit(plan.start_index, need, plan.wrapped);
-        if (ZERORING_UNLIKELY(r.enable_notify_)) {
-          r.prod_notifier_.notify_all();
-        }
+        r.maybe_notify_publish(plan.start_index, plan.start_index + need);
         if (ZERORING_UNLIKELY(r.stats_enabled_)) {
           r.stats_.spsc_on_reserve_ok();
           r.stats_.spsc_on_commit(need);
@@ -205,20 +209,23 @@ class SpscRing {
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_reserve_fail();
         return 0u;
       }
+      const uint32_t start_in = r.core_.load_in_acquire();
       const size_t written = r.core_.try_push_stream(values, count, cached_out_, [&](size_t partial) noexcept {
-        if (ZERORING_UNLIKELY(r.enable_notify_)) r.prod_notifier_.notify_all();
+        const uint32_t cur_in = r.core_.load_in_acquire();
+        r.maybe_notify_publish(cur_in - static_cast<uint32_t>(partial), cur_in);
         if (ZERORING_UNLIKELY(r.stats_enabled_)) {
           r.stats_.spsc_on_reserve_ok();
           r.stats_.spsc_on_commit(partial);
         }
       });
       if (written == 0u) {
+        if (ZERORING_UNLIKELY(r.enable_notify_ && r.notify_watermark_mask_ != 0u)) {
+          r.prod_notifier_.notify_all();
+        }
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_reserve_fail();
         return 0u;
       }
-      if (ZERORING_UNLIKELY(r.enable_notify_)) {
-        r.prod_notifier_.notify_all();
-      }
+      r.maybe_notify_publish(start_in, r.core_.load_in_acquire());
       if (ZERORING_UNLIKELY(r.stats_enabled_)) {
         r.stats_.spsc_on_reserve_ok();
         r.stats_.spsc_on_commit(written);
@@ -286,13 +293,15 @@ class SpscRing {
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_reserve_fail();
         return false;
       }
+      const uint32_t prev_in = r.core_.load_in_acquire();
       if (ZERORING_UNLIKELY(!r.core_.try_push_trivial_one(std::forward<U>(value), cached_out_))) {
+        if (ZERORING_UNLIKELY(r.enable_notify_ && r.notify_watermark_mask_ != 0u)) {
+          r.prod_notifier_.notify_all();
+        }
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_reserve_fail();
         return false;
       }
-      if (ZERORING_UNLIKELY(r.enable_notify_)) {
-        r.prod_notifier_.notify_all();
-      }
+      r.maybe_notify_publish(prev_in, r.core_.load_in_acquire());
       if (ZERORING_UNLIKELY(r.stats_enabled_)) {
         r.stats_.spsc_on_reserve_ok();
         r.stats_.spsc_on_commit(1);
@@ -499,6 +508,7 @@ class SpscRing {
   explicit SpscRing(const SpscOptions& options = SpscOptions{})
       : capacity_(NormalizeCapacity(options.capacity)),
         enable_notify_(options.enable_notify),
+        notify_watermark_mask_(NormalizeWatermarkMask(options.notify_watermark_bytes, capacity_)),
         stats_enabled_(options.telemetry != TelemetryLevel::kOff),
         arena_(options.memory,
                core::CheckedSizeMul(sizeof(T), capacity_, "zeroring::SpscRing backing allocation exceeds size_t"),
@@ -603,8 +613,30 @@ class SpscRing {
                                         "zeroring::SpscRing capacity exceeds 32-bit index space");
   }
 
+  static uint32_t NormalizeWatermarkMask(size_t watermark_bytes, uint32_t cap_elems) noexcept {
+    if (watermark_bytes == 0u) return 0u;
+    const size_t elems = watermark_bytes / sizeof(T);
+    const size_t half = static_cast<size_t>(cap_elems) / 2u;
+    const size_t clamped = (elems == 0u) ? 1u : (elems > half ? half : elems);
+    uint32_t pow2 = 1u;
+    while ((static_cast<size_t>(pow2) << 1u) <= clamped) {
+      pow2 <<= 1u;
+    }
+    return ~(pow2 - 1u);
+  }
+
+  void maybe_notify_publish(uint32_t prev_pos, uint32_t next_pos) noexcept {
+    if (ZERORING_UNLIKELY(enable_notify_)) {
+      if (ZERORING_LIKELY(notify_watermark_mask_ == 0u) ||
+          ((next_pos & notify_watermark_mask_) != (prev_pos & notify_watermark_mask_))) {
+        prod_notifier_.notify_all();
+      }
+    }
+  }
+
   const uint32_t capacity_;
   const bool enable_notify_;
+  const uint32_t notify_watermark_mask_;
   const bool stats_enabled_;
   std::atomic<bool> closed_{false};
   detail::ArenaBuffer arena_;

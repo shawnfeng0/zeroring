@@ -335,9 +335,7 @@ class MpscRing {
           if (ZERORING_UNLIKELY(r.enable_notify_)) r.prod_notifier_.notify_all();
         });
         r.store_header(frame_off, kStateCommitted | elem_count, std::memory_order_release);
-        if (ZERORING_UNLIKELY(r.enable_notify_)) {
-          r.prod_notifier_.notify_all();
-        }
+        r.maybe_notify_publish(frame_pos, frame_pos + fb);
         if (ZERORING_UNLIKELY(r.stats_enabled_)) {
           r.stats_.on_reserve_ok();
           r.stats_.on_commit(elem_count);
@@ -416,27 +414,32 @@ class MpscRing {
               wp = r.write_pos_.load(std::memory_order_relaxed);
               continue;
             }
+            if (ZERORING_UNLIKELY(r.enable_notify_ && r.notify_watermark_mask_ != 0u)) {
+              r.prod_notifier_.notify_all();
+            }
             return false;
           }
-          if (ZERORING_LIKELY(r.write_pos_.compare_exchange_weak(wp, wp + fb, std::memory_order_acq_rel,
+          if (ZERORING_LIKELY(r.write_pos_.compare_exchange_weak(wp, wp + fb, std::memory_order_acquire,
                                                                  std::memory_order_relaxed))) {
             out_pos = wp;
             return true;
           }
           rp_fresh = false;
+          zeroring::CpuRelax();
           continue;
         }
 
         // Wrap path: fb > to_end (offset > 0, to_end < capacity_bytes_).
         const uint32_t total_claim = to_end + fb;
         if (ZERORING_LIKELY(total_claim <= free_bytes)) {
-          if (ZERORING_LIKELY(r.write_pos_.compare_exchange_weak(wp, wp + total_claim, std::memory_order_acq_rel,
+          if (ZERORING_LIKELY(r.write_pos_.compare_exchange_weak(wp, wp + total_claim, std::memory_order_acquire,
                                                                  std::memory_order_relaxed))) {
             r.store_header(offset, kStateSkip | to_end, std::memory_order_release);
             out_pos = wp + to_end;
             return true;
           }
           rp_fresh = false;
+          zeroring::CpuRelax();
           continue;
         }
 
@@ -451,7 +454,7 @@ class MpscRing {
         // Huge frame (> capacity_bytes_ / 2) where fb > offset: geometrically cannot wrap until
         // consumer crosses the buffer boundary. Emit standalone SKIP if [offset, capacity_bytes_) is free.
         if (ZERORING_UNLIKELY(total_claim > r.capacity_bytes_ && to_end <= free_bytes)) {
-          if (r.write_pos_.compare_exchange_weak(wp, wp + to_end, std::memory_order_acq_rel,
+          if (r.write_pos_.compare_exchange_weak(wp, wp + to_end, std::memory_order_acquire,
                                                  std::memory_order_relaxed)) {
             r.store_header(offset, kStateSkip | to_end, std::memory_order_release);
             if (ZERORING_UNLIKELY(r.enable_notify_)) {
@@ -460,9 +463,13 @@ class MpscRing {
             return false;
           }
           rp_fresh = false;
+          zeroring::CpuRelax();
           continue;
         }
 
+        if (ZERORING_UNLIKELY(r.enable_notify_ && r.notify_watermark_mask_ != 0u)) {
+          r.prod_notifier_.notify_all();
+        }
         return false;
       }
     }
@@ -486,9 +493,7 @@ class MpscRing {
 
       *r.payload_at(frame_off) = std::forward<U>(value);
       r.store_header(frame_off, kStateCommitted | 1u, std::memory_order_release);
-      if (ZERORING_UNLIKELY(r.enable_notify_)) {
-        r.prod_notifier_.notify_all();
-      }
+      r.maybe_notify_publish(frame_pos, frame_pos + kOneElemBytes);
       if (ZERORING_UNLIKELY(r.stats_enabled_)) {
         r.stats_.on_reserve_ok();
         r.stats_.on_commit(1);
@@ -766,6 +771,7 @@ class MpscRing {
         mask_(capacity_bytes_ - 1u),
         max_frame_elements_(Geo::ComputeMaxFrameElements(capacity_bytes_)),
         enable_notify_(options.enable_notify),
+        notify_watermark_mask_(NormalizeWatermarkMask(options.notify_watermark_bytes, capacity_bytes_)),
         stats_enabled_(options.telemetry != TelemetryLevel::kOff),
         arena_(options.memory, capacity_bytes_, options.external_buffer, options.external_bytes),
         waiter_(options),
@@ -906,10 +912,31 @@ class MpscRing {
     arena_.zero_wrapped_range(start_pos, len, capacity_bytes_, mask_);
   }
 
+  static uint32_t NormalizeWatermarkMask(size_t watermark_bytes, uint32_t cap_bytes) noexcept {
+    if (watermark_bytes == 0u) return 0u;
+    const size_t half = static_cast<size_t>(cap_bytes) / 2u;
+    const size_t clamped = watermark_bytes > half ? half : watermark_bytes;
+    uint32_t pow2 = 1u;
+    while ((static_cast<size_t>(pow2) << 1u) <= clamped) {
+      pow2 <<= 1u;
+    }
+    return ~(pow2 - 1u);
+  }
+
+  void maybe_notify_publish(uint32_t prev_pos, uint32_t next_pos) noexcept {
+    if (ZERORING_UNLIKELY(enable_notify_)) {
+      if (ZERORING_LIKELY(notify_watermark_mask_ == 0u) ||
+          ((next_pos & notify_watermark_mask_) != (prev_pos & notify_watermark_mask_))) {
+        prod_notifier_.notify_all();
+      }
+    }
+  }
+
   const uint32_t capacity_bytes_;
   const uint32_t mask_;
   const size_t max_frame_elements_;
   const bool enable_notify_;
+  const uint32_t notify_watermark_mask_;
   const bool stats_enabled_;
   std::atomic<bool> closed_{false};
   detail::FrameArena<T> arena_;

@@ -344,7 +344,7 @@ class MpmcRing {
           r.notify_after_publish();
         });
         r.store_header(frame_off, kKindData | elem_count, std::memory_order_release);
-        r.notify_after_publish();
+        r.maybe_notify_after_publish(frame_pos, frame_pos + fb);
         if (ZERORING_UNLIKELY(r.stats_enabled_)) {
           r.stats_.on_reserve_ok();
           r.stats_.on_commit(elem_count);
@@ -419,7 +419,7 @@ class MpmcRing {
 
       *r.payload_at(frame_off) = std::forward<U>(value);
       r.store_header(frame_off, kKindData | 1u, std::memory_order_release);
-      r.notify_after_publish();
+      r.maybe_notify_after_publish(frame_pos, frame_pos + kOneElemBytes);
       if (ZERORING_UNLIKELY(r.stats_enabled_)) {
         r.stats_.on_reserve_ok();
         r.stats_.on_commit(1);
@@ -1506,6 +1506,7 @@ class MpmcRing {
         drop_when_no_readers_(options.drop_when_no_readers),
         allow_dynamic_chunks_(options.external_buffer == nullptr),
         enable_notify_(options.enable_notify),
+        notify_watermark_mask_(NormalizeWatermarkMask(options.notify_watermark_bytes, capacity_bytes_)),
         stats_enabled_(options.telemetry != TelemetryLevel::kOff),
         memory_(options.memory != nullptr ? options.memory : DefaultMemoryResource()),
         arena_(memory_, capacity_bytes_, options.external_buffer, options.external_bytes),
@@ -2213,6 +2214,9 @@ class MpmcRing {
             wp = write_pos_.load(std::memory_order_relaxed);
             continue;
           }
+          if (ZERORING_UNLIKELY(enable_notify_ && notify_watermark_mask_ != 0u)) {
+            prod_notifier_.notify_all();
+          }
           return false;
         }
         if (ZERORING_LIKELY(
@@ -2270,7 +2274,30 @@ class MpmcRing {
         wp = write_pos_.load(std::memory_order_relaxed);
         continue;
       }
+      if (ZERORING_UNLIKELY(enable_notify_ && notify_watermark_mask_ != 0u)) {
+        prod_notifier_.notify_all();
+      }
       return false;
+    }
+  }
+
+  static uint32_t NormalizeWatermarkMask(size_t watermark_bytes, uint32_t cap_bytes) noexcept {
+    if (watermark_bytes == 0u) return 0u;
+    const size_t half = static_cast<size_t>(cap_bytes) / 2u;
+    const size_t clamped = watermark_bytes > half ? half : watermark_bytes;
+    uint32_t pow2 = 1u;
+    while ((static_cast<size_t>(pow2) << 1u) <= clamped) {
+      pow2 <<= 1u;
+    }
+    return ~(pow2 - 1u);
+  }
+
+  void maybe_notify_after_publish(uint32_t prev_pos, uint32_t next_pos) noexcept {
+    if (ZERORING_UNLIKELY(enable_notify_)) {
+      if (ZERORING_LIKELY(notify_watermark_mask_ == 0u) ||
+          ((next_pos & notify_watermark_mask_) != (prev_pos & notify_watermark_mask_))) {
+        notify_after_publish();
+      }
     }
   }
 
@@ -2284,6 +2311,7 @@ class MpmcRing {
   const bool drop_when_no_readers_;
   const bool allow_dynamic_chunks_;
   const bool enable_notify_;
+  const uint32_t notify_watermark_mask_;
   const bool stats_enabled_;
   MemoryResource* const memory_;
   std::atomic<bool> closed_{false};

@@ -241,6 +241,12 @@ struct CommonOptions {
 #endif
   std::chrono::nanoseconds park_duration{std::chrono::microseconds(50)};
   bool enable_notify{true};
+  // Optional high-watermark batch wakeup threshold in bytes (0 = notify on every publish).
+  // When > 0, producers accumulate committed bytes locally and only signal consumers once
+  // reaching min(notify_watermark_bytes, capacity / 2), or unconditionally on full-ring
+  // backpressure, flush(), notify_consumers(), or close(). Ideal for async logging paired
+  // with timed consumer reads (read_for / pop_batch_for).
+  size_t notify_watermark_bytes{0};
   MemoryResource* memory{DefaultMemoryResource()};
   void* external_buffer{nullptr};
   size_t external_bytes{0};
