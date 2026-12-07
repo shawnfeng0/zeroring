@@ -1,5 +1,0 @@
-if(EXISTS "/Users/shawn.feng/CLionProjects/zeroring/build_profile/tests/zeroring_tests[1]_tests.cmake")
-  include("/Users/shawn.feng/CLionProjects/zeroring/build_profile/tests/zeroring_tests[1]_tests.cmake")
-else()
-  add_test(zeroring_tests_NOT_BUILT zeroring_tests_NOT_BUILT)
-endif()
