@@ -267,6 +267,11 @@ struct SpscOptions : CommonOptions {
 struct MpscOptions : CommonOptions {
   size_t capacity_bytes{0};
   size_t capacity{0};
+  // When true (default), partial Reservation::commit(actual < reserved) and cancel() rewind
+  // write_pos_ in O(1) when uncontended (requiring acquire CAS in claim_frame()).
+  // Set false for fixed/exact-length producers (e.g. write_bytes) to emit SKIP on cancel/shrink
+  // and unlock pure relaxed CAS on write_pos_ under heavy multi-producer contention.
+  bool enable_shrink_on_commit{true};
 };
 
 // Options for zeroring::ShardedMpscRing<T, MaxProducers>.

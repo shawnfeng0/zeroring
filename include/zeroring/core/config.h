@@ -318,10 +318,21 @@ struct TestSyncPointHook {
 inline constexpr size_t kCacheLineSize = ZERORING_CACHELINE_SIZE;
 #elif ZERORING_SINGLE_CORE
 inline constexpr size_t kCacheLineSize = alignof(uint32_t);
-#elif defined(__APPLE__) && defined(__aarch64__)
+#elif defined(__aarch64__)
 inline constexpr size_t kCacheLineSize = 128;
 #else
 inline constexpr size_t kCacheLineSize = 64;
+#endif
+
+// Default minimum frame alignment for inline-framed rings (`MpscRing`, `MpmcRing`, `PubSubRing`).
+// 64-bit hosts default to 8 B (aligned 64-bit memcpy/zeroing & UBSan-safe 64-bit POD views);
+// 32-bit targets and single-core/Cortex-M MCUs keep compact 4 B alignment to save SRAM.
+#if defined(ZERORING_MIN_FRAME_ALIGN)
+inline constexpr size_t kDefaultFrameAlign = ZERORING_MIN_FRAME_ALIGN;
+#elif ZERORING_SINGLE_CORE || ZERORING_ARCH_CORTEX_M || (UINTPTR_MAX <= 0xFFFFFFFFu)
+inline constexpr size_t kDefaultFrameAlign = sizeof(uint32_t);
+#else
+inline constexpr size_t kDefaultFrameAlign = sizeof(uint64_t);
 #endif
 
 // Independent DMA D-Cache line size (keeps single-core kCacheLineSize = 4 unchanged).

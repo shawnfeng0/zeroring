@@ -39,14 +39,15 @@ TEST(MpmcRingTest, OutOfOrderConsumerReleaseCoalescesAndZeroesCleanly) {
   zeroring::MpmcRing<uint32_t>::Consumer c1(ring);
   zeroring::MpmcRing<uint32_t>::Consumer c2(ring);
 
-  // Push 2 frames of 3 uint32_t each (2 * 16B = 32B) + 2 frames of 3 uint32_t (64B full!).
+  // Push 4 frames of 16B each (kElems = 2 on 8B align, 3 on 4B align) -> 64B 100% full!
+  constexpr uint32_t kElems = (zeroring::detail::FrameGeometry<uint32_t>::kPayloadOffset == 8u) ? 2u : 3u;
   for (uint32_t f = 0; f < 4; ++f) {
-    auto r = prod.try_reserve(3);
+    auto r = prod.try_reserve(kElems);
     ASSERT_TRUE(r);
-    r.emplace_back(f * 10u + 1u);
-    r.emplace_back(f * 10u + 2u);
-    r.emplace_back(f * 10u + 3u);
-    r.commit(3);
+    for (uint32_t k = 1; k <= kElems; ++k) {
+      r.emplace_back(f * 10u + k);
+    }
+    r.commit(kElems);
   }
   ASSERT_FALSE(prod.try_reserve(1));  // 100% full
 
@@ -57,7 +58,7 @@ TEST(MpmcRingTest, OutOfOrderConsumerReleaseCoalescesAndZeroesCleanly) {
 
   auto batch2 = c2.try_read();
   ASSERT_TRUE(batch2);
-  ASSERT_EQ(batch2.size(), 9u);
+  ASSERT_EQ(batch2.size(), 3u * kElems);
 
   // Release batch2 OUT OF ORDER (before c1 finishes frame 0!).
   batch2.release();
@@ -65,20 +66,20 @@ TEST(MpmcRingTest, OutOfOrderConsumerReleaseCoalescesAndZeroesCleanly) {
   ASSERT_FALSE(prod.try_reserve(1));
 
   // Finish draining c1's frame 0 -> must cooperatively coalesce and reclaim ALL 64 bytes!
-  uint32_t v2 = 0;
-  uint32_t v3 = 0;
-  ASSERT_TRUE(c1.try_pop(v2));
-  ASSERT_TRUE(c1.try_pop(v3));
-  ASSERT_EQ(v2, 2u);
-  ASSERT_EQ(v3, 3u);
+  for (uint32_t k = 2u; k <= kElems; ++k) {
+    uint32_t v = 0;
+    ASSERT_TRUE(c1.try_pop(v));
+    ASSERT_EQ(v, k);
+  }
 
   // All 64 bytes must now be reclaimed and zeroed for Lap 1!
-  for (uint32_t i = 0; i < 8; ++i) {
+  constexpr uint32_t kLap1Frames = 64u / zeroring::detail::FrameGeometry<uint32_t>::FrameBytesConst(1);
+  for (uint32_t i = 0; i < kLap1Frames; ++i) {
     ASSERT_TRUE(prod.try_push(500u + i));
   }
   auto check = c2.try_read();
   ASSERT_TRUE(check);
-  ASSERT_EQ(check.size(), 8u);
+  ASSERT_EQ(check.size(), kLap1Frames);
   check.release();
 }
 
@@ -1931,24 +1932,24 @@ TEST(MpmcRingPubSubTest, ShrinkOnCommitCancelRewindLatestAttachAndWakePred) {
     zeroring::ByteMpmcRing::Producer prod(ring);
     zeroring::ByteMpmcRing::Consumer cons(ring);
 
-    // Reserve 92B (96B frame = 75% of 128B arena), dirty tail, shrink-commit 6B (12B frame -> rewinds 84B!).
-    auto r1 = prod.try_reserve(92);
+    // Reserve 88B (96B on 8B align / 92B on 4B align, >=71% of 128B arena), dirty tail, shrink-commit 6B!
+    auto r1 = prod.try_reserve(88);
     ASSERT_TRUE(r1);
     std::memset(r1.raw_bytes().data, 0xFF, r1.raw_bytes().size);
     std::memcpy(r1.raw_bytes().data, "hello!", 6);
     r1.commit(6);
     ASSERT_EQ(r1.committed(), 6u);
 
-    // Second 92B reservation MUST succeed immediately before any consumer reads!
-    auto r2 = prod.try_reserve(92);
+    // Second 88B reservation MUST succeed immediately before any consumer reads!
+    auto r2 = prod.try_reserve(88);
     ASSERT_TRUE(r2);
     std::memset(r2.raw_bytes().data, 0xEE, r2.raw_bytes().size);
     std::memcpy(r2.raw_bytes().data, "world", 5);
     r2.commit(5);
 
-    // Hold an in-flight uncommitted reservation [24, 120) and attach a `SubscribeStart::kTail` Subscriber
-    // BEFORE r3 shrinks or cancels! `kLatest` MUST land on frame boundary 24 (NOT 120!).
-    auto r3 = prod.try_reserve(92);
+    // Hold an in-flight uncommitted reservation and attach a `SubscribeStart::kTail` Subscriber
+    // BEFORE r3 shrinks or cancels! `kLatest` MUST land on r3's frame boundary!
+    auto r3 = prod.try_reserve(88);
     ASSERT_TRUE(r3);
     std::memset(r3.raw_bytes().data, 0xCC, r3.raw_bytes().size);
 
@@ -1974,7 +1975,7 @@ TEST(MpmcRingPubSubTest, ShrinkOnCommitCancelRewindLatestAttachAndWakePred) {
     ASSERT_EQ(sub_got[1], "next");
 
     // Now test kLatest attached during an uncommitted reservation that CANCELS & rewinds!
-    auto r4 = prod.try_reserve(64);
+    auto r4 = prod.try_reserve(56);
     ASSERT_TRUE(r4);
     std::memset(r4.raw_bytes().data, 0xBB, r4.raw_bytes().size);
     zeroring::ByteMpmcRing::Subscriber sub_after_cancel(ring, zeroring::SubscribeStart::kTail);

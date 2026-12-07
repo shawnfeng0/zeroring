@@ -419,8 +419,8 @@ class MpscRing {
             }
             return false;
           }
-          if (ZERORING_LIKELY(r.write_pos_.compare_exchange_weak(wp, wp + fb, std::memory_order_acquire,
-                                                                 std::memory_order_relaxed))) {
+          const auto cas_order = r.enable_shrink_on_commit_ ? std::memory_order_acquire : std::memory_order_relaxed;
+          if (ZERORING_LIKELY(r.write_pos_.compare_exchange_weak(wp, wp + fb, cas_order, std::memory_order_relaxed))) {
             out_pos = wp;
             return true;
           }
@@ -432,8 +432,9 @@ class MpscRing {
         // Wrap path: fb > to_end (offset > 0, to_end < capacity_bytes_).
         const uint32_t total_claim = to_end + fb;
         if (ZERORING_LIKELY(total_claim <= free_bytes)) {
-          if (ZERORING_LIKELY(r.write_pos_.compare_exchange_weak(wp, wp + total_claim, std::memory_order_acquire,
-                                                                 std::memory_order_relaxed))) {
+          const auto cas_order = r.enable_shrink_on_commit_ ? std::memory_order_acquire : std::memory_order_relaxed;
+          if (ZERORING_LIKELY(
+                  r.write_pos_.compare_exchange_weak(wp, wp + total_claim, cas_order, std::memory_order_relaxed))) {
             r.store_header(offset, kStateSkip | to_end, std::memory_order_release);
             out_pos = wp + to_end;
             return true;
@@ -771,6 +772,7 @@ class MpscRing {
         mask_(capacity_bytes_ - 1u),
         max_frame_elements_(Geo::ComputeMaxFrameElements(capacity_bytes_)),
         enable_notify_(options.enable_notify),
+        enable_shrink_on_commit_(options.enable_shrink_on_commit),
         notify_watermark_mask_(NormalizeWatermarkMask(options.notify_watermark_bytes, capacity_bytes_)),
         stats_enabled_(options.telemetry != TelemetryLevel::kOff),
         arena_(options.memory, capacity_bytes_, options.external_buffer, options.external_bytes),
@@ -848,6 +850,9 @@ class MpscRing {
   // immediately without emitting a trailing SKIP frame. Strictly zeroes the rewound
   // payload region before rewinding `write_pos_` to uphold the Aeron zero-arena invariant.
   bool try_shrink_frame_tail(uint32_t frame_pos, uint32_t reserved_bytes, uint32_t used_bytes) noexcept {
+    if (!enable_shrink_on_commit_) {
+      return false;
+    }
     const uint32_t claim_end = frame_pos + reserved_bytes;
     if (write_pos_.load(std::memory_order_relaxed) != claim_end) {
       return false;
@@ -936,6 +941,7 @@ class MpscRing {
   const uint32_t mask_;
   const size_t max_frame_elements_;
   const bool enable_notify_;
+  const bool enable_shrink_on_commit_;
   const uint32_t notify_watermark_mask_;
   const bool stats_enabled_;
   std::atomic<bool> closed_{false};

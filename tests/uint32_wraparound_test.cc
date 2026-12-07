@@ -805,29 +805,34 @@ TEST(Uint32WraparoundTest, Commit2ShrinkOnCommitFlushAndStreamCrossUint32Max) {
     zeroring::ByteMpscRing::Producer prod(ring);
     zeroring::ByteMpscRing::Consumer cons(ring);
 
-    // Reserve 60B (64B frame -> claim_end wraps to 0x00000000!), dirty tail, shrink-commit 8B (12B frame)!
-    // Rewinds write_pos_ backward across 0x00000000 -> 0xFFFFFFCC!
-    auto r1 = prod.try_reserve(60);
+    using Geom = zeroring::detail::FrameGeometry<uint8_t>;
+    constexpr size_t kMaxToEnd = 64u - Geom::kPayloadOffset;
+    constexpr uint32_t kFrame8 = Geom::FrameBytesConst(8);
+
+    // Reserve kMaxToEnd (64B frame -> claim_end wraps to 0x00000000!), dirty tail, shrink-commit 8B!
+    // Rewinds write_pos_ backward across 0x00000000 -> 0xFFFFFFC0 + kFrame8!
+    auto r1 = prod.try_reserve(kMaxToEnd);
     ASSERT_TRUE(r1);
     std::memset(r1.raw_bytes().data, 0xFF, r1.raw_bytes().size);
     std::memcpy(r1.raw_bytes().data, "wrap_ok1", 8);
     r1.commit(8);
-    ASSERT_EQ(Hook::mpsc_frame_write_pos(ring), 0xFFFFFFCCu);
+    ASSERT_EQ(Hook::mpsc_frame_write_pos(ring), 0xFFFFFFC0u + kFrame8);
 
-    // Reserve 48B (52B frame -> claim_end = 0x00000000!), cancel -> rewinds across 0x00000000 back to 0xFFFFFFCC!
-    auto rc = prod.try_reserve(48);
+    // Reserve remaining tail to 0x00000000, cancel -> rewinds across 0x00000000 back to 0xFFFFFFC0 + kFrame8!
+    const size_t rem_payload = (64u - kFrame8) - Geom::kPayloadOffset;
+    auto rc = prod.try_reserve(rem_payload);
     ASSERT_TRUE(rc);
     std::memset(rc.raw_bytes().data, 0xEE, rc.raw_bytes().size);
     rc.cancel();
-    ASSERT_EQ(Hook::mpsc_frame_write_pos(ring), 0xFFFFFFCCu);
+    ASSERT_EQ(Hook::mpsc_frame_write_pos(ring), 0xFFFFFFC0u + kFrame8);
 
-    // Reserve 60B (64B frame > to_end=52 -> wraps across 0x00000000!), shrink-commit 8B!
-    auto r2 = prod.try_reserve(60);
+    // Reserve kMaxToEnd (64B frame > remaining tail -> wraps across 0x00000000!), shrink-commit 8B!
+    auto r2 = prod.try_reserve(kMaxToEnd);
     ASSERT_TRUE(r2);
     std::memset(r2.raw_bytes().data, 0xAA, r2.raw_bytes().size);
     std::memcpy(r2.raw_bytes().data, "wrap_ok2", 8);
     r2.commit(8);
-    ASSERT_EQ(Hook::mpsc_frame_write_pos(ring), 0x0000000Cu);
+    ASSERT_EQ(Hook::mpsc_frame_write_pos(ring), kFrame8);
 
     ASSERT_FALSE(ring.flush(std::chrono::milliseconds(5)));
     auto b = cons.try_read();
@@ -853,20 +858,24 @@ TEST(Uint32WraparoundTest, Commit2ShrinkOnCommitFlushAndStreamCrossUint32Max) {
     zeroring::ByteMpmcRing::Producer prod(ring);
     zeroring::ByteMpmcRing::Consumer cons(ring);
 
+    using Geom = zeroring::detail::FrameGeometry<uint8_t>;
+    constexpr size_t kMaxToEnd = 64u - Geom::kPayloadOffset;
+    constexpr uint32_t kFrame8 = Geom::FrameBytesConst(8);
+
     // Uncommitted reservation spanning to 0x00000000 while kLatest subscriber attaches!
-    auto r = prod.try_reserve(60);
+    auto r = prod.try_reserve(kMaxToEnd);
     ASSERT_TRUE(r);
     std::memset(r.raw_bytes().data, 0xFF, r.raw_bytes().size);
     zeroring::ByteMpmcRing::Subscriber sub_lat(ring, zeroring::SubscribeStart::kTail);
     ASSERT_TRUE(sub_lat.valid());
 
     std::memcpy(r.raw_bytes().data, "mpmc_sh!", 8);
-    r.commit(8);  // Rewinds 0x00000000 -> 0xFFFFFFCC
-    ASSERT_EQ(Hook::mpmc_frame_write_pos(*ring), 0xFFFFFFCCu);
+    r.commit(8);  // Rewinds 0x00000000 -> 0xFFFFFFC0 + kFrame8
+    ASSERT_EQ(Hook::mpmc_frame_write_pos(*ring), 0xFFFFFFC0u + kFrame8);
 
     // Push wrapped frame crossing 0x00000000.
     ASSERT_TRUE(prod.try_write_bytes("postwrap", 8));
-    auto rwrap = prod.try_reserve(60);
+    auto rwrap = prod.try_reserve(kMaxToEnd);
     ASSERT_TRUE(rwrap);
     std::memcpy(rwrap.raw_bytes().data, "crossed!", 8);
     rwrap.commit(8);

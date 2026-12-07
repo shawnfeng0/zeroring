@@ -794,7 +794,7 @@ TEST(LostWakeupAndDeadlockTest, ShmDekkerMissedDoorbellAndPrematureFutexAcrossAl
 TEST(LostWakeupAndDeadlockTest, MpmcFullRingProducerAndLateTailOrLatestSubscriberNoMutualDeadlock) {
   for (auto start_mode : {zeroring::SubscribeStart::kTail, zeroring::SubscribeStart::kLatestSample}) {
     zeroring::MpmcOptions opt{};
-    opt.capacity_bytes = 16u;  // Exactly 2 single-uint32 frames (8B each)
+    opt.capacity_bytes = 2u * zeroring::detail::FrameGeometry<uint32_t>::FrameBytesConst(1);  // Exactly 2 frames
     opt.overflow_policy = zeroring::OverflowPolicy::kWaitAllReaders;
     opt.drop_when_no_readers = false;
     opt.enable_notify = true;
@@ -869,7 +869,7 @@ TEST(LostWakeupAndDeadlockTest, MpmcWaitAllDropWhenNoReadersInflightCommitAndLas
   //     P3 parks on `cons_notifier_`, then P1 & P2 commit (and in round 2, cancel) -> P3 MUST wake!
   for (bool do_commit : {true, false}) {
     zeroring::MpmcOptions opt{};
-    opt.capacity_bytes = 16u;  // 2 frames of 8B each -> 100% full with r1 + r2!
+    opt.capacity_bytes = 2u * zeroring::detail::FrameGeometry<uint32_t>::FrameBytesConst(1);  // 2 frames -> 100% full
     opt.overflow_policy = zeroring::OverflowPolicy::kWaitAllReaders;
     opt.drop_when_no_readers = true;
     opt.enable_notify = true;
@@ -927,7 +927,7 @@ TEST(LostWakeupAndDeadlockTest, MpmcWaitAllDropWhenNoReadersInflightCommitAndLas
   // 7B. Slow reader holding backpressure detaches (`~Subscriber()` / `~Consumer()`) while Producer is parked!
   {
     zeroring::MpmcOptions opt{};
-    opt.capacity_bytes = 16u;  // 2 frames of 8B each!
+    opt.capacity_bytes = 2u * zeroring::detail::FrameGeometry<uint32_t>::FrameBytesConst(1);  // 2 frames!
     opt.overflow_policy = zeroring::OverflowPolicy::kWaitAllReaders;
     opt.drop_when_no_readers = true;
     opt.enable_notify = true;

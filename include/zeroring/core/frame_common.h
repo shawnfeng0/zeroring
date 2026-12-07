@@ -42,7 +42,7 @@ inline constexpr bool IsFrameDataKind(uint32_t kind) noexcept { return (kind & k
  * @brief Pure compile-time & sizing geometry shared by all inline-framed rings
  *        (`MpscRing`, `MpmcRing`, `PubSubRing`).
  */
-template <typename T, size_t MinAlign = sizeof(uint32_t)>
+template <typename T, size_t MinAlign = kDefaultFrameAlign>
 struct FrameGeometry {
   static_assert(MinAlign >= sizeof(uint32_t) && (MinAlign & (MinAlign - 1u)) == 0u,
                 "FrameGeometry requires power-of-two MinAlign >= 4");

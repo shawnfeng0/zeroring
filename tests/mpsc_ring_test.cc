@@ -144,12 +144,16 @@ TEST(MpscRingTest, AdversarialHeaderSpoofingPayloadNeverCorruptsNextLap) {
 }
 
 TEST(MpscRingTest, FullArenaSkipAndFullArenaCommittedNeverInfiniteLoop) {
+  using Geom = zeroring::detail::FrameGeometry<uint32_t>;
+  constexpr size_t kOneElemFrame = Geom::FrameBytesConst(1);
+  constexpr size_t kCap = kOneElemFrame * 8u;  // 64B (4B align) or 128B (8B align)
+
   zeroring::MpscOptions opt;
-  opt.capacity_bytes = 64;
+  opt.capacity_bytes = kCap;
   opt.enable_notify = false;
 
   zeroring::MpscRing<uint32_t> ring(opt);
-  ASSERT_EQ(ring.capacity_bytes(), 64u);
+  ASSERT_EQ(ring.capacity_bytes(), kCap);
   zeroring::MpscRing<uint32_t>::Producer prod(ring);
   zeroring::MpscRing<uint32_t>::Consumer cons(ring);
 
@@ -161,7 +165,7 @@ TEST(MpscRingTest, FullArenaSkipAndFullArenaCommittedNeverInfiniteLoop) {
   }
   ASSERT_TRUE(ring.empty());
 
-  // 1b) Fill 100% of 64B arena with SKIP frames via 7 in-flight reservations + standalone wrap SKIP.
+  // 1b) Fill 100% of arena with SKIP frames via 7 in-flight reservations + standalone wrap SKIP.
   std::vector<zeroring::MpscRing<uint32_t>::Reservation> held;
   held.reserve(7);
   for (int i = 0; i < 7; ++i) {
@@ -169,19 +173,19 @@ TEST(MpscRingTest, FullArenaSkipAndFullArenaCommittedNeverInfiniteLoop) {
     ASSERT_TRUE(r);
     held.push_back(std::move(r));
   }
-  // Reserve 15 uint32_t (64B > capacity/2) at offset 56 (to_end = 8B): emits standalone 8B SKIP at [56, 64).
-  ASSERT_FALSE(prod.try_reserve(15));
-  // Cancelling the 7 earlier reservations is contended (`write_pos_ == 64`), so all 64/64B become SKIPs!
+  // Reserve max_frame_elements (fb == kCap -> to_end + fb > kCap): emits standalone SKIP at tail.
+  ASSERT_FALSE(prod.try_reserve(ring.max_frame_elements()));
+  // Cancelling the 7 earlier reservations is contended (`write_pos_ == kCap`), so all kCap bytes become SKIPs!
   for (auto& r : held) {
     r.cancel();
   }
   held.clear();
   ASSERT_FALSE(prod.try_reserve(1));
-  // Consumer must sweep all 64B of SKIPs in one bounded pass and return empty.
+  // Consumer must sweep all kCap bytes of SKIPs in one bounded pass and return empty.
   ASSERT_FALSE(cons.try_read());
   ASSERT_TRUE(ring.empty());
 
-  // 2) Fill 100% of 64B arena with COMMITTED frames (8 * 8B = 64B).
+  // 2) Fill 100% of arena with COMMITTED frames (8 * kOneElemFrame = kCap).
   for (uint32_t i = 0; i < 8; ++i) {
     ASSERT_TRUE(prod.try_push(100u + i));
   }
@@ -608,12 +612,14 @@ TEST(MpscRingTest, ShrinkOnCommitAndCancelRewindImmediateSpaceReclamation) {
   }
 
   // 3) Uncontended commit(0) & cancel() rewind without leaving dead bytes behind.
+  // Remaining arena is 40B (8B align) or 60B (4B align); two consecutive 32B reserves require >=72B,
+  // so the second reservation MUST fail unless commit(0) rewound `write_pos_`.
   {
-    auto r0 = prod.try_reserve(40);
+    auto r0 = prod.try_reserve(32);
     ASSERT_TRUE(r0);
     std::memset(r0.raw_bytes().data, 0xCC, r0.raw_bytes().size);
     r0.commit(0);
-    auto rc = prod.try_reserve(40);
+    auto rc = prod.try_reserve(32);
     ASSERT_TRUE(rc);
     std::memset(rc.raw_bytes().data, 0xDD, rc.raw_bytes().size);
     rc.cancel();
@@ -748,6 +754,46 @@ TEST(MpscRingTest, FlushHandlesConcurrentShrinkOnCommitAndWakePredEarlyWake) {
   ASSERT_EQ(ch2.size, 4u);
   ASSERT_EQ(std::memcmp(ch2.data, "tail", 4), 0);
   final_b.release();
+}
+
+TEST(MpscRingTest, DisableShrinkOnCommitUsesSkipAndRelaxedCas) {
+  zeroring::MpscOptions opt;
+  opt.capacity_bytes = 256;
+  opt.enable_notify = true;
+  opt.enable_shrink_on_commit = false;
+  zeroring::ByteMpscRing ring(opt);
+  zeroring::ByteMpscRing::Producer prod(ring);
+  zeroring::ByteMpscRing::Consumer cons(ring);
+
+  // Partial commit emits trailing SKIP instead of rewinding `write_pos_`.
+  {
+    auto r1 = prod.try_reserve(160);
+    ASSERT_TRUE(r1);
+    std::memcpy(r1.raw_bytes().data, "hello", 5);
+    r1.commit(5);
+    // Because shrink is disabled, 160B+ stays occupied until consumer drains; a second 160B reserve fails.
+    ASSERT_FALSE(prod.try_reserve(160));
+  }
+  // Cancel also emits SKIP rather than rewinding.
+  {
+    auto r2 = prod.try_reserve(32);
+    ASSERT_TRUE(r2);
+    r2.cancel();
+  }
+  // Exact write still succeeds in remaining space.
+  ASSERT_TRUE(prod.try_write_bytes("world", 5));
+
+  auto batch = cons.try_read();
+  ASSERT_TRUE(batch);
+  std::vector<std::string> got;
+  while (auto ch = batch.next()) {
+    got.emplace_back(reinterpret_cast<const char*>(ch.data), ch.size);
+  }
+  batch.release();
+  ASSERT_EQ(got.size(), 2u);
+  ASSERT_EQ(got[0], "hello");
+  ASSERT_EQ(got[1], "world");
+  ASSERT_TRUE(ring.empty());
 }
 
 }  // namespace
