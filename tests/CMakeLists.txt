@@ -2,8 +2,6 @@ include(GoogleTest)
 
 # Find all test source files in the current directory
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "*.cc" "*.cpp")
-list(APPEND TEST_SOURCES mpmc_slot_ring_test.cc)
-list(REMOVE_DUPLICATES TEST_SOURCES)
 
 # Create a single executable for all test files found
 set(TEST_TARGET zeroring_tests)
@@ -15,6 +13,10 @@ target_link_libraries(${TEST_TARGET}
         zeroring 
         GTest::gtest_main
 )
+if(UNIX AND NOT APPLE)
+    target_link_libraries(${TEST_TARGET} PRIVATE rt)
+endif()
+target_compile_definitions(${TEST_TARGET} PRIVATE ZERORING_ENABLE_TEST_HOOKS=1)
 
 # Automatically register GTest tests into CTest
-gtest_discover_tests(${TEST_TARGET})
+gtest_discover_tests(${TEST_TARGET} DISCOVERY_TIMEOUT 30)

@@ -1,5 +1,3 @@
-#include "zeroring/queue/v3_queue.h"
-
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -8,6 +6,8 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+#include "zeroring/spsc_ring.h"
 
 namespace {
 
@@ -35,16 +35,16 @@ std::atomic<int> ContractTracked::live{0};
 class V3BehaviorContractTest : public ::testing::Test {};
 
 TEST_F(V3BehaviorContractTest, reserve_is_claim_only_no_eager_construction) {
-  using Queue = zeroring::v3::Queue<ContractTracked, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<ContractTracked>;
 
   ContractTracked::live.store(0);
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 8;
+  zeroring::SpscOptions options;
+  options.capacity = 8;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
 
   ASSERT_EQ(ContractTracked::live.load(), 0);
-  auto reservation = producer.reserve(4);
+  auto reservation = producer.try_reserve(4);
   ASSERT_TRUE(reservation);
   ASSERT_EQ(ContractTracked::live.load(), 0);
   reservation.cancel();
@@ -52,15 +52,15 @@ TEST_F(V3BehaviorContractTest, reserve_is_claim_only_no_eager_construction) {
 }
 
 TEST_F(V3BehaviorContractTest, commit_publishes_prefix_only) {
-  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<int>;
 
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 8;
+  zeroring::SpscOptions options;
+  options.capacity = 8;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
   Queue::Consumer consumer(queue);
 
-  auto reservation = producer.reserve(3);
+  auto reservation = producer.try_reserve(3);
   ASSERT_TRUE(reservation);
   int* ptr = reservation.raw_objects();
   ASSERT_NE(ptr, nullptr);
@@ -69,7 +69,7 @@ TEST_F(V3BehaviorContractTest, commit_publishes_prefix_only) {
   ptr[2] = 33;
   reservation.commit(2);
 
-  auto batch = consumer.read();
+  auto batch = consumer.try_read();
   ASSERT_TRUE(batch);
   ASSERT_EQ(batch.size(), 2u);
   auto chunk = batch.next();
@@ -79,21 +79,21 @@ TEST_F(V3BehaviorContractTest, commit_publishes_prefix_only) {
   ASSERT_EQ(chunk.data[1], 22);
   batch.release();
 
-  auto none = consumer.read();
+  auto none = consumer.try_read();
   ASSERT_FALSE(none);
 }
 
 TEST_F(V3BehaviorContractTest, cancel_destroys_unpublished_constructed_elements) {
-  using Queue = zeroring::v3::Queue<ContractTracked, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<ContractTracked>;
 
   ContractTracked::live.store(0);
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 4;
+  zeroring::SpscOptions options;
+  options.capacity = 4;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
   Queue::Consumer consumer(queue);
 
-  auto reservation = producer.reserve(2);
+  auto reservation = producer.try_reserve(2);
   ASSERT_TRUE(reservation);
   reservation.emplace_back(1);
   reservation.emplace_back(2);
@@ -101,22 +101,22 @@ TEST_F(V3BehaviorContractTest, cancel_destroys_unpublished_constructed_elements)
   reservation.cancel();
   ASSERT_EQ(ContractTracked::live.load(), 0);
 
-  auto none = consumer.read();
+  auto none = consumer.try_read();
   ASSERT_FALSE(none);
 }
 
 TEST_F(V3BehaviorContractTest, release_is_only_reclamation_boundary) {
-  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<int>;
 
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 2;
+  zeroring::SpscOptions options;
+  options.capacity = 2;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
   Queue::Consumer consumer(queue);
 
   ASSERT_TRUE(producer.try_push(1));
   ASSERT_TRUE(producer.try_push(2));
-  auto batch = consumer.read();
+  auto batch = consumer.try_read();
   ASSERT_TRUE(batch);
 
   auto blocked = producer.reserve_for(1, std::chrono::milliseconds(1));
@@ -129,28 +129,28 @@ TEST_F(V3BehaviorContractTest, release_is_only_reclamation_boundary) {
 }
 
 TEST_F(V3BehaviorContractTest, raii_fallback_for_reservation_and_batch) {
-  using QueueObj = zeroring::v3::Queue<ContractTracked, zeroring::v3::traits::spsc_fixed>;
+  using QueueObj = zeroring::SpscRing<ContractTracked>;
 
   ContractTracked::live.store(0);
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 1;
+  zeroring::SpscOptions options;
+  options.capacity = 1;
   auto queue_obj = QueueObj::Create(options);
   QueueObj::Producer producer_obj(queue_obj);
   {
-    auto reservation = producer_obj.reserve(1);
+    auto reservation = producer_obj.try_reserve(1);
     ASSERT_TRUE(reservation);
     reservation.emplace_back(99);
     ASSERT_EQ(ContractTracked::live.load(), 1);
   }
   ASSERT_EQ(ContractTracked::live.load(), 0);
 
-  using QueueInt = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+  using QueueInt = zeroring::SpscRing<int>;
   auto queue_int = QueueInt::Create(options);
   QueueInt::Producer producer_int(queue_int);
   QueueInt::Consumer consumer_int(queue_int);
   ASSERT_TRUE(producer_int.try_push(7));
   {
-    auto batch = consumer_int.read();
+    auto batch = consumer_int.try_read();
     ASSERT_TRUE(batch);
   }
   auto reservation = producer_int.reserve_for(1, std::chrono::milliseconds(1));
@@ -159,10 +159,10 @@ TEST_F(V3BehaviorContractTest, raii_fallback_for_reservation_and_batch) {
 }
 
 TEST_F(V3BehaviorContractTest, close_rejects_new_reserve_and_allows_drain) {
-  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<int>;
 
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 4;
+  zeroring::SpscOptions options;
+  options.capacity = 4;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
   Queue::Consumer consumer(queue);
@@ -171,7 +171,7 @@ TEST_F(V3BehaviorContractTest, close_rejects_new_reserve_and_allows_drain) {
   queue->close();
   ASSERT_TRUE(queue->is_closed());
 
-  auto fail = producer.reserve(1);
+  auto fail = producer.try_reserve(1);
   ASSERT_FALSE(fail);
 
   int out = 0;
@@ -181,10 +181,10 @@ TEST_F(V3BehaviorContractTest, close_rejects_new_reserve_and_allows_drain) {
 }
 
 TEST_F(V3BehaviorContractTest, timeout_paths_return_consistent_failures) {
-  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<int>;
 
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 1;
+  zeroring::SpscOptions options;
+  options.capacity = 1;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
   Queue::Consumer consumer(queue);
@@ -202,10 +202,10 @@ TEST_F(V3BehaviorContractTest, timeout_paths_return_consistent_failures) {
 }
 
 TEST_F(V3BehaviorContractTest, pop_move_semantics_and_object_lifetime) {
-  using Queue = zeroring::v3::Queue<std::string, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<std::string>;
 
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 4;
+  zeroring::SpscOptions options;
+  options.capacity = 4;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
   Queue::Consumer consumer(queue);
@@ -222,26 +222,26 @@ TEST_F(V3BehaviorContractTest, pop_move_semantics_and_object_lifetime) {
 }
 
 TEST_F(V3BehaviorContractTest, spsc_fixed_rejects_oversized_capacity) {
-  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<int>;
 
   if constexpr (sizeof(size_t) <= 4) {
     GTEST_SKIP() << "host size_t too small to express oversized test capacity";
   } else {
-    zeroring::v3::QueueOptions options;
-    options.meta_capacity = (size_t{1} << 31) + 1;
+    zeroring::SpscOptions options;
+    options.capacity = (size_t{1} << 31) + 1;
     ASSERT_THROW((void)Queue::Create(options), std::overflow_error);
   }
 }
 
 TEST_F(V3BehaviorContractTest, moved_from_reservation_fails_safely) {
-  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<int>;
 
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 4;
+  zeroring::SpscOptions options;
+  options.capacity = 4;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
 
-  auto reservation = producer.reserve(1);
+  auto reservation = producer.try_reserve(1);
   ASSERT_TRUE(reservation);
   auto moved = std::move(reservation);
   ASSERT_TRUE(moved);
@@ -251,4 +251,3 @@ TEST_F(V3BehaviorContractTest, moved_from_reservation_fails_safely) {
 }
 
 }  // namespace
-

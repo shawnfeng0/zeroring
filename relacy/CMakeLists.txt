@@ -14,9 +14,6 @@ target_include_directories(zeroring_relacy_models PRIVATE
 add_test(NAME zeroring_relacy_models_smoke COMMAND zeroring_relacy_models --mode=smoke)
 set_tests_properties(zeroring_relacy_models_smoke PROPERTIES TIMEOUT 90)
 
-add_test(NAME zeroring_relacy_varslot_protocol_fast COMMAND zeroring_relacy_models --mode=lockfree-fast)
-set_tests_properties(zeroring_relacy_varslot_protocol_fast PROPERTIES TIMEOUT 30)
-
 add_test(NAME zeroring_relacy_models_strict COMMAND zeroring_relacy_models --mode=strict)
 set_tests_properties(zeroring_relacy_models_strict PROPERTIES TIMEOUT 180)
 

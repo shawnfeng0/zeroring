@@ -1,5 +1,3 @@
-#include "zeroring/queue/v3_queue.h"
-
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -8,22 +6,24 @@
 #include <thread>
 #include <vector>
 
+#include "zeroring/spsc_ring.h"
+
 namespace {
 
 class V3SpscLockfreeTest : public ::testing::Test {};
 
 // Basic functional coverage for the lock-free `spsc_fixed` specialization.
 TEST_F(V3SpscLockfreeTest, basic_round_trip) {
-  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<int>;
 
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 16;
+  zeroring::SpscOptions options;
+  options.capacity = 16;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
   Queue::Consumer consumer(queue);
 
   // Produce 3 items
-  auto res = producer.reserve(3);
+  auto res = producer.try_reserve(3);
   ASSERT_TRUE(res);
   res.emplace_back(10);
   res.emplace_back(20);
@@ -31,26 +31,26 @@ TEST_F(V3SpscLockfreeTest, basic_round_trip) {
   res.commit(3);
 
   // Consume 3 items
-  auto batch = consumer.read();
+  auto batch = consumer.try_read();
   ASSERT_TRUE(batch);
   ASSERT_EQ(batch.size(), 3);
 
   auto chunk = batch.next();
   ASSERT_TRUE(chunk);
   ASSERT_EQ(chunk.size, 3);
-  EXPECT_EQ(chunk.data[0], 10);
-  EXPECT_EQ(chunk.data[1], 20);
-  EXPECT_EQ(chunk.data[2], 30);
+  ASSERT_EQ(chunk.data[0], 10);
+  ASSERT_EQ(chunk.data[1], 20);
+  ASSERT_EQ(chunk.data[2], 30);
 
   batch.release();
 }
 
 // Test with non-trivial types
 TEST_F(V3SpscLockfreeTest, string_round_trip) {
-  using Queue = zeroring::v3::Queue<std::string, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<std::string>;
 
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 8;
+  zeroring::SpscOptions options;
+  options.capacity = 8;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
   Queue::Consumer consumer(queue);
@@ -62,34 +62,34 @@ TEST_F(V3SpscLockfreeTest, string_round_trip) {
   // Consume strings
   std::string out;
   ASSERT_TRUE(consumer.try_pop(out));
-  EXPECT_EQ(out, "hello");
+  ASSERT_EQ(out, "hello");
 
   ASSERT_TRUE(consumer.try_pop(out));
-  EXPECT_EQ(out, "world");
+  ASSERT_EQ(out, "world");
 
-  EXPECT_FALSE(consumer.try_pop(out));
+  ASSERT_FALSE(consumer.try_pop(out));
 }
 
 // Test wrap-around behavior
 TEST_F(V3SpscLockfreeTest, wrap_around_contiguous_access) {
-  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<int>;
 
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 8;
+  zeroring::SpscOptions options;
+  options.capacity = 8;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
   Queue::Consumer consumer(queue);
 
   // Fill and consume to create wrap scenario
   for (int round = 0; round < 3; ++round) {
-    auto res = producer.reserve(3);
+    auto res = producer.try_reserve(3);
     ASSERT_TRUE(res);
     for (int i = 0; i < 3; ++i) {
       res.emplace_back(round * 100 + i);
     }
     res.commit(3);
 
-    auto batch = consumer.read();
+    auto batch = consumer.try_read();
     ASSERT_TRUE(batch);
     auto chunk = batch.next();
     ASSERT_TRUE(chunk);
@@ -99,10 +99,10 @@ TEST_F(V3SpscLockfreeTest, wrap_around_contiguous_access) {
 
 // Test multiple reserve/commit cycles
 TEST_F(V3SpscLockfreeTest, multiple_reserve_commit_cycles) {
-  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<int>;
 
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 32;
+  zeroring::SpscOptions options;
+  options.capacity = 32;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
   Queue::Consumer consumer(queue);
@@ -110,7 +110,7 @@ TEST_F(V3SpscLockfreeTest, multiple_reserve_commit_cycles) {
   // Issue many small reservations
   std::vector<int> expected;
   for (int i = 0; i < 10; ++i) {
-    auto res = producer.reserve(1);
+    auto res = producer.try_reserve(1);
     ASSERT_TRUE(res);
     res.emplace_back(i * 100);
     res.commit(1);
@@ -122,17 +122,17 @@ TEST_F(V3SpscLockfreeTest, multiple_reserve_commit_cycles) {
   while (idx < 10) {
     int out;
     if (consumer.try_pop(out)) {
-      EXPECT_EQ(out, expected[idx]);
+      ASSERT_EQ(out, expected[idx]);
       ++idx;
     }
   }
 }
 
 TEST_F(V3SpscLockfreeTest, threaded_push_pop_stress_preserves_order) {
-  using Queue = zeroring::v3::Queue<int, zeroring::v3::traits::spsc_fixed>;
+  using Queue = zeroring::SpscRing<int>;
 
-  zeroring::v3::QueueOptions options;
-  options.meta_capacity = 1024;
+  zeroring::SpscOptions options;
+  options.capacity = 1024;
   auto queue = Queue::Create(options);
   Queue::Producer producer(queue);
   Queue::Consumer consumer(queue);
@@ -175,4 +175,3 @@ TEST_F(V3SpscLockfreeTest, threaded_push_pop_stress_preserves_order) {
 }
 
 }  // namespace
-
