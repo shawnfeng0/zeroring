@@ -3,7 +3,7 @@
 #include <memory>
 #include <thread>
 
-#include "zeroring/queue/spsc_ring.h"
+#include "zeroring/spsc_ring.h"
 
 namespace {
 
@@ -14,37 +14,47 @@ struct Message {
 
 constexpr int kCount = 10;
 
-using Queue = zeroring::spsc::Mq<Message>;
+using Queue = zeroring::SpscRing<Message>;
 
 void Produce(std::shared_ptr<Queue> mq) {
   Queue::Producer producer(mq);
   for (int i = 0; i < kCount; ++i) {
-    auto reservation = producer.ReserveOrWait(1);
-    reservation.data[0] = Message{i, static_cast<double>(i * 10)};
-    producer.Commit(reservation, 1);
+    auto reservation = producer.reserve_for(1, std::chrono::milliseconds(100));
+    if (reservation) {
+      reservation.emplace_back(Message{i, static_cast<double>(i * 10)});
+      reservation.commit(1);
+    }
   }
+  mq->close();
 }
 
 void Consume(std::shared_ptr<Queue> mq) {
   Queue::Consumer consumer(mq);
   int received = 0;
   while (received < kCount) {
-    auto packet = consumer.ReadOrWait(std::chrono::milliseconds(100));
-    while (auto chunk = packet.next()) {
+    auto batch = consumer.read_for(std::chrono::milliseconds(100));
+    if (!batch) {
+      if (mq->is_closed() && mq->empty()) break;
+      continue;
+    }
+    while (auto chunk = batch.next()) {
       for (size_t i = 0; i < chunk.size; ++i) {
         const Message& msg = chunk.data[i];
         std::cout << "received id=" << msg.id << " value=" << msg.value << "\n";
         ++received;
       }
     }
-    consumer.Release(packet);
+    batch.release();
   }
 }
 
 }  // namespace
 
 int main() {
-  auto mq = Queue::Create(1024);
+  zeroring::SpscOptions opt;
+  opt.capacity = 1024;
+  opt.enable_notify = true;
+  auto mq = Queue::Create(opt);
   std::thread prod(Produce, mq);
   std::thread cons(Consume, mq);
   prod.join();

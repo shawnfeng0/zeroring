@@ -1,0 +1,28 @@
+---
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-unchecked-optional-access,
+  -bugprone-branch-clone,
+  -bugprone-exception-escape,
+  -bugprone-macro-parentheses,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-suspicious-include,
+  -bugprone-signed-char-misuse,
+  -bugprone-casting-through-void,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -bugprone-empty-catch,
+  -bugprone-unhandled-self-assignment,
+  -bugprone-use-after-move,
+  performance-*,
+  -performance-avoid-endl,
+  -performance-unnecessary-value-param,
+  -performance-enum-size,
+  -performance-no-int-to-ptr,
+  misc-unused-parameters,
+  misc-redundant-expression,
+  clang-diagnostic-unused-result
+HeaderFilterRegex: 'include/zeroring/.*'
+...

@@ -14,17 +14,25 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            compiler: gcc
+            compiler: gcc-cpp17
             cc: gcc
             cxx: g++
+            std: 17
           - os: ubuntu-24.04
-            compiler: clang
+            compiler: gcc-cpp20
+            cc: gcc
+            cxx: g++
+            std: 20
+          - os: ubuntu-24.04
+            compiler: clang-cpp20
             cc: clang
             cxx: clang++
+            std: 20
           - os: macos-latest
-            compiler: appleclang
+            compiler: appleclang-cpp17
             cc: clang
             cxx: clang++
+            std: 17
     steps:
       - uses: actions/checkout@v4
 
@@ -34,6 +42,7 @@ jobs:
           CXX: ${{ matrix.cxx }}
         run: |
           cmake -S . -B build \
+            -DCMAKE_CXX_STANDARD=${{ matrix.std }} \
             -DZERORING_BUILD_TESTS=ON \
             -DZERORING_BUILD_EXAMPLES=ON \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo
@@ -43,10 +52,164 @@ jobs:
 
       - name: "Gate: required 8x8 MPMC scenarios"
         run: |
-          ctest --test-dir build --output-on-failure --no-tests=error -R "mpmc_8x8|mpmc_8x8_variable_packets"
+          ctest --test-dir build --output-on-failure --no-tests=error -R "mpmc_8x8|mpmc_8x8_variable_packets|Concurrent8x8VariableLengthByteFramesZeroSlotMetaWaste"
 
       - name: Test
         run: ctest --test-dir build --output-on-failure --parallel
+
+      - name: Run examples
+        run: |
+          for ex in build/examples/*_example; do
+            echo "=== Running $ex ==="
+            "$ex"
+          done
+
+      - name: Verify install and downstream find_package
+        if: matrix.compiler == 'gcc-cpp20'
+        run: |
+          cmake --install build --prefix /tmp/zr_install
+          mkdir -p /tmp/zr_consumer
+          cat > /tmp/zr_consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.14)
+          project(zr_consumer LANGUAGES CXX)
+          find_package(zeroring REQUIRED)
+          add_executable(app main.cpp)
+          target_link_libraries(app PRIVATE zeroring::zeroring)
+          EOF
+          cat > /tmp/zr_consumer/main.cpp <<'EOF'
+          #include <zeroring/zeroring.h>
+          int main() {
+            static_assert(ZERORING_VERSION_MAJOR == 0 && ZERORING_VERSION_MINOR == 1);
+            auto q = zeroring::SpscRing<int>::Create();
+            zeroring::SpscRing<int>::Producer p(q);
+            zeroring::SpscRing<int>::Consumer c(q);
+            int v = 0;
+            return (p.try_push(42) && c.try_pop(v) && v == 42) ? 0 : 1;
+          }
+          EOF
+          cmake -S /tmp/zr_consumer -B /tmp/zr_consumer_build -DCMAKE_PREFIX_PATH=/tmp/zr_install
+          cmake --build /tmp/zr_consumer_build
+          /tmp/zr_consumer_build/app
+          PKG_CONFIG_PATH=/tmp/zr_install/lib/pkgconfig:/tmp/zr_install/lib64/pkgconfig pkg-config --cflags --libs --modversion zeroring
+          python3 scripts/make_single_header.py -o /tmp/zeroring_single.h
+          cat > /tmp/zr_single_main.cpp <<'EOF'
+          #include "zeroring_single.h"
+          struct alignas(32) SingleDmaFrame { uint32_t a[8]; };
+          int main() {
+            static_assert(ZERORING_VERSION_MAJOR == 0 && ZERORING_VERSION_MINOR == 1);
+            auto q = zeroring::SpscRing<int>::Create();
+            zeroring::SpscRing<int>::Producer p(q);
+            zeroring::SpscRing<int>::Consumer c(q);
+            zeroring::StaticDmaSpscRing<SingleDmaFrame, 4, zeroring::NoOpCacheOps, 32> dma;
+            int v = 0;
+            return (p.try_push(42) && c.try_pop(v) && v == 42 && dma->valid()) ? 0 : 1;
+          }
+          EOF
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -I/tmp /tmp/zr_single_main.cpp -pthread -o /tmp/zr_single_app
+          /tmp/zr_single_app
+
+  embedded-and-backends:
+    name: Embedded & Alternate Backends
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install arm-none-eabi toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libstdc++-arm-none-eabi-newlib
+
+      - name: Test C++17 POSIX pthread backend (ZERORING_USE_PTHREAD=1)
+        run: |
+          cmake -S . -B build_pthread \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-DZERORING_USE_PTHREAD=1" \
+            -DZERORING_BUILD_TESTS=ON \
+            -DZERORING_BUILD_EXAMPLES=OFF
+          cmake --build build_pthread --parallel
+          ctest --test-dir build_pthread --output-on-failure --parallel
+
+      - name: Test -fno-exceptions -fno-rtti, no-PMR & bare-metal header modes
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -fno-exceptions -fno-rtti \
+            -DZERORING_ENABLE_TELEMETRY=0 -DZERORING_SINGLE_CORE=1 \
+            -Iinclude examples/embedded_static_sram_example.cpp -pthread -o /tmp/emb_noex
+          /tmp/emb_noex
+          g++ -std=c++17 -O2 -Wall -Wextra -fno-exceptions -fno-rtti \
+            -DZERORING_NO_STD_THREADS=1 -DZERORING_SINGLE_CORE=1 -DZERORING_ENABLE_TELEMETRY=0 \
+            -Iinclude examples/embedded_static_sram_example.cpp -o /tmp/emb_baremetal
+          /tmp/emb_baremetal
+          g++ -std=c++17 -O2 -Wall -Wextra -DZERORING_HAS_PMR=0 -DZERORING_ENABLE_TELEMETRY=0 \
+            -Iinclude examples/native_rings_example.cpp -pthread -o /tmp/native_nopmr
+          /tmp/native_nopmr
+
+      - name: Cross-compile smoke check (ARM Cortex-M3 all 13 engines, 0 __atomic_*_8 & 0 heap symbols)
+        run: |
+          arm-none-eabi-g++ -mcpu=cortex-m3 -mthumb -O2 -std=c++17 -Wall -Wextra \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+            -DZERORING_NO_STD_THREADS=1 -DZERORING_NO_HEAP=1 \
+            -Iinclude -c examples/embedded_static_sram_example.cpp -o /tmp/emb_cm3.o
+          if arm-none-eabi-nm -u /tmp/emb_cm3.o | grep -Eq "(__atomic_.*_8|\bmalloc\b|\bfree\b|\bcalloc\b|\brealloc\b|_Znw|_Zna|_Zdl|_Zda)"; then
+            echo "ERROR: Unexpected 64-bit libatomic or heap symbol on Cortex-M3!"
+            arm-none-eabi-nm -u /tmp/emb_cm3.o
+            exit 1
+          fi
+          cat > /tmp/all_engines_cm3.cpp <<'EOF'
+          #include "zeroring/zeroring.h"
+          alignas(64) std::byte g_s1[4096];
+          alignas(64) std::byte g_s2[4096];
+          alignas(64) std::byte g_s3[256];
+          alignas(64) std::byte g_s4[8192];
+          alignas(64) std::byte g_s5[8192];
+          alignas(64) std::byte g_s6[16384];
+          zeroring::StaticSpscRing<uint32_t, 16> r1;
+          zeroring::StaticMpscRing<std::byte, 256> r2;
+          zeroring::StaticShardedMpscRing<uint32_t, 8, 2> r3;
+          zeroring::StaticMpmcRing<uint32_t, 256, 2> r4;
+          zeroring::StaticPubSubRing<uint32_t, 256> r5;
+          zeroring::StaticChunkPool<uint32_t, 4, 8> r6;
+          zeroring::StaticZeroCopyBroadcast<uint32_t, 4, 4, 8> r7;
+          zeroring::LatestBuffer<uint32_t, 2> r8;
+          struct alignas(32) DmaF32 { uint32_t w[8]; };
+          zeroring::StaticDmaSpscRing<DmaF32, 4, zeroring::CmsisDCacheOps, 32> r9;
+          int probe() {
+            auto s1 = zeroring::ShmSpscRing<uint32_t, 32>::CreateInPlace(g_s1, sizeof(g_s1), 16);
+            auto s2 = zeroring::ShmPubSubRing<uint32_t, 32>::CreateInPlace(g_s2, sizeof(g_s2), 512);
+            auto s3 = zeroring::ShmLatestSlot<uint32_t, 32>::CreateInPlace(g_s3, sizeof(g_s3));
+            zeroring::ShmFramePoolOptions fo{}; fo.frame_bytes = 64; fo.slot_count = 4; fo.max_readers = 2;
+            auto s4 = zeroring::ShmFramePool<uint32_t, 32>::CreateInPlace(g_s4, sizeof(g_s4), fo);
+            zeroring::ShmMpmcSlotOptions so{}; so.payload_size = 32; so.queue_depth = 4; so.max_tracked_consumers = 2;
+            auto s5 = zeroring::ShmMpmcSlotRing<uint32_t, 32>::CreateInPlace(g_s5, sizeof(g_s5), so);
+            zeroring::ShmMpmcVarOptions vo{}; vo.arena_bytes = 512; vo.queue_depth = 4; vo.max_readers = 2; vo.max_tracked_consumers = 2;
+            auto s6 = zeroring::ShmMpmcVarRing<uint32_t, 32>::CreateInPlace(g_s6, sizeof(g_s6), vo);
+            return static_cast<int>(s1.valid()) + static_cast<int>(s2.valid()) + static_cast<int>(s3.valid()) +
+                   static_cast<int>(s4.valid()) + static_cast<int>(s5.valid()) + static_cast<int>(s6.valid()) +
+                   static_cast<int>(r9->valid());
+          }
+          EOF
+          for cpu in cortex-m3 cortex-m7; do
+            arm-none-eabi-g++ -mcpu=${cpu} -mthumb -O2 -std=c++17 -Wall -Wextra \
+              -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+              -DZERORING_NO_STD_THREADS=1 -DZERORING_NO_HEAP=1 \
+              -Iinclude -c /tmp/all_engines_cm3.cpp -o /tmp/all_engines_${cpu}.o
+            if arm-none-eabi-nm -u /tmp/all_engines_${cpu}.o | grep -Eq "(__atomic_.*_8|\bmalloc\b|\bfree\b|\bcalloc\b|\brealloc\b|_Znw|_Zna|_Zdl|_Zda)"; then
+              echo "ERROR: Unexpected 64-bit libatomic or heap symbol across all engines on ${cpu}!"
+              arm-none-eabi-nm -u /tmp/all_engines_${cpu}.o
+              exit 1
+            fi
+          done
+          arm-none-eabi-g++ -mcpu=cortex-m3 -mthumb -O2 -std=c++17 -Wall -Wextra \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+            -DZERORING_NO_STD_THREADS=1 -DZERORING_NO_HEAP=1 \
+            -Iinclude -c examples/shm_ipc_example.cpp -o /tmp/shm_cm3.o
+          if arm-none-eabi-nm -u /tmp/shm_cm3.o | grep -Eq "(__atomic_|\bmalloc\b|\bfree\b|\bcalloc\b|\brealloc\b|_Znw|_Zna|_Zdl|_Zda)"; then
+            echo "ERROR: Unexpected libatomic or heap symbol in 0-CAS SHM ring on Cortex-M3!"
+            arm-none-eabi-nm -u /tmp/shm_cm3.o
+            exit 1
+          fi
+          if arm-none-eabi-objdump -d /tmp/shm_cm3.o | grep -iqE "\b(ldrex|strex)"; then
+            echo "ERROR: Unexpected LDREX/STREX instruction in 0-CAS SHM ring on Cortex-M3!"
+            exit 1
+          fi
 
   sanitizers:
     name: Sanitizers (ASan+UBSan)
@@ -78,7 +241,7 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
         run: |
-          ctest --test-dir build --output-on-failure --no-tests=error -R "mpmc_8x8|mpmc_8x8_variable_packets"
+          ctest --test-dir build --output-on-failure --no-tests=error -R "mpmc_8x8|mpmc_8x8_variable_packets|Concurrent8x8VariableLengthByteFramesZeroSlotMetaWaste"
 
       - name: Test
         env:
@@ -155,9 +318,72 @@ jobs:
         env:
           TSAN_OPTIONS: halt_on_error=1
         run: |
-          ctest --test-dir build --output-on-failure --no-tests=error -R "mpmc_8x8|mpmc_8x8_variable_packets"
+          ctest --test-dir build --output-on-failure --no-tests=error -R "mpmc_8x8|mpmc_8x8_variable_packets|Concurrent8x8VariableLengthByteFramesZeroSlotMetaWaste"
 
       - name: Test
         env:
           TSAN_OPTIONS: halt_on_error=1
         run: ctest --test-dir build --output-on-failure --parallel
+
+  relacy:
+    name: Relacy Weak-Memory Model Checker (28 models x 10k)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build_relacy \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DZERORING_BUILD_TESTS=OFF \
+            -DZERORING_BUILD_EXAMPLES=OFF \
+            -DZERORING_BUILD_BENCHMARKS=OFF \
+            -DZERORING_BUILD_RELACY=ON
+          cmake --build build_relacy --parallel
+
+      - name: Run Relacy strict (28 models x 10,000 schedules)
+        run: |
+          ./build_relacy/relacy/zeroring_relacy_models --mode=strict --iterations=10000
+          ctest --test-dir build_relacy --output-on-failure
+
+  cross-abi-32bit:
+    name: 32-bit Runtime & 64<->32 Cross-ABI SHM IPC
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install 32-bit multilib toolchain
+        run: sudo apt-get update && sudo apt-get install -y g++-multilib
+
+      - name: Build & Run 64-bit <-> 32-bit Cross-ABI SHM Verifier (all 6 SHM engines)
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tools/cross_abi_shm_verify.cpp -pthread -lrt -o /tmp/cross_abi_64
+          g++ -m32 -std=c++17 -O2 -Wall -Wextra -Iinclude tools/cross_abi_shm_verify.cpp -pthread -lrt -o /tmp/cross_abi_32
+          /tmp/cross_abi_64 --mode=write --path=/tmp/zr_abi_64_to_32.shm
+          /tmp/cross_abi_32 --mode=read  --path=/tmp/zr_abi_64_to_32.shm
+          /tmp/cross_abi_32 --mode=write --path=/tmp/zr_abi_32_to_64.shm
+          /tmp/cross_abi_64 --mode=read  --path=/tmp/zr_abi_32_to_64.shm
+
+  fuzz-smoke:
+    name: LibFuzzer Coverage-Guided Smoke (ASan+UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Build & Run LibFuzzer Smoke (5,000 runs each)
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S . -B build_fuzz \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DZERORING_BUILD_TESTS=OFF \
+            -DZERORING_BUILD_EXAMPLES=OFF \
+            -DZERORING_BUILD_BENCHMARKS=OFF \
+            -DZERORING_BUILD_FUZZERS=ON
+          cmake --build build_fuzz --parallel
+          ./build_fuzz/fuzz/shm_corruption_fuzzer -runs=5000 -max_len=2048
+          ./build_fuzz/fuzz/var_ring_ops_fuzzer -runs=5000 -max_len=256

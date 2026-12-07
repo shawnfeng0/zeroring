@@ -1,4 +1,9 @@
 @PACKAGE_INIT@
 
+include(CMakeFindDependencyMacro)
+if(@ZERORING_LINK_THREADS@)
+    find_dependency(Threads)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/zeroringTargets.cmake")
 check_required_components(zeroring)

@@ -10,4 +10,10 @@ foreach(EXAMPLE_SOURCE IN LISTS EXAMPLE_SOURCES)
         PRIVATE 
             zeroring
     )
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(${EXAMPLE_NAME} PRIVATE rt)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${EXAMPLE_NAME} PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion)
+    endif()
 endforeach()

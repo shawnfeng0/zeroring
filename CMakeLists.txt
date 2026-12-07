@@ -1,16 +1,26 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(zeroring
+    VERSION 0.1.0
     DESCRIPTION "A high-performance lock-free queue library"
     LANGUAGES CXX
 )
 
 
 
-# Core Settings
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+set(ZERORING_TOP_LEVEL OFF)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(ZERORING_TOP_LEVEL ON)
+endif()
+
+# Core Settings (only set global defaults when building top-level so parent projects are never polluted)
+if(ZERORING_TOP_LEVEL)
+    if(NOT DEFINED CMAKE_CXX_STANDARD)
+        set(CMAKE_CXX_STANDARD 17)
+    endif()
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_CXX_EXTENSIONS OFF)
+endif()
 
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND CMAKE_CXX_FLAGS MATCHES "(^| )-m32($| )")
     message(WARNING
@@ -19,17 +29,14 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND CMAKE_CXX_FL
 endif()
 
 
-set(ZERORING_TOP_LEVEL OFF)
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    set(ZERORING_TOP_LEVEL ON)
-endif()
-
-
 # User options
 option(ZERORING_BUILD_TESTS "Build zeroring tests" ${ZERORING_TOP_LEVEL})
 option(ZERORING_BUILD_EXAMPLES "Build zeroring examples" ${ZERORING_TOP_LEVEL})
 option(ZERORING_BUILD_BENCHMARKS "Build zeroring benchmarks" ${ZERORING_TOP_LEVEL})
 option(ZERORING_BUILD_RELACY "Build Relacy model checks" OFF)
+option(ZERORING_BUILD_FUZZERS "Build Clang LibFuzzer targets" OFF)
+option(ZERORING_INSTALL "Generate CMake install rules for zeroring" ${ZERORING_TOP_LEVEL})
+option(ZERORING_LINK_THREADS "Link Threads::Threads into zeroring interface target" ON)
 option(ZERORING_RELACY_PATCH_MACOS_ARM64_UCONTEXT "Patch Relacy platform backend on macOS arm64 to avoid runtime crashes" ON)
 set(ZERORING_RELACY_PATH "" CACHE PATH "Path to Relacy repository root")
 set(ZERORING_RELACY_GIT_REPOSITORY "https://github.com/dvyukov/relacy.git" CACHE STRING "Relacy git repository used for auto-fetch")
@@ -40,6 +47,13 @@ set(ZERORING_RELACY_GIT_TAG "master" CACHE STRING "Relacy git tag/branch used fo
 add_library(zeroring INTERFACE)
 add_library(zeroring::zeroring ALIAS zeroring)
 
+target_compile_features(zeroring INTERFACE cxx_std_17)
+
+if(ZERORING_LINK_THREADS)
+    find_package(Threads REQUIRED)
+    target_link_libraries(zeroring INTERFACE Threads::Threads)
+endif()
+
 target_include_directories(zeroring INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
@@ -47,26 +61,37 @@ target_include_directories(zeroring INTERFACE
 
 
 # Testing
-if(ZERORING_BUILD_TESTS)
+if(ZERORING_BUILD_TESTS OR ZERORING_BUILD_RELACY)
     enable_testing()
-    
-    # Retrieve GoogleTest dependency locally
-    include(FetchContent)
-    FetchContent_Declare(
-        googletest
-        URL https://github.com/google/googletest/archive/refs/tags/v1.14.0.tar.gz
-        EXCLUDE_FROM_ALL
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    )
-    
-    # Prevent overriding parent project's linker settings on Windows
-    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-    
-    # Disable GoogleTest installation and testing to hide its targets
-    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
-    set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
-    
-    FetchContent_MakeAvailable(googletest)
+endif()
+
+if(ZERORING_BUILD_TESTS)
+    find_package(GTest QUIET)
+    if(NOT GTest_FOUND)
+        # Retrieve GoogleTest dependency locally
+        include(FetchContent)
+        set(_zr_fc_gtest_extra)
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
+            list(APPEND _zr_fc_gtest_extra EXCLUDE_FROM_ALL)
+        endif()
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+            list(APPEND _zr_fc_gtest_extra DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+        endif()
+        FetchContent_Declare(
+            googletest
+            URL https://github.com/google/googletest/archive/refs/tags/v1.14.0.tar.gz
+            ${_zr_fc_gtest_extra}
+        )
+
+        # Prevent overriding parent project's linker settings on Windows
+        set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+
+        # Disable GoogleTest installation and testing to hide its targets
+        set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+        set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+
+        FetchContent_MakeAvailable(googletest)
+    endif()
 
     add_subdirectory(tests)
 endif()
@@ -88,12 +113,16 @@ if(ZERORING_BUILD_RELACY)
         include(FetchContent)
         message(STATUS "ZERORING_RELACY_PATH is empty or invalid, auto-fetching Relacy from ${ZERORING_RELACY_GIT_REPOSITORY} (${ZERORING_RELACY_GIT_TAG})")
 
+        set(_zr_fc_relacy_extra)
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
+            list(APPEND _zr_fc_relacy_extra EXCLUDE_FROM_ALL)
+        endif()
         FetchContent_Declare(
             zeroring_relacy_dep
             GIT_REPOSITORY ${ZERORING_RELACY_GIT_REPOSITORY}
             GIT_TAG ${ZERORING_RELACY_GIT_TAG}
             GIT_SHALLOW TRUE
-            EXCLUDE_FROM_ALL
+            ${_zr_fc_relacy_extra}
         )
 
         FetchContent_GetProperties(zeroring_relacy_dep)
@@ -132,50 +161,67 @@ if(ZERORING_BUILD_RELACY)
     add_subdirectory(relacy)
 endif()
 
+if(ZERORING_BUILD_FUZZERS)
+    add_subdirectory(fuzz)
+endif()
+
 # Installation rules
-include(GNUInstallDirs)
-include(CMakePackageConfigHelpers)
+if(ZERORING_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
 
-set(ZERORING_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/zeroring" CACHE PATH "Installation directory for CMake package config files")
+    set(ZERORING_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/zeroring" CACHE PATH "Installation directory for CMake package config files")
 
-# Install the headers
-install(
-    DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/zeroring"
-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-    FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
-)
+    # Install the headers
+    install(
+        DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/zeroring"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+        FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
+    )
 
-# Install the target
-install(
-    TARGETS zeroring
-    EXPORT zeroringTargets
-)
+    # Install the target
+    install(
+        TARGETS zeroring
+        EXPORT zeroringTargets
+    )
 
-# Install export configuration
-install(
-    EXPORT zeroringTargets
-    FILE zeroringTargets.cmake
-    NAMESPACE zeroring::
-    DESTINATION "${ZERORING_INSTALL_CMAKEDIR}"
-)
+    # Install export configuration
+    install(
+        EXPORT zeroringTargets
+        FILE zeroringTargets.cmake
+        NAMESPACE zeroring::
+        DESTINATION "${ZERORING_INSTALL_CMAKEDIR}"
+    )
 
-# Generate and install package config file
-configure_package_config_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/zeroringConfig.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/zeroringConfig.cmake"
-    INSTALL_DESTINATION "${ZERORING_INSTALL_CMAKEDIR}"
-)
-
-# Generate version file
-write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/zeroringConfigVersion.cmake"
-    VERSION 1.0.0
-    COMPATIBILITY SameMajorVersion
-)
-
-install(
-    FILES
+    # Generate and install package config file
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/zeroringConfig.cmake.in"
         "${CMAKE_CURRENT_BINARY_DIR}/zeroringConfig.cmake"
+        INSTALL_DESTINATION "${ZERORING_INSTALL_CMAKEDIR}"
+    )
+
+    # Generate architecture-independent version file (header-only library)
+    write_basic_package_version_file(
         "${CMAKE_CURRENT_BINARY_DIR}/zeroringConfigVersion.cmake"
-    DESTINATION "${ZERORING_INSTALL_CMAKEDIR}"
-)
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMinorVersion
+        ARCH_INDEPENDENT
+    )
+
+    install(
+        FILES
+            "${CMAKE_CURRENT_BINARY_DIR}/zeroringConfig.cmake"
+            "${CMAKE_CURRENT_BINARY_DIR}/zeroringConfigVersion.cmake"
+        DESTINATION "${ZERORING_INSTALL_CMAKEDIR}"
+    )
+
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/zeroring.pc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/zeroring.pc"
+        @ONLY
+    )
+    install(
+        FILES "${CMAKE_CURRENT_BINARY_DIR}/zeroring.pc"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+    )
+endif()
