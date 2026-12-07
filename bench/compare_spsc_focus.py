@@ -261,7 +261,7 @@ def write_markdown(path: Path, args: argparse.Namespace, metrics: List[MetricCom
         "## Command",
         "",
         "```bash",
-        f"python3 bench/compare_v3_spsc_focus.py --before-bin={args.before_bin} --after-bin={args.after_bin} --iters={args.iters} --batch-iters={args.batch_iters} --batch-size={args.batch_size} --capacity={args.capacity} --runs={args.runs} --warmup={args.warmup} --repetitions={args.repetitions}",
+        f"python3 bench/compare_spsc_focus.py --before-bin={args.before_bin} --after-bin={args.after_bin} --iters={args.iters} --batch-iters={args.batch_iters} --batch-size={args.batch_size} --capacity={args.capacity} --runs={args.runs} --warmup={args.warmup} --repetitions={args.repetitions}",
         "```",
         "",
         "## Metric summary",

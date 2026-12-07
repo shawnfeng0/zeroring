@@ -19,15 +19,11 @@ RATIO_LINE_RE = re.compile(r"^(?P<name>[a-z0-9_]+)=(?P<value>[0-9.]+)$")
 class SweepConfig:
     wait_strategy: str
     spin_limit: int
-    yield_after: int
     park_us: int
 
     @property
     def label(self) -> str:
-        return (
-            f"{self.wait_strategy}:spin={self.spin_limit}:"
-            f"yield={self.yield_after}:park_us={self.park_us}"
-        )
+        return f"{self.wait_strategy}:spin={self.spin_limit}:park_us={self.park_us}"
 
 
 @dataclass(frozen=True)
@@ -96,28 +92,18 @@ def parse_args() -> argparse.Namespace:
 def build_configs() -> List[SweepConfig]:
     configs: List[SweepConfig] = []
     configs.extend(
-        SweepConfig(wait_strategy="busyspin", spin_limit=64, yield_after=0, park_us=0)
-        for _ in range(1)
-    )
-    configs.extend(
-        SweepConfig(wait_strategy="yield", spin_limit=64, yield_after=0, park_us=0)
-        for _ in range(1)
-    )
-    configs.extend(
-        SweepConfig(wait_strategy="park", spin_limit=64, yield_after=0, park_us=park_us)
+        SweepConfig(wait_strategy="park", spin_limit=0, park_us=park_us)
         for park_us in (0, 1, 5, 50)
     )
     for spin_limit in (16, 64, 256, 1024):
-        for yield_after in (0, 32, 128):
-            for park_us in (0, 1, 5, 50):
-                configs.append(
-                    SweepConfig(
-                        wait_strategy="hybrid",
-                        spin_limit=spin_limit,
-                        yield_after=yield_after,
-                        park_us=park_us,
-                    )
+        for park_us in (0, 1, 5, 50):
+            configs.append(
+                SweepConfig(
+                    wait_strategy="spin",
+                    spin_limit=spin_limit,
+                    park_us=park_us,
                 )
+            )
     # Deduplicate while preserving order.
     deduped: List[SweepConfig] = []
     seen = set()
@@ -130,7 +116,7 @@ def build_configs() -> List[SweepConfig]:
 
 
 def default_config() -> SweepConfig:
-    return SweepConfig(wait_strategy="hybrid", spin_limit=64, yield_after=0, park_us=50)
+    return SweepConfig(wait_strategy="park", spin_limit=0, park_us=50)
 
 
 def parse_metric_body(body: str) -> Dict[str, float]:
@@ -196,7 +182,6 @@ def run_bench(
         f"--warmup={warmup}",
         f"--wait-strategy={config.wait_strategy}",
         f"--spin-limit={config.spin_limit}",
-        f"--yield-after={config.yield_after}",
         f"--park-us={config.park_us}",
     ]
     completed = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -292,7 +277,6 @@ def write_csv(path: Path, quick: Sequence[SweepResult], stable: Sequence[StableC
                 "label",
                 "wait_strategy",
                 "spin_limit",
-                "yield_after",
                 "park_us",
                 "threaded_compat_ratio",
                 "threaded_compat_best",
@@ -309,7 +293,6 @@ def write_csv(path: Path, quick: Sequence[SweepResult], stable: Sequence[StableC
                     result.config.label,
                     result.config.wait_strategy,
                     result.config.spin_limit,
-                    result.config.yield_after,
                     result.config.park_us,
                     f"{result.threaded_compat_ratio:.3f}",
                     f"{result.threaded_compat_best:.2f}",
@@ -326,7 +309,6 @@ def write_csv(path: Path, quick: Sequence[SweepResult], stable: Sequence[StableC
                     result.config.label,
                     result.config.wait_strategy,
                     result.config.spin_limit,
-                    result.config.yield_after,
                     result.config.park_us,
                     f"{result.threaded_compat_ratio_avg:.3f}",
                     f"{result.threaded_compat_best_avg:.2f}",
@@ -346,7 +328,7 @@ def write_markdown(path: Path, args: argparse.Namespace, quick: Sequence[SweepRe
         "## Quick sweep command",
         "",
         "```bash",
-        f"python3 bench/sweep_v3_spsc_wait_params.py --bench-bin={args.bench_bin} --iters={args.iters} --batch-iters={args.batch_iters} --batch-size={args.batch_size} --capacity={args.capacity} --runs={args.runs} --warmup={args.warmup} --top-k={args.top_k} --stable-repetitions={args.stable_repetitions} --stable-iters={args.stable_iters} --stable-batch-iters={args.stable_batch_iters} --stable-runs={args.stable_runs} --stable-warmup={args.stable_warmup}",
+        f"python3 bench/sweep_spsc_wait_params.py --bench-bin={args.bench_bin} --iters={args.iters} --batch-iters={args.batch_iters} --batch-size={args.batch_size} --capacity={args.capacity} --runs={args.runs} --warmup={args.warmup} --top-k={args.top_k} --stable-repetitions={args.stable_repetitions} --stable-iters={args.stable_iters} --stable-batch-iters={args.stable_batch_iters} --stable-runs={args.stable_runs} --stable-warmup={args.stable_warmup}",
         "```",
         "",
         "## Top quick sweep results",

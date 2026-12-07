@@ -1,6 +1,7 @@
-#include "zeroring/queue/mpmc_slot_ring.h"
-#include "zeroring/queue/mpmc_varslot_ring.h"
-#include "zeroring/queue/spsc_ring.h"
+#include "bench_common.h"
+#include "zeroring/mpmc_ring.h"
+#include "zeroring/mpsc_ring.h"
+#include "zeroring/spsc_ring.h"
 
 // Rigtorp's MPMCQueue
 #include <rigtorp/MPMCQueue.h>
@@ -19,23 +20,25 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using zeroring::bench::BenchMessage;
+using zeroring::bench::CaseConfig;
+using zeroring::bench::Clock;
+using zeroring::bench::MergeSamples;
+using zeroring::bench::NowNs;
+using zeroring::bench::PercentileUs;
 
 struct BenchOptions {
   size_t messages_per_producer = 100000;
   size_t queue_capacity = 65536;
   size_t sample_stride = 64;
-};
-
-struct CaseConfig {
-  size_t producers;
-  size_t consumers;
 };
 
 struct CaseResult {
@@ -52,213 +55,145 @@ struct CaseResult {
   std::string status{"OK"};
 };
 
-template <size_t PayloadBytes>
-struct BenchMessage {
-  static_assert(PayloadBytes >= 16, "Payload must be at least 16 bytes for timestamps");
-
-  uint64_t sequence{};
-  uint64_t send_ns{};
-  std::array<uint8_t, PayloadBytes - 16> payload{};
-};
-
-uint64_t NowNs() {
-  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
-}
-
-double PercentileUs(std::vector<uint64_t> samples_ns, const double p) {
-  if (samples_ns.empty()) return std::numeric_limits<double>::quiet_NaN();
-
-  const auto idx = static_cast<size_t>((p / 100.0) * static_cast<double>(samples_ns.size() - 1));
-  std::nth_element(samples_ns.begin(), samples_ns.begin() + static_cast<std::ptrdiff_t>(idx), samples_ns.end());
-  return static_cast<double>(samples_ns[idx]) / 1000.0;
-}
-
-void MergeSamples(const std::vector<std::vector<uint64_t>>& local_samples, std::vector<uint64_t>* merged) {
-  size_t total = 0;
-  for (const auto& s : local_samples) total += s.size();
-  merged->clear();
-  merged->reserve(total);
-  for (const auto& s : local_samples) {
-    merged->insert(merged->end(), s.begin(), s.end());
+template <typename QueueType, typename Message>
+std::shared_ptr<QueueType> MakeBenchQueue(size_t capacity) {
+  if constexpr (std::is_same_v<QueueType, zeroring::SpscRing<Message>>) {
+    zeroring::SpscOptions opt;
+    opt.capacity = capacity;
+    opt.enable_notify = false;
+    return QueueType::Create(opt);
+  } else if constexpr (std::is_same_v<QueueType, zeroring::MpscRing<Message>>) {
+    zeroring::MpscOptions opt;
+    opt.capacity = capacity;
+    opt.enable_notify = false;
+    return QueueType::Create(opt);
+  } else if constexpr (std::is_same_v<QueueType, zeroring::MpmcRing<Message>>) {
+    zeroring::MpmcOptions opt;
+    opt.capacity = capacity;
+    opt.enable_notify = false;
+    return QueueType::Create(opt);
+  } else {
+    return QueueType::Create(capacity);
   }
 }
 
-// Wrapper for rigtorp::MPMCQueue to fit our benchmark API
+// Wrapper for rigtorp::MPMCQueue matching zeroring v0.1 benchmark interface
 template <typename T>
 struct RigtorpWrapper {
-    rigtorp::MPMCQueue<T> queue_;
+  rigtorp::MPMCQueue<T> queue_;
+  std::atomic<bool> closed_{false};
 
-    explicit RigtorpWrapper(size_t capacity) : queue_(capacity) {}
+  explicit RigtorpWrapper(size_t capacity) : queue_(capacity) {}
 
-    static std::shared_ptr<RigtorpWrapper> Create(size_t cap) {
-        return std::make_shared<RigtorpWrapper>(cap);
+  static std::shared_ptr<RigtorpWrapper> Create(size_t cap) { return std::make_shared<RigtorpWrapper>(cap); }
+  void close() noexcept { closed_.store(true, std::memory_order_release); }
+  bool is_closed() const noexcept { return closed_.load(std::memory_order_acquire); }
+
+  struct Producer {
+    std::shared_ptr<RigtorpWrapper> q;
+    explicit Producer(std::shared_ptr<RigtorpWrapper> q) : q(std::move(q)) {}
+    void push(const T& val) { q->queue_.push(val); }
+  };
+
+  struct Batch {
+    T item{};
+    bool valid{false};
+    bool yielded{false};
+
+    explicit operator bool() const noexcept { return valid; }
+    zeroring::Chunk<T> next() noexcept {
+      if (!valid || yielded) return {};
+      yielded = true;
+      return {&item, 1};
+    }
+    void release() noexcept { valid = false; }
+  };
+
+  struct Consumer {
+    std::shared_ptr<RigtorpWrapper> q;
+    explicit Consumer(std::shared_ptr<RigtorpWrapper> q) : q(std::move(q)) {}
+
+    Batch try_read() noexcept {
+      Batch b;
+      if (q->queue_.try_pop(b.item)) {
+        b.valid = true;
+      }
+      return b;
     }
 
-    void Notify() {} // rigtorp handles thread wait/wake by itself or doesn't need to be flushed manually in our test
-
-    struct Reservation {
-        T data[1]; // simplified layout
-        explicit operator bool() const noexcept { return true; }
-    };
-
-    struct DataPacket {
-        T data[1];
-        size_t size = 1;
-        explicit operator bool() const noexcept { return size > 0; }
-
-        struct PacketInfo {
-            size_t size;
-            T* data;
-
-            explicit operator bool() const noexcept { return size > 0; }
-        };
-
-        PacketInfo next() {
-            if (size == 0) return {0, nullptr};
-            size = 0;
-            return {1, data};
-        }
-    };
-
-    struct Producer {
-        std::shared_ptr<RigtorpWrapper> q;
-        explicit Producer(std::shared_ptr<RigtorpWrapper> q) : q(std::move(q)) {}
-
-        Reservation ReserveOrWait(size_t /* size */) {
-            return Reservation{};
-        }
-
-        void Commit(Reservation& res, size_t /* real_size */) {
-            q->queue_.push(res.data[0]);
-        }
-
-        void Flush() {}
-    };
-
-    struct Consumer {
-        std::shared_ptr<RigtorpWrapper> q;
-        explicit Consumer(std::shared_ptr<RigtorpWrapper> q) : q(std::move(q)) {}
-
-        template <typename F>
-        DataPacket ReadOrWait(std::chrono::milliseconds /* timeout */, F condition) {
-            DataPacket pkt;
-            auto try_read = [&]() {
-                T val;
-                if (q->queue_.try_pop(val)) {
-                    pkt.data[0] = val;
-                    return true;
-                }
-                return false;
-            };
-
-            while (!try_read()) {
-                if (condition()) {
-                    pkt.size = 0;
-                    return pkt;
-                }
-                std::this_thread::yield();
-            }
-            pkt.size = 1;
-            return pkt;
-        }
-
-        void Release(const DataPacket& /* pkt */) {}
-    };
+    Batch read_for(std::chrono::milliseconds timeout) noexcept {
+      const auto deadline = Clock::now() + timeout;
+      while (true) {
+        if (auto b = try_read()) return b;
+        if (q->is_closed() || Clock::now() >= deadline) return {};
+        std::this_thread::yield();
+      }
+    }
+  };
 };
 
-// Wrapper for moodycamel::BlockingConcurrentQueue to fit our benchmark API
+// Wrapper for moodycamel::ConcurrentQueue matching zeroring v0.1 benchmark interface
 template <typename T>
 struct MoodycamelWrapper {
-    static constexpr size_t kBatchSize = 32;
+  static constexpr size_t kBatchSize = 32;
 
-    moodycamel::ConcurrentQueue<T> queue_;
+  moodycamel::ConcurrentQueue<T> queue_;
+  std::atomic<bool> closed_{false};
 
-    explicit MoodycamelWrapper(size_t capacity) : queue_(capacity) {}
+  explicit MoodycamelWrapper(size_t capacity) : queue_(capacity) {}
 
-    static std::shared_ptr<MoodycamelWrapper> Create(size_t cap) {
-        return std::make_shared<MoodycamelWrapper>(cap);
+  static std::shared_ptr<MoodycamelWrapper> Create(size_t cap) { return std::make_shared<MoodycamelWrapper>(cap); }
+  void close() noexcept { closed_.store(true, std::memory_order_release); }
+  bool is_closed() const noexcept { return closed_.load(std::memory_order_acquire); }
+
+  struct Producer {
+    std::shared_ptr<MoodycamelWrapper> q;
+    moodycamel::ProducerToken token;
+
+    explicit Producer(std::shared_ptr<MoodycamelWrapper> q) : q(std::move(q)), token(this->q->queue_) {}
+    void push(const T& val) { q->queue_.enqueue(token, val); }
+  };
+
+  struct Batch {
+    std::array<T, kBatchSize> data{};
+    size_t count{0};
+    bool yielded{false};
+
+    explicit operator bool() const noexcept { return count > 0; }
+    zeroring::Chunk<T> next() noexcept {
+      if (count == 0 || yielded) return {};
+      yielded = true;
+      return {data.data(), count};
+    }
+    void release() noexcept { count = 0; }
+  };
+
+  struct Consumer {
+    std::shared_ptr<MoodycamelWrapper> q;
+    moodycamel::ConsumerToken token;
+
+    explicit Consumer(std::shared_ptr<MoodycamelWrapper> q) : q(std::move(q)), token(this->q->queue_) {}
+
+    Batch try_read() noexcept {
+      Batch b;
+      b.count = q->queue_.try_dequeue_bulk(token, b.data.data(), kBatchSize);
+      return b;
     }
 
-    void Notify() {}
-
-    struct Reservation {
-        T data[1];
-        explicit operator bool() const noexcept { return true; }
-    };
-
-    struct DataPacket {
-        std::array<T, kBatchSize> data{};
-        size_t size = 0;
-        explicit operator bool() const noexcept { return size > 0; }
-
-        struct PacketInfo {
-            size_t size;
-            T* data;
-
-            explicit operator bool() const noexcept { return size > 0; }
-        };
-
-        PacketInfo next() {
-            if (size == 0) return {0, nullptr};
-            const auto packet_size = size;
-            size = 0;
-            return {packet_size, data.data()};
-        }
-    };
-
-    struct Producer {
-        std::shared_ptr<MoodycamelWrapper> q;
-        moodycamel::ProducerToken token;
-
-        explicit Producer(std::shared_ptr<MoodycamelWrapper> q) : q(std::move(q)), token(this->q->queue_) {}
-
-        Reservation ReserveOrWait(size_t /* size */) {
-            return Reservation{};
-        }
-
-        void Commit(Reservation& res, size_t /* real_size */) {
-            q->queue_.enqueue(token, res.data[0]);
-        }
-
-        void Flush() {}
-    };
-
-    struct Consumer {
-        std::shared_ptr<MoodycamelWrapper> q;
-        moodycamel::ConsumerToken token;
-
-        explicit Consumer(std::shared_ptr<MoodycamelWrapper> q) : q(std::move(q)), token(this->q->queue_) {}
-
-        template <typename F>
-        DataPacket ReadOrWait(std::chrono::milliseconds timeout, F condition) {
-            DataPacket pkt;
-            const auto deadline = Clock::now() + timeout;
-
-            while (true) {
-                pkt.size = q->queue_.try_dequeue_bulk(token, pkt.data.data(), kBatchSize);
-                if (pkt.size > 0) {
-                    return pkt;
-                }
-
-                if (condition()) {
-                    pkt.size = 0;
-                    return pkt;
-                }
-
-                if (Clock::now() >= deadline) {
-                    return pkt;
-                }
-
-                std::this_thread::yield();
-            }
-        }
-
-        void Release(const DataPacket& /* pkt */) {}
-    };
+    Batch read_for(std::chrono::milliseconds timeout) noexcept {
+      const auto deadline = Clock::now() + timeout;
+      while (true) {
+        if (auto b = try_read()) return b;
+        if (q->is_closed() || Clock::now() >= deadline) return {};
+        std::this_thread::yield();
+      }
+    }
+  };
 };
 
 template <typename QueueType, size_t PayloadBytes>
-CaseResult RunOne(const std::string& queue_name, const CaseConfig& cfg, const BenchOptions& opt, const bool valid_config) {
+CaseResult RunOne(const std::string& queue_name, const CaseConfig& cfg, const BenchOptions& opt,
+                  const bool valid_config) {
   using Message = BenchMessage<PayloadBytes>;
 
   CaseResult result;
@@ -275,9 +210,9 @@ CaseResult RunOne(const std::string& queue_name, const CaseConfig& cfg, const Be
     return result;
   }
 
-  auto queue = QueueType::Create(opt.queue_capacity);
+  auto queue = MakeBenchQueue<QueueType, Message>(opt.queue_capacity);
   std::atomic<uint64_t> consumed{0};
-  std::atomic<size_t> active_producers{cfg.producers};
+  std::atomic<size_t> finished_producers{0};
 
   std::vector<std::vector<uint64_t>> local_samples(cfg.consumers);
 
@@ -289,18 +224,17 @@ CaseResult RunOne(const std::string& queue_name, const CaseConfig& cfg, const Be
     producers.emplace_back([&, producer_id] {
       typename QueueType::Producer producer(queue);
       for (size_t i = 0; i < opt.messages_per_producer; ++i) {
-        auto reservation = producer.ReserveOrWait(1);
-        auto& msg = reservation.data[0];
+        Message msg;
         msg.sequence = producer_id * opt.messages_per_producer + i;
         msg.send_ns = NowNs();
         if constexpr (PayloadBytes > 16) {
           msg.payload[0] = static_cast<uint8_t>(producer_id & 0xFF);
         }
-        producer.Commit(reservation, 1);
+        producer.push(msg);
       }
-      producer.Flush();
-      active_producers.fetch_sub(1, std::memory_order_release);
-      queue->Notify();
+      if (finished_producers.fetch_add(1, std::memory_order_acq_rel) + 1 == cfg.producers) {
+        queue->close();
+      }
     });
   }
 
@@ -312,17 +246,15 @@ CaseResult RunOne(const std::string& queue_name, const CaseConfig& cfg, const Be
       auto& samples = local_samples[consumer_id];
 
       while (true) {
-        auto batch = consumer.ReadOrWait(std::chrono::milliseconds(50), [&] {
-          return active_producers.load(std::memory_order_acquire) == 0 &&
-                 consumed.load(std::memory_order_acquire) >= result.total_messages;
-        });
-
+        auto batch = consumer.read_for(std::chrono::milliseconds(50));
         if (!batch) {
-          if (active_producers.load(std::memory_order_acquire) == 0 &&
-              consumed.load(std::memory_order_acquire) >= result.total_messages) {
-            break;
+          if (queue->is_closed()) {
+            auto tail = consumer.try_read();
+            if (!tail) break;
+            batch = std::move(tail);
+          } else {
+            continue;
           }
-          continue;
         }
 
         while (auto packet = batch.next()) {
@@ -335,13 +267,12 @@ CaseResult RunOne(const std::string& queue_name, const CaseConfig& cfg, const Be
           }
         }
 
-        consumer.Release(batch);
+        batch.release();
       }
     });
   }
 
   for (auto& t : producers) t.join();
-  queue->Notify();
   for (auto& t : consumers) t.join();
 
   const auto end_time = Clock::now();
@@ -374,30 +305,30 @@ void RunMatrixForPayload(const BenchOptions& opt, std::vector<CaseResult>* out_r
   }};
 
   for (const auto& cfg : configs) {
-    out_results->push_back(RunOne<zeroring::spsc::Mq<BenchMessage<PayloadBytes>>, PayloadBytes>(
+    out_results->push_back(RunOne<zeroring::SpscRing<BenchMessage<PayloadBytes>>, PayloadBytes>(
         "spsc", cfg, opt, cfg.producers == 1 && cfg.consumers == 1));
 
+    out_results->push_back(RunOne<zeroring::MpscRing<BenchMessage<PayloadBytes>>, PayloadBytes>("mpsc_frame", cfg, opt,
+                                                                                                cfg.consumers == 1));
 
-    out_results->push_back(RunOne<zeroring::mpmc::SlotMq<BenchMessage<PayloadBytes>>, PayloadBytes>(
-        "mpmc_slot", cfg, opt, true));
+    out_results->push_back(
+        RunOne<zeroring::MpmcRing<BenchMessage<PayloadBytes>>, PayloadBytes>("mpmc_frame", cfg, opt, true));
 
-    out_results->push_back(RunOne<zeroring::mpmc::VarSlotMq<BenchMessage<PayloadBytes>>, PayloadBytes>(
-        "mpmc_varslot", cfg, opt, true));
+    out_results->push_back(RunOne<RigtorpWrapper<BenchMessage<PayloadBytes>>, PayloadBytes>("rigtorp", cfg, opt, true));
 
-    out_results->push_back(RunOne<RigtorpWrapper<BenchMessage<PayloadBytes>>, PayloadBytes>(
-        "rigtorp", cfg, opt, true));
-
-    out_results->push_back(RunOne<MoodycamelWrapper<BenchMessage<PayloadBytes>>, PayloadBytes>(
-        "concurrentqueue", cfg, opt, true));
+    out_results->push_back(
+        RunOne<MoodycamelWrapper<BenchMessage<PayloadBytes>>, PayloadBytes>("concurrentqueue", cfg, opt, true));
   }
 }
 
 void PrintCsv(std::ostream& os, const std::vector<CaseResult>& results) {
-  os << "queue,payload_bytes,producers,consumers,messages_per_producer,total_messages,throughput_mps,p50_us,p99_us,status\n";
+  os << "queue,payload_bytes,producers,consumers,messages_per_producer,total_messages,throughput_mps,p50_us,p99_us,"
+        "status\n";
   os << std::fixed << std::setprecision(2);
   for (const auto& r : results) {
-    os << r.queue_name << ',' << r.payload_bytes << ',' << r.producers << ',' << r.consumers << ',' << r.messages_per_producer
-       << ',' << r.total_messages << ',' << r.throughput_mps << ',' << r.p50_us << ',' << r.p99_us << ',' << r.status << '\n';
+    os << r.queue_name << ',' << r.payload_bytes << ',' << r.producers << ',' << r.consumers << ','
+       << r.messages_per_producer << ',' << r.total_messages << ',' << r.throughput_mps << ',' << r.p50_us << ','
+       << r.p99_us << ',' << r.status << '\n';
   }
 }
 
@@ -433,7 +364,7 @@ int main(int argc, char** argv) {
   const auto opt = ParseArgs(argc, argv, &csv_out);
 
   std::vector<CaseResult> results;
-  results.reserve(45);
+  results.reserve(90);
 
   RunMatrixForPayload<16>(opt, &results);
   RunMatrixForPayload<64>(opt, &results);
@@ -454,12 +385,11 @@ int main(int argc, char** argv) {
 
   for (const auto& r : results) {
     if (r.status != "OK" && r.status != "SKIP_UNSUPPORTED_CONFIG") {
-      std::cerr << "Benchmark encountered failure case: " << r.queue_name << " payload=" << r.payload_bytes << " cfg="
-                << r.producers << "x" << r.consumers << " status=" << r.status << "\n";
+      std::cerr << "Benchmark encountered failure case: " << r.queue_name << " payload=" << r.payload_bytes
+                << " cfg=" << r.producers << "x" << r.consumers << " status=" << r.status << "\n";
       return 1;
     }
   }
 
   return 0;
 }
-

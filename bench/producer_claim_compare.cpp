@@ -1,6 +1,3 @@
-#include "zeroring/queue/mpmc_slot_ring.h"
-#include "zeroring/queue/mpmc_varslot_ring.h"
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -18,9 +15,17 @@
 #include <thread>
 #include <vector>
 
+#include "bench_common.h"
+#include "zeroring/mpmc_ring.h"
+
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using zeroring::bench::BenchMessage;
+using zeroring::bench::CaseConfig;
+using zeroring::bench::Clock;
+using zeroring::bench::MergeSamples;
+using zeroring::bench::NowNs;
+using zeroring::bench::PercentileUs;
 
 struct BenchOptions {
   size_t messages_per_producer = 50000;
@@ -28,11 +33,6 @@ struct BenchOptions {
   size_t sample_stride = 256;
   std::vector<size_t> reserve_sizes{1, 2, 4, 8, 16, 32};
   std::string config_filter;
-};
-
-struct CaseConfig {
-  size_t producers;
-  size_t consumers;
 };
 
 struct CaseResult {
@@ -50,35 +50,12 @@ struct CaseResult {
   std::string status{"OK"};
 };
 
-template <size_t PayloadBytes>
-struct BenchMessage {
-  static_assert(PayloadBytes >= 16, "Payload must be at least 16 bytes");
-
-  std::uint64_t sequence{};
-  std::uint64_t send_ns{};
-  std::array<std::uint8_t, PayloadBytes - 16> payload{};
-};
-
-std::uint64_t NowNs() {
-  return static_cast<std::uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
-}
-
-double PercentileUs(std::vector<std::uint64_t> samples_ns, const double p) {
-  if (samples_ns.empty()) return std::numeric_limits<double>::quiet_NaN();
-  const auto idx = static_cast<size_t>((p / 100.0) * static_cast<double>(samples_ns.size() - 1));
-  std::nth_element(samples_ns.begin(), samples_ns.begin() + static_cast<std::ptrdiff_t>(idx), samples_ns.end());
-  return static_cast<double>(samples_ns[idx]) / 1000.0;
-}
-
-std::vector<size_t> ParseSizeList(const std::string &text) {
+std::vector<size_t> ParseSizeList(const std::string& text) {
   std::vector<size_t> values;
   std::stringstream ss(text);
   std::string token;
   while (std::getline(ss, token, ',')) {
-    if (token.empty()) {
-      continue;
-    }
+    if (token.empty()) continue;
     const auto value = static_cast<size_t>(std::stoull(token));
     if (value == 0) {
       std::cerr << "--reserve-sizes expects positive integers\n";
@@ -93,52 +70,27 @@ std::vector<size_t> ParseSizeList(const std::string &text) {
   return values;
 }
 
-void MergeSamples(const std::vector<std::vector<std::uint64_t>> &local_samples, std::vector<std::uint64_t> *merged) {
-  size_t total = 0;
-  for (const auto &samples : local_samples) total += samples.size();
-  merged->clear();
-  merged->reserve(total);
-  for (const auto &samples : local_samples) {
-    merged->insert(merged->end(), samples.begin(), samples.end());
-  }
-}
-
-template <typename Queue, bool IsSlot>
+template <typename Queue>
 struct QueueRunner;
 
 template <typename Message>
-struct QueueRunner<zeroring::mpmc::SlotMq<Message>, true> {
-  using Queue = zeroring::mpmc::SlotMq<Message>;
+struct QueueRunner<zeroring::MpmcRing<Message>> {
+  using Queue = zeroring::MpmcRing<Message>;
   using Producer = typename Queue::Producer;
   using Consumer = typename Queue::Consumer;
 
-  static std::shared_ptr<Queue> Create(const BenchOptions &opt, const size_t reserve_size) {
-    return Queue::CreateWithPayload(opt.queue_capacity, reserve_size, false, true);
-  }
-
-  static size_t RealSize(const typename Queue::Reservation &reservation, const size_t claim) {
-    return std::min(claim, reservation.capacity);
-  }
-};
-
-template <typename Message>
-struct QueueRunner<zeroring::mpmc::VarSlotMq<Message>, false> {
-  using Queue = zeroring::mpmc::VarSlotMq<Message>;
-  using Producer = typename Queue::Producer;
-  using Consumer = typename Queue::Consumer;
-
-  static std::shared_ptr<Queue> Create(const BenchOptions &opt, const size_t) {
-    return Queue::Create(opt.queue_capacity, false, true);
-  }
-
-  static size_t RealSize(const typename Queue::Reservation &reservation, const size_t claim) {
-    return std::min(claim, reservation.capacity);
+  static std::shared_ptr<Queue> Create(const BenchOptions& opt, const size_t) {
+    zeroring::MpmcOptions qopt;
+    qopt.capacity = opt.queue_capacity;
+    qopt.enable_notify = false;
+    return Queue::Create(qopt);
   }
 };
 
-template <typename Queue, bool IsSlot, typename Message>
-CaseResult RunCase(const BenchOptions &opt, const CaseConfig cfg, const size_t reserve_size, const std::string &queue_name) {
-  using Runner = QueueRunner<Queue, IsSlot>;
+template <typename Queue, typename Message>
+CaseResult RunCase(const BenchOptions& opt, const CaseConfig cfg, const size_t reserve_size,
+                   const std::string& queue_name) {
+  using Runner = QueueRunner<Queue>;
   using Producer = typename Runner::Producer;
   using Consumer = typename Runner::Consumer;
 
@@ -151,8 +103,7 @@ CaseResult RunCase(const BenchOptions &opt, const CaseConfig cfg, const size_t r
 
   const auto queue = Runner::Create(opt, reserve_size);
   std::atomic<std::uint64_t> consumed{0};
-  std::atomic<size_t> active_producers;
-  active_producers.store(cfg.producers, std::memory_order_relaxed);
+  std::atomic<size_t> active_producers{cfg.producers};
   std::atomic<std::uint64_t> reserve_attempts{0};
   std::atomic<std::uint64_t> reserve_failures{0};
 
@@ -173,7 +124,7 @@ CaseResult RunCase(const BenchOptions &opt, const CaseConfig cfg, const size_t r
         const auto claim = std::min(reserve_size, remaining);
         typename Queue::Reservation reservation;
         for (;;) {
-          reservation = producer.Reserve(claim);
+          reservation = producer.try_reserve(claim);
           if (reservation) {
             break;
           }
@@ -182,22 +133,23 @@ CaseResult RunCase(const BenchOptions &opt, const CaseConfig cfg, const size_t r
           std::this_thread::yield();
         }
         ++local_attempts;
-        const auto real_size = Runner::RealSize(reservation, claim);
+        const auto real_size = std::min(claim, reservation.capacity());
         if (real_size == 0) {
           ++local_failures;
+          reservation.cancel();
           continue;
         }
+        Message* out = reservation.raw_objects();
         for (size_t i = 0; i < real_size; ++i) {
-          auto &msg = reservation.data[i];
+          auto& msg = out[i];
           msg.sequence = producer_id * opt.messages_per_producer + produced + i;
           msg.send_ns = NowNs();
         }
-        producer.Commit(reservation, real_size);
+        reservation.commit(real_size);
         produced += real_size;
       }
       reserve_attempts.fetch_add(local_attempts, std::memory_order_relaxed);
       reserve_failures.fetch_add(local_failures, std::memory_order_relaxed);
-      producer.Flush();
       active_producers.fetch_sub(1, std::memory_order_release);
     });
   }
@@ -207,14 +159,14 @@ CaseResult RunCase(const BenchOptions &opt, const CaseConfig cfg, const size_t r
   for (size_t consumer_id = 0; consumer_id < cfg.consumers; ++consumer_id) {
     consumers.emplace_back([&, consumer_id] {
       Consumer consumer(queue);
-      auto &samples = local_samples[consumer_id];
+      auto& samples = local_samples[consumer_id];
       while (true) {
         if (active_producers.load(std::memory_order_acquire) == 0 &&
             consumed.load(std::memory_order_acquire) >= result.total_messages) {
           break;
         }
 
-        auto batch = consumer.Read();
+        auto batch = consumer.try_read();
         if (!batch) {
           std::this_thread::yield();
           continue;
@@ -229,20 +181,20 @@ CaseResult RunCase(const BenchOptions &opt, const CaseConfig cfg, const size_t r
             }
           }
         }
-        consumer.Release(batch);
+        batch.release();
       }
     });
   }
 
-  for (auto &t : producers) t.join();
-  queue->Notify();
-  for (auto &t : consumers) t.join();
+  for (auto& t : producers) t.join();
+  for (auto& t : consumers) t.join();
 
   const auto elapsed_s = std::chrono::duration<double>(Clock::now() - start_time).count();
   const auto consumed_total = consumed.load(std::memory_order_relaxed);
   result.reserve_attempts = reserve_attempts.load(std::memory_order_relaxed);
   result.reserve_failures = reserve_failures.load(std::memory_order_relaxed);
-  result.failures_per_message = static_cast<double>(result.reserve_failures) / static_cast<double>(result.total_messages);
+  result.failures_per_message =
+      static_cast<double>(result.reserve_failures) / static_cast<double>(result.total_messages);
 
   if (consumed_total != result.total_messages) {
     result.status = "FAIL_COUNT_MISMATCH";
@@ -258,7 +210,7 @@ CaseResult RunCase(const BenchOptions &opt, const CaseConfig cfg, const size_t r
   return result;
 }
 
-std::vector<CaseConfig> BuildConfigs(const BenchOptions &opt) {
+std::vector<CaseConfig> BuildConfigs(const BenchOptions& opt) {
   if (opt.config_filter.empty()) {
     return {{1, 1}, {4, 1}, {4, 4}, {8, 1}, {8, 8}, {16, 1}};
   }
@@ -289,7 +241,7 @@ std::vector<CaseConfig> BuildConfigs(const BenchOptions &opt) {
   return configs;
 }
 
-BenchOptions ParseArgs(const int argc, char **argv, std::string *csv_out) {
+BenchOptions ParseArgs(const int argc, char** argv, std::string* csv_out) {
   BenchOptions opt;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
@@ -323,20 +275,20 @@ BenchOptions ParseArgs(const int argc, char **argv, std::string *csv_out) {
   return opt;
 }
 
-void PrintCsv(std::ostream &os, const std::vector<CaseResult> &results) {
+void PrintCsv(std::ostream& os, const std::vector<CaseResult>& results) {
   os << "queue,reserve_size,producers,consumers,total_messages,throughput_mps,reserve_attempts,"
         "reserve_failures,failures_per_message,p50_us,p99_us,status\n";
   os << std::fixed << std::setprecision(2);
-  for (const auto &r : results) {
-    os << r.queue_name << ',' << r.reserve_size << ',' << r.producers << ',' << r.consumers << ','
-       << r.total_messages << ',' << r.throughput_mps << ',' << r.reserve_attempts << ',' << r.reserve_failures
-       << ',' << r.failures_per_message << ',' << r.p50_us << ',' << r.p99_us << ',' << r.status << '\n';
+  for (const auto& r : results) {
+    os << r.queue_name << ',' << r.reserve_size << ',' << r.producers << ',' << r.consumers << ',' << r.total_messages
+       << ',' << r.throughput_mps << ',' << r.reserve_attempts << ',' << r.reserve_failures << ','
+       << r.failures_per_message << ',' << r.p50_us << ',' << r.p99_us << ',' << r.status << '\n';
   }
 }
 
 }  // namespace
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
   std::string csv_out;
   const auto opt = ParseArgs(argc, argv, &csv_out);
   const auto configs = BuildConfigs(opt);
@@ -344,12 +296,11 @@ int main(int argc, char **argv) {
   using Message = BenchMessage<64>;
 
   std::vector<CaseResult> results;
-  results.reserve(opt.reserve_sizes.size() * configs.size() * 2);
+  results.reserve(opt.reserve_sizes.size() * configs.size());
 
   for (const auto reserve_size : opt.reserve_sizes) {
     for (const auto cfg : configs) {
-      results.push_back(RunCase<zeroring::mpmc::SlotMq<Message>, true, Message>(opt, cfg, reserve_size, "slotmq"));
-      results.push_back(RunCase<zeroring::mpmc::VarSlotMq<Message>, false, Message>(opt, cfg, reserve_size, "varslotmq"));
+      results.push_back(RunCase<zeroring::MpmcRing<Message>, Message>(opt, cfg, reserve_size, "mpmc_frame"));
     }
   }
 
@@ -364,7 +315,7 @@ int main(int argc, char **argv) {
     std::cout << "CSV written to: " << csv_out << "\n";
   }
 
-  for (const auto &r : results) {
+  for (const auto& r : results) {
     if (r.status != "OK") {
       std::cerr << "Benchmark encountered failure case: queue=" << r.queue_name << " reserve=" << r.reserve_size
                 << " cfg=" << r.producers << 'x' << r.consumers << " status=" << r.status << "\n";
@@ -373,4 +324,3 @@ int main(int argc, char **argv) {
   }
   return 0;
 }
-

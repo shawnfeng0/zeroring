@@ -707,5 +707,75 @@ Each record should include:
   - The safe decision is to keep the already-validated internal retry/tombstone avoidance logic, but drop the size-gated precheck narrowing.
   - Next optimization work should move back to the real hot shapes (`reserve=8/16/32`, especially producer-heavy `16x1` and `8x8`) instead of continuing to micro-tune this layer.
 
+## 2026-11-26 - v0.1 Native Contract-Unified Engines + Packed 64-bit CAS `MpmcVarSlotRing` + Zero-RMW Eventcount
+
+- Change:
+  - Replaced the dual-layer heap-allocating `Queue<T, Traits>` wrapper (`mpmc_impl.h` / `spsc_lockfree_impl.h` / mutex fallback) with 4 native zero-overhead engines (`SpscRing`, `MpmcSlotRing`, `MpmcVarSlotRing`, `MpmcDynamicRing`) using stack-allocated value-type RAII handles, PMR uninitialized placement-new storage, and a zero-size-overhead thin `Queue<T, Traits>` alias.
+  - Upgraded `MpmcVarSlotRing` to pack `(payload_head_32 << 32) | prod_seq_32` into a single 64-bit atomic `prod_state_` CAS (strict FIFO alignment between descriptor order and payload reclamation, fixing a pre-existing wrap-around data-corruption race observed in legacy `VarSlotMq` under `4x1`/`4x4`) and a 3-state generation-stamped `turn` (`free`/`published`/`released`, replacing the 1-bit `fetch_or` release flag to eliminate full-lap `advance_release()` ABA and remove the release-side atomic RMW), completely tombstone-free with power-of-two shift/mask indexing.
+  - Fixed a CAS-contention false-full deadlock in `MpmcSlotRing::Producer::reserve()` and removed unsound conditional-notify filters (`tail_ == sequence` / `release_may_unblock_producer()` / `cons_seq_ == sequence`), pairing unconditional `notify_all()` with a zero-RMW read-only `waiters_ == 0` fast path in `detail::Eventcount::notify_all()`.
+  - Added contiguous chunk coalescing and fixed wrap-padding batch truncation in `MpmcSlotRing`; eliminated redundant in-lock atomics and added an $O(1)$ steady-state overlap fast path in `MpmcDynamicRing`; aligned `SpscRing` cache-line layout (`in_+last_` co-located, `cached_last_` preserved across tail drain) and switched `QueueOptions::telemetry` default to `kOff`.
+- Scope:
+  - `include/zeroring/core/*`, `include/zeroring/{spsc,mpmc_slot,mpmc_varslot,mpmc_dynamic}_ring.h`, `include/zeroring/queue.h`
+  - Release (`-O3`) on Apple Silicon (arm64)
+- Command:
+  - `timeout 60 ./build-release/bench/mpmc_adapter_compare --messages=200000 --capacity=65536 --configs=1x1,4x1,4x4`
+  - `timeout 60 ./build-release/bench/spsc_optimizer_bench --iters=2000000 --batch-iters=100000 --batch-size=64 --capacity=4096 --runs=5 --warmup=1`
+- Key metrics (`mpmc_adapter_compare`, Release `-O3`):
+  - `slotmq 1x1`: direct `12.21M` -> v0.1 `Queue` **`19.20M msg/s`** (`+57.2%`, exact checksum)
+  - `varslotmq 1x1`: direct `14.36M` -> v0.1 `Queue` **`111.08M msg/s`** (`7.74x`, exact checksum)
+  - `slotmq 4x1`: direct `7.23M` -> v0.1 `Queue` **`14.70M msg/s`** (`2.03x`, exact checksum)
+  - `varslotmq 4x1`: direct `6.37M` -> v0.1 `Queue` **`24.90M msg/s`** (`3.91x`, exact checksum `320000400000`)
+  - `slotmq 4x4`: direct `8.84M` vs v0.1 `Queue` `7.72M msg/s` (exact checksum; v0.1 default `kSpinThenPark` performs a `seq_cst` fence per publish/release)
+  - `varslotmq 4x4`: direct `4.37M` (**checksum mismatch `320000641189`**) -> v0.1 `Queue` **`5.98M msg/s`** (`+36.8%`, exact checksum `320000400000`)
+- Key metrics (`spsc_optimizer_bench`, Release `-O3`):
+  - `v3_push_pop`: best **`494.67 Mops/s`**, mean **`491.27 Mops/s`** (`1.82x` over legacy mean `269.34 Mops/s`, stddev `2.33` vs `83.82`)
+  - `v3_batch_threaded_compat`: best **`5275.99 Mops/s`**, mean `5094.58 Mops/s` vs legacy `5350.41 Mops/s` (`97.3%` parity)
+  - `v3_batch_fast`: best **`6825.76 Mops/s`**
+- Validation (post legacy `include/zeroring/queue/` retirement on Lima Linux Ubuntu 24.04 aarch64):
+  - **GCC 13.3.0 Release (`-O3 -Wall -Wextra`, C++17)**: `53/53` targets built with zero warnings on `zeroring`; `185/185` CTest passed (`0.66s`), CI 8x8 gate `3/3` passed, `7/7` examples & `10/10` benchmarks passed (`spsc_optimizer_bench`: `native_push_pop 514M` vs `facade_push_pop 523M`, `spsc_batch_fast 9455 Mops/s`; `producer_claim_compare` 4x4 reserve=4: `varslotmq 26.15M msg/s, 0 failures, p99 75.79us` vs `slotmq 15.97M`).
+  - **Clang 18.1.3 C++20 (`atomic::wait` futex + `concept ZeroringQueue`) + ASan + LSan (`detect_leaks=1`) + UBSan**: `185/185` CTest passed (`2.09s`), zero leaks/errors/warnings.
+  - **Clang 18.1.3 C++20 + TSan**: `185/185` CTest passed (`3.58s`), CI 8x8 gate `3/3` passed, zero data races.
+  - **Relacy (`ZERORING_RELACY_MODE=1`, GCC 13)**: `14/14` models passed in both `--mode=smoke` and `--mode=strict` (`140,000` simulated schedules, including direct v0.1 `MpmcVarSlotRing` and `MpmcVarSlotRing16`).
+  - **Embedded POSIX RTOS (Cortex-M3 QEMU, `-fno-exceptions -fno-rtti`)**: Verified on **Zephyr v3.7.0 LTS** (`qemu_cortex_m3` 64 KB SRAM & `mps2/an385`) and **Apache NuttX 12.7** (`lm3s6965-ek` 64 KB SRAM) with zero `__atomic_*_8` symbols and native Thumb-2 `ldrex`/`strex`.
+- Conclusion:
+  - Eliminating the heap-allocating wrapper layer and moving to native value-type engines removes facade overhead completely, while the packed 64-bit CAS in `MpmcVarSlotRing` and zero-RMW `Eventcount` fast path deliver both massive throughput gains and strict wrap-around data integrity + deadlock freedom under high contention.
+
+## 2026-12-07 - Cross-Process SHM IPC & Linux Futex Latency Benchmark + CPU-Pinned MPMC Claim Optimization
+
+- Change:
+  - Added dedicated cross-process (`fork()` + `PosixShmRegion`) SHM IPC benchmark `bench/shm_ipc_bench.cpp` measuring both steady-state throughput across `ShmSpscRing`, `ShmPubSubRing` (`AttachReadOnly`), `ShmFramePool` (4 KiB zero-copy), `ShmMpmcSlotRing`, and `ShmMpmcVarRing`, and one-way idle-wake Linux `futex` latency (`kOnWaiter` vs `kAlways`, P50 / P99 / P99.9).
+  - Optimized `ShmMpmcSlotRing` & `ShmMpmcVarRing` hot paths: (1) compile-time `if constexpr` skip of `table_lock` / `reclaim_stale_impl` on `ShmNeverDeadPred` backpressure; (2) `ctz32` bit-iteration in `ShmComputeBackpressureFloor`; (3) removed redundant per-message `seq_cst` CAS on `hot->floor_seq` while strict consumers are attached; (4) added zero-RMW Dekker fast path to `space_bell` notifications.
+  - Added `PinCurrentThreadToCpu(size_t)` (capturing initial full CPU affinity set once before any pin shrinks the mask across `fork()` / thread spawns) in `bench/bench_common.h` and `--pin` CPU affinity pinning to `bench/shm_ipc_bench.cpp` and `bench/scenario_selection_bench.cpp`.
+  - Added `notify_one()` / `notify_one_from_isr()` to `detail::Eventcount` & `detail::LiteNotifier` (`include/zeroring/core/notifier.h`), kept `MpmcRing::notify_after_publish()` on unconditional `notify_all()` (preventing out-of-order MPMC commit lost wakeups), and hoisted `release_pos_` reload + `CpuRelax()` in `MpmcRing::claim_frame()`.
+- Scope:
+  - `include/zeroring/core/notifier.h`, `include/zeroring/mpmc_ring.h`, `include/zeroring/posix_shm.h`, `include/zeroring/detail/shm_consumer_table.h`, `include/zeroring/shm_mpmc_slot_ring.h`, `include/zeroring/shm_mpmc_var_ring.h`, `bench/bench_common.h`, `bench/shm_ipc_bench.cpp`, `bench/scenario_selection_bench.cpp`
+  - GCC 13.3.0 Release (`-O3`, C++20) on Linux Ubuntu 24.04 aarch64 (6-core VM, true cross-core `--pin`)
+- Command:
+  - `timeout 60 ./build-bench/bench/shm_ipc_bench --pin`
+  - `timeout 60 ./build-bench/bench/scenario_selection_bench --filter=3A --pin`
+- Key metrics (`shm_ipc_bench --pin`, 2 pinned processes on distinct cores via `fork()`):
+  - **Cross-Process Throughput**:
+    - `ShmSpscRing` (64B, 0-CAS): **`12.50 M msg/s`** (`762.70 MiB/s`)
+    - `ShmPubSubRing` (64B, 0-CAS, `PROT_READ` child): **`48.04 M msg/s`** (`2,932.36 MiB/s`)
+    - `ShmFramePool` (4 KiB zero-copy): **`5.46 M frames/s`** (`21.31 GiB/s`)
+    - `ShmMpmcSlotRing` (64B, `kWaitAll`): **`12.13 M msg/s`** (`740.16 MiB/s`, matching `ShmSpscRing` within 3%!)
+    - `ShmMpmcVarRing` (32..128B, `kWaitAll`): **`3.61 M msg/s`** (`275.59 MiB/s`)
+  - **Cross-Process Linux `futex` One-Way Idle-Wake Latency (1,500 samples, distinct cores, `kOnWaiter` vs `kAlways`)**:
+    - `ShmSpscRing`: `kOnWaiter` **P50 = `11.62 µs` / P99 = `28.12 µs` / P99.9 = `54.83 µs`** vs `kAlways` P50 = `12.04 µs` / P99 = `51.33 µs` / P99.9 = `87.54 µs`
+    - `ShmMpmcSlotRing`: `kOnWaiter` **P50 = `12.92 µs` / P99 = `42.62 µs` / P99.9 = `73.54 µs`** vs `kAlways` P50 = `29.79 µs` / P99 = `104.83 µs` / P99.9 = `310.88 µs` (**2.3× lower P50, 2.5× lower P99**)
+    - `ShmMpmcVarRing`: `kOnWaiter` **P50 = `39.88 µs` / P99 = `99.12 µs` / P99.9 = `177.71 µs`** vs `kAlways` P50 = `34.21 µs` / P99 = `178.96 µs` / P99.9 = `922.75 µs` (**1.8× lower P99, 5.2× lower P99.9**)
+- Key metrics (`scenario_selection_bench --filter=3A --pin`, `MpmcRing` claim optimization):
+  - `MpmcRing (2P2C, 1-by-1)`: **`9.50 Mops/s`** (`579.7 MiB/s`, P50 = `0.42 µs`, `+5.4%` vs `9.01 Mops/s`)
+  - `MpmcRing (3P3C, 1-by-1)`: **`7.24 Mops/s`** (`441.8 MiB/s`, P50 = `0.88 µs`, `+6.8%` vs `6.78 Mops/s`)
+  - `MpmcRing (3P3C, batch16)`: **`61.17 Mops/s`** (`3,733.8 MiB/s`, P50 = `0.88 µs`, P99 = `1.67 µs`)
+- Validation (6-Gate Full Matrix):
+  - GCC C++20 Release (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion`, 0 warnings): **231/231** CTest passed
+  - Clang-18 ASan+LSan+UBSan: **231/231** CTest passed
+  - Clang-18 TSan: **231/231** CTest passed
+  - GCC C++17 `ZERORING_USE_PTHREAD=1`: **231/231** CTest passed
+  - Relacy `--mode=strict`: **28/28** × 10,000 = **280,000** schedules passed
+  - ARM Cortex-M3 & Cortex-M7 all-engines + `StaticDmaSpscRing` audit: `0` `__atomic_*_8`, `0` heap symbols
+- Conclusion:
+  - Capturing initial CPU affinity once in `PinCurrentThreadToCpu` fixed cross-`fork()` core pinning, and combining `ShmNeverDeadPred` reclaim skipping, `ctz32` floor scanning, and removing redundant per-message `floor_seq` CAS lifted `ShmMpmcSlotRing` to **12.13 M/s** and `ShmMpmcVarRing` to **3.61 M/s** across processes. `kOnWaiter` cuts cross-core `futex` tail latency by **1.8×–5.2×**, and `MpmcRing::claim_frame()` hoisted `release_pos_` + `CpuRelax()` boosts 2P2C/3P3C throughput by **5.4%–6.8%** while keeping unconditional `notify_all()` free of out-of-order commit lost wakeups.
 
 

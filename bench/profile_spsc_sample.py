@@ -94,7 +94,7 @@ def category_totals(symbol_counts: Counter[str]) -> Counter[str]:
             "std::__cxx_atomic",
         ),
         "v3_queue_path": (
-            "zeroring::v3::Queue",
+            "zeroring::Queue",
         ),
         "legacy_queue_path": (
             "zeroring::spsc::",

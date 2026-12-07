@@ -1,5 +1,3 @@
-#include "zeroring/queue/spsc_ring.h"
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -15,9 +13,15 @@
 #include <thread>
 #include <vector>
 
+#include "bench_common.h"
+#include "zeroring/spsc_ring.h"
+
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using zeroring::bench::BenchMessage;
+using zeroring::bench::Clock;
+using zeroring::bench::NowNs;
+using zeroring::bench::PercentileUs;
 
 struct BenchOptions {
   size_t messages = 1000000;
@@ -34,28 +38,6 @@ struct CaseResult {
   double p50_us{std::numeric_limits<double>::quiet_NaN()};
   double p99_us{std::numeric_limits<double>::quiet_NaN()};
 };
-
-template <size_t PayloadBytes>
-struct BenchMessage {
-  static_assert(PayloadBytes >= 16, "payload must have room for sequence and timestamp");
-  uint64_t sequence{};
-  uint64_t send_ns{};
-  std::array<uint8_t, PayloadBytes - 16> payload{};
-};
-
-uint64_t NowNs() {
-  return static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
-}
-
-double PercentileUs(std::vector<uint64_t> samples_ns, const double percentile) {
-  if (samples_ns.empty()) {
-    return std::numeric_limits<double>::quiet_NaN();
-  }
-  const auto idx = static_cast<size_t>((percentile / 100.0) * static_cast<double>(samples_ns.size() - 1));
-  std::nth_element(samples_ns.begin(), samples_ns.begin() + static_cast<std::ptrdiff_t>(idx), samples_ns.end());
-  return static_cast<double>(samples_ns[idx]) / 1000.0;
-}
 
 std::vector<size_t> ParseSizeList(const std::string& text, const char* flag_name) {
   std::vector<size_t> values;
@@ -82,7 +64,7 @@ std::vector<size_t> ParseSizeList(const std::string& text, const char* flag_name
 template <size_t PayloadBytes>
 CaseResult RunCase(const size_t capacity, const size_t messages, const size_t sample_stride, const bool enable_notify) {
   using Message = BenchMessage<PayloadBytes>;
-  using Queue = zeroring::spsc::Mq<Message>;
+  using Queue = zeroring::SpscRing<Message>;
 
   CaseResult result;
   result.mode = enable_notify ? "notify_on" : "notify_off";
@@ -90,8 +72,11 @@ CaseResult RunCase(const size_t capacity, const size_t messages, const size_t sa
   result.capacity = capacity;
   result.total_messages = messages;
 
-  const auto queue = Queue::Create(capacity, enable_notify);
-  std::atomic<bool> producer_done{false};
+  zeroring::SpscOptions qopt;
+  qopt.capacity = capacity;
+  qopt.enable_notify = enable_notify;
+  const auto queue = Queue::Create(qopt);
+
   std::atomic<uint64_t> consumed{0};
   std::vector<uint64_t> samples;
   samples.reserve(messages / std::max<size_t>(sample_stride, 1));
@@ -101,27 +86,29 @@ CaseResult RunCase(const size_t capacity, const size_t messages, const size_t sa
   std::thread producer_thread([&] {
     typename Queue::Producer producer(queue);
     for (size_t i = 0; i < messages; ++i) {
-      auto reservation = producer.ReserveOrWait(1);
-      auto& msg = reservation.data[0];
+      Message msg;
       msg.sequence = i;
       msg.send_ns = NowNs();
       if constexpr (PayloadBytes > 16) {
         msg.payload[0] = static_cast<uint8_t>(i & 0xffU);
       }
-      producer.Commit(reservation, 1);
+      producer.push(msg);
     }
-    producer_done.store(true, std::memory_order_release);
-    queue->Notify();
+    queue->close();
   });
 
   std::thread consumer_thread([&] {
     typename Queue::Consumer consumer(queue);
-    while (consumed.load(std::memory_order_acquire) < messages) {
-      auto batch = consumer.ReadOrWait(std::chrono::milliseconds(50), [&] {
-        return producer_done.load(std::memory_order_acquire) && consumed.load(std::memory_order_acquire) >= messages;
-      });
+    while (true) {
+      auto batch = consumer.read_for(std::chrono::milliseconds(50));
       if (!batch) {
-        continue;
+        if (queue->is_closed()) {
+          auto tail = consumer.try_read();
+          if (!tail) break;
+          batch = std::move(tail);
+        } else {
+          continue;
+        }
       }
 
       while (auto packet = batch.next()) {
@@ -132,12 +119,11 @@ CaseResult RunCase(const size_t capacity, const size_t messages, const size_t sa
           }
         }
       }
-      consumer.Release(batch);
+      batch.release();
     }
   });
 
   producer_thread.join();
-  queue->Notify();
   consumer_thread.join();
 
   const auto elapsed_s = std::chrono::duration<double>(Clock::now() - start).count();
@@ -148,9 +134,9 @@ CaseResult RunCase(const size_t capacity, const size_t messages, const size_t sa
 }
 
 void PrintResult(const CaseResult& result) {
-  std::cout << result.mode << ',' << result.payload_bytes << ',' << result.capacity << ',' << result.total_messages << ','
-            << std::fixed << std::setprecision(2) << result.throughput_mps << ',' << result.p50_us << ',' << result.p99_us
-            << '\n';
+  std::cout << result.mode << ',' << result.payload_bytes << ',' << result.capacity << ',' << result.total_messages
+            << ',' << std::fixed << std::setprecision(2) << result.throughput_mps << ',' << result.p50_us << ','
+            << result.p99_us << '\n';
 }
 
 BenchOptions ParseArgs(const int argc, char** argv) {
@@ -196,4 +182,3 @@ int main(int argc, char** argv) {
 
   return 0;
 }
-

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
 
 
-DEFAULT_QUEUES = ("mpmc_slot", "mpmc_varslot")
+DEFAULT_QUEUES = ("mpsc_frame", "mpmc_frame")
 DEFAULT_PAYLOADS = (16, 64, 256)
 DEFAULT_CONFIGS = ((4, 4), (8, 8), (16, 16))
 

@@ -1,6 +1,6 @@
 # SPSC Profiling Helper
 
-This helper profiles `v3_spsc_optimizer_bench` on macOS without requiring Instruments.
+This helper profiles `spsc_optimizer_bench` on macOS without requiring Instruments.
 
 ## Script
 
@@ -8,7 +8,7 @@ This helper profiles `v3_spsc_optimizer_bench` on macOS without requiring Instru
 
 ## What it does
 
-1. Runs `build/bench/v3_spsc_optimizer_bench` with configurable args.
+1. Runs `build/bench/spsc_optimizer_bench` with configurable args.
 2. Captures one or more `sample` snapshots while the benchmark is running.
 3. If needed, automatically restarts with longer workload until a minimum sample target is reached.
 4. Aggregates symbol counts and emits a markdown hotspot report.
@@ -16,14 +16,14 @@ This helper profiles `v3_spsc_optimizer_bench` on macOS without requiring Instru
 ## Quick Start
 
 ```bash
-cd /Users/shawn.feng/CLionProjects/zeroring
+cd <repo-root>
 python3 bench/profile_spsc_sample.py --iters=2000000 --batch-iters=100000 --samples=2 --sample-seconds=6 --sample-delay=2
 ```
 
 ## Stable-Sample Example (recommended)
 
 ```bash
-cd /Users/shawn.feng/CLionProjects/zeroring
+cd <repo-root>
 python3 bench/profile_spsc_sample.py --iters=3000000 --batch-iters=150000 --samples=2 --min-samples=5 --max-restarts=3 --restart-growth=1.8 --sample-seconds=6 --sample-delay=1
 ```
 
@@ -38,7 +38,7 @@ Outputs go to:
 ## Long Run Example
 
 ```bash
-cd /Users/shawn.feng/CLionProjects/zeroring
+cd <repo-root>
 python3 bench/profile_spsc_sample.py --iters=12000000 --batch-iters=600000 --samples=3 --sample-seconds=12 --sample-delay=3
 ```
 

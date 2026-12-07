@@ -18,9 +18,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--capacity", type=int, default=4096)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--warmup", type=int, default=1)
-    parser.add_argument("--wait-strategy", default="hybrid")
-    parser.add_argument("--spin-limit", type=int, default=64)
-    parser.add_argument("--yield-after", type=int, default=0)
+    parser.add_argument("--wait-strategy", default="park")
+    parser.add_argument("--spin-limit", type=int, default=16)
     parser.add_argument("--park-us", type=int, default=50)
     parser.add_argument("--sample-seconds", type=int, default=8)
     parser.add_argument("--startup-delay-ms", type=int, default=300)
@@ -39,7 +38,6 @@ def bench_command(args: argparse.Namespace) -> list[str]:
         f"--warmup={args.warmup}",
         f"--wait-strategy={args.wait_strategy}",
         f"--spin-limit={args.spin_limit}",
-        f"--yield-after={args.yield_after}",
         f"--park-us={args.park_us}",
         f"--only={args.only}",
     ]
@@ -49,7 +47,7 @@ def extract_hot_functions(sample_text: str) -> Counter[str]:
     counter: Counter[str] = collections.Counter()
     for raw in sample_text.splitlines():
         line = raw.strip()
-        if "zeroring::v3::Queue" in line:
+        if "zeroring::Queue" in line:
             name = line
             if " + " in name:
                 name = name.split(" + ", 1)[0].strip()
