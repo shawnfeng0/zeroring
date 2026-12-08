@@ -317,9 +317,11 @@ class PendingBatchCursor {
   }
 
   template <typename T, typename AssignFn>
-  bool try_consume(T& out, AssignFn&& assign_fn) noexcept {
+  bool try_consume(T& out, AssignFn&& assign_fn) noexcept(ZERORING_HAS_EXCEPTIONS == 0 ||
+                                                          noexcept(assign_fn(out, chunk_.data[index_]))) {
     if (!batch_) return false;
-    assign_fn(out, chunk_.data[index_++]);
+    assign_fn(out, chunk_.data[index_]);
+    ++index_;
     if (index_ == chunk_.size) {
       advance_chunk_or_release();
     }
@@ -327,7 +329,8 @@ class PendingBatchCursor {
   }
 
   template <typename T, typename AssignFn>
-  bool consume_first_or_stash(BatchT& batch, T& out, AssignFn&& assign_fn) noexcept {
+  bool consume_first_or_stash(BatchT& batch, T& out, AssignFn&& assign_fn) noexcept(
+      ZERORING_HAS_EXCEPTIONS == 0 || noexcept(assign_fn(out, std::declval<ChunkT&>().data[0]))) {
     while (auto ch = batch.next()) {
       assign_fn(out, ch.data[0]);
       if (ch.size == 1u) {

@@ -397,7 +397,8 @@ class SpscRing {
       return batch;
     }
 
-    ZERORING_NODISCARD bool try_pop(T& out) noexcept {
+    ZERORING_NODISCARD bool try_pop(T& out) noexcept(ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> ||
+                                                     std::is_nothrow_move_assignable_v<T>) {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return false;
       auto& r = *raw_;
       if (ZERORING_UNLIKELY(!r.core_.try_pop_one(out, cached_in_, cached_last_))) {
@@ -414,7 +415,8 @@ class SpscRing {
       return true;
     }
 
-    ZERORING_NODISCARD size_t try_pop_batch(T* out, size_t max_count) noexcept {
+    ZERORING_NODISCARD size_t try_pop_batch(T* out, size_t max_count) noexcept(
+        ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_ || out == nullptr || max_count == 0)) {
         return 0;
       }
@@ -435,7 +437,8 @@ class SpscRing {
     }
 
     // 2-pass stream pop: pops up to `max_count` elements across physical wraparound.
-    ZERORING_NODISCARD size_t try_pop_stream(T* out, size_t max_count) noexcept {
+    ZERORING_NODISCARD size_t try_pop_stream(T* out, size_t max_count) noexcept(
+        ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_ || out == nullptr || max_count == 0u)) {
         return 0u;
       }
@@ -461,17 +464,20 @@ class SpscRing {
       return try_pop_stream(static_cast<T*>(dst), max_bytes);
     }
 
-    bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept {
-      if (raw_ == nullptr) return false;
+    bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept(
+        ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
+      if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return false;
       return raw_->waiter_.template wait_for<bool>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_pop(out); },
+          raw_->prod_notifier_, timeout,
+          [&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     void pop(T& out) {
-      if (raw_ == nullptr) return;
+      if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return;
       (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->prod_notifier_, [&]() noexcept { return try_pop(out); },
+          raw_->prod_notifier_,
+          [&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 

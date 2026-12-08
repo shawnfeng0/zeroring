@@ -209,13 +209,13 @@ class alignas(DmaLineBytes) DmaSpscRing {
       const uint32_t nh = next_head_;
       ring_ = nullptr;
       slot_ = nullptr;
-      r->prod_active_.store(false, std::memory_order_relaxed);
       r->head_.store(nh, std::memory_order_release);
+      r->prod_active_.store(false, std::memory_order_release);
     }
 
     void cancel() noexcept {
       if (ring_ != nullptr) {
-        ring_->prod_active_.store(false, std::memory_order_relaxed);
+        ring_->prod_active_.store(false, std::memory_order_release);
       }
       ring_ = nullptr;
       slot_ = nullptr;
@@ -271,8 +271,8 @@ class alignas(DmaLineBytes) DmaSpscRing {
       const uint32_t nt = next_tail_;
       ring_ = nullptr;
       slot_ = nullptr;
-      r->cons_active_.store(false, std::memory_order_relaxed);
       r->tail_.store(nt, std::memory_order_release);
+      r->cons_active_.store(false, std::memory_order_release);
     }
 
    private:
@@ -288,11 +288,21 @@ class alignas(DmaLineBytes) DmaSpscRing {
   // Prepares next free slot for RX DMA: issues `clean_invalidate` BEFORE DMA writes.
   // Enforces single-in-flight producer lease (returns empty lease if another is active).
   RxDmaLease try_acquire_rx_dma() noexcept {
-    if (!valid() || closed_.load(std::memory_order_acquire) || prod_active_.load(std::memory_order_relaxed)) return {};
+    if (!valid() || closed_.load(std::memory_order_acquire)) return {};
+    bool expected = false;
+    if (!prod_active_.compare_exchange_strong(expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      return {};
+    }
+    if (closed_.load(std::memory_order_acquire)) {
+      prod_active_.store(false, std::memory_order_release);
+      return {};
+    }
     const uint32_t h = head_.load(std::memory_order_relaxed);
     const uint32_t t = tail_.load(std::memory_order_acquire);
-    if (static_cast<uint32_t>(h - t) >= capacity_) return {};
-    prod_active_.store(true, std::memory_order_relaxed);
+    if (static_cast<uint32_t>(h - t) >= capacity_) {
+      prod_active_.store(false, std::memory_order_release);
+      return {};
+    }
     FrameT* slot = &frames_[h & mask_];
     CacheOps::clean_invalidate(static_cast<void*>(slot), sizeof(FrameT));
     return RxDmaLease(this, slot, h + 1u);
@@ -301,11 +311,17 @@ class alignas(DmaLineBytes) DmaSpscRing {
   // Claims next completed RX frame for CPU: issues `invalidate` AFTER DMA commit, BEFORE CPU reads.
   // Enforces single-in-flight consumer lease (returns empty lease if another is active).
   RxCpuLease try_read_rx() noexcept {
-    if (!valid() || cons_active_.load(std::memory_order_relaxed)) return {};
+    if (!valid()) return {};
+    bool expected = false;
+    if (!cons_active_.compare_exchange_strong(expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      return {};
+    }
     const uint32_t t = tail_.load(std::memory_order_relaxed);
     const uint32_t h = head_.load(std::memory_order_acquire);
-    if (h == t) return {};
-    cons_active_.store(true, std::memory_order_relaxed);
+    if (h == t) {
+      cons_active_.store(false, std::memory_order_release);
+      return {};
+    }
     FrameT* slot = &frames_[t & mask_];
     CacheOps::invalidate(static_cast<void*>(slot), sizeof(FrameT));
     return RxCpuLease(this, slot, t + 1u);
@@ -356,13 +372,13 @@ class alignas(DmaLineBytes) DmaSpscRing {
       ring_ = nullptr;
       slot_ = nullptr;
       CacheOps::clean(static_cast<void*>(s), sizeof(FrameT));
-      r->prod_active_.store(false, std::memory_order_relaxed);
       r->head_.store(nh, std::memory_order_release);
+      r->prod_active_.store(false, std::memory_order_release);
     }
 
     void cancel() noexcept {
       if (ring_ != nullptr) {
-        ring_->prod_active_.store(false, std::memory_order_relaxed);
+        ring_->prod_active_.store(false, std::memory_order_release);
       }
       ring_ = nullptr;
       slot_ = nullptr;
@@ -417,8 +433,8 @@ class alignas(DmaLineBytes) DmaSpscRing {
       const uint32_t nt = next_tail_;
       ring_ = nullptr;
       slot_ = nullptr;
-      r->cons_active_.store(false, std::memory_order_relaxed);
       r->tail_.store(nt, std::memory_order_release);
+      r->cons_active_.store(false, std::memory_order_release);
     }
 
    private:
@@ -433,25 +449,42 @@ class alignas(DmaLineBytes) DmaSpscRing {
 
   // Reserves next free slot for CPU to write TX frame payload (single-in-flight).
   TxCpuLease try_reserve_tx() noexcept {
-    if (!valid() || closed_.load(std::memory_order_acquire) || prod_active_.load(std::memory_order_relaxed)) return {};
+    if (!valid() || closed_.load(std::memory_order_acquire)) return {};
+    bool expected = false;
+    if (!prod_active_.compare_exchange_strong(expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      return {};
+    }
+    if (closed_.load(std::memory_order_acquire)) {
+      prod_active_.store(false, std::memory_order_release);
+      return {};
+    }
     const uint32_t h = head_.load(std::memory_order_relaxed);
     const uint32_t t = tail_.load(std::memory_order_acquire);
-    if (static_cast<uint32_t>(h - t) >= capacity_) return {};
-    prod_active_.store(true, std::memory_order_relaxed);
+    if (static_cast<uint32_t>(h - t) >= capacity_) {
+      prod_active_.store(false, std::memory_order_release);
+      return {};
+    }
     return TxCpuLease(this, &frames_[h & mask_], h + 1u);
   }
 
   // ISR-safe: obtains next cleaned TX frame for peripheral DMA transmission (single-in-flight).
   TxDmaLease try_acquire_tx_dma() noexcept {
-    if (!valid() || cons_active_.load(std::memory_order_relaxed)) return {};
+    if (!valid()) return {};
+    bool expected = false;
+    if (!cons_active_.compare_exchange_strong(expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      return {};
+    }
     const uint32_t t = tail_.load(std::memory_order_relaxed);
     const uint32_t h = head_.load(std::memory_order_acquire);
-    if (h == t) return {};
-    cons_active_.store(true, std::memory_order_relaxed);
+    if (h == t) {
+      cons_active_.store(false, std::memory_order_release);
+      return {};
+    }
     return TxDmaLease(this, &frames_[t & mask_], t + 1u);
   }
 
  private:
+  ZERORING_TEST_HOOK_FRIEND
   // Control fields sit on their own DmaLineBytes-aligned block, isolated from the DMA frame arena.
   std::atomic<uint32_t> head_{0u};
   std::atomic<uint32_t> tail_{0u};

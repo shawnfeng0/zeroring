@@ -88,22 +88,41 @@ class ZERORING_NODISCARD PosixShmRegion {
 
   static PosixShmRegion CreateNamed(const char* name, size_t bytes, bool unlink_on_destroy = false,
                                     mode_t mode = 0600) noexcept {
-    if (name == nullptr || bytes == 0u || bytes > static_cast<size_t>(std::numeric_limits<off_t>::max())) {
+    if (name == nullptr || name[0] == '\0' || bytes == 0u ||
+        bytes > static_cast<size_t>(std::numeric_limits<off_t>::max())) {
       return {};
     }
     int base_flags = O_RDWR;
 #if defined(__linux__) && defined(O_NOFOLLOW)
     base_flags |= O_NOFOLLOW;
 #endif
-    bool created_new = true;
-    int fd = ::shm_open(name, base_flags | O_CREAT | O_EXCL, mode);
-    if (fd < 0) {
-      if (errno != EEXIST) return {};
-      created_new = false;
-      fd = ::shm_open(name, base_flags, mode);
-      if (fd < 0) return {};
+    bool created_new = false;
+    int fd = -1;
+    for (int attempt = 0; attempt < 3 && fd < 0; ++attempt) {
+      created_new = true;
+      do {
+        fd = ::shm_open(name, base_flags | O_CREAT | O_EXCL, mode);
+      } while (fd < 0 && errno == EINTR);
+      if (fd < 0) {
+        if (errno != EEXIST) return {};
+        created_new = false;
+        do {
+          fd = ::shm_open(name, base_flags, mode);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+          if (errno == ENOENT) continue;  // Transient unlink race; retry creation.
+          return {};
+        }
+      }
     }
+    if (fd < 0) return {};
     EnsureCloexec(fd);
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+      ::close(fd);
+      if (created_new) ::shm_unlink(name);
+      return {};
+    }
     if (!PreallocateBackingPages(fd, bytes, /*is_named_shm=*/true)) {
       ::close(fd);
       if (created_new) ::shm_unlink(name);
@@ -115,7 +134,7 @@ class ZERORING_NODISCARD PosixShmRegion {
       if (created_new) ::shm_unlink(name);
       return {};
     }
-    return make_region_safe(ptr, bytes, fd, name, unlink_on_destroy, /*unlink_is_path=*/false,
+    return make_region_safe(ptr, bytes, fd, name, unlink_on_destroy && created_new, /*unlink_is_path=*/false,
                             /*read_only=*/false, created_new);
   }
 
@@ -140,23 +159,31 @@ class ZERORING_NODISCARD PosixShmRegion {
 #ifdef O_NOFOLLOW
     base_flags |= O_NOFOLLOW;
 #endif
-    bool created_new = true;
+    bool created_new = false;
     int fd = -1;
-    do {
-      fd = ::open(path, base_flags | O_CREAT | O_EXCL, mode);
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0) {
-      if (errno != EEXIST) return {};
-      created_new = false;
+    for (int attempt = 0; attempt < 3 && fd < 0; ++attempt) {
+      created_new = true;
       do {
-        fd = ::open(path, base_flags, mode);
+        fd = ::open(path, base_flags | O_CREAT | O_EXCL, mode);
       } while (fd < 0 && errno == EINTR);
-      if (fd < 0) return {};
+      if (fd < 0) {
+        if (errno != EEXIST) return {};
+        created_new = false;
+        do {
+          fd = ::open(path, base_flags, mode);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+          if (errno == ENOENT) continue;  // Transient unlink race; retry creation.
+          return {};
+        }
+      }
     }
+    if (fd < 0) return {};
     EnsureCloexec(fd);
     struct stat st {};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
       ::close(fd);
+      if (created_new) ::unlink(path);
       return {};
     }
     if (!PreallocateBackingPages(fd, bytes, /*is_named_shm=*/false)) {
@@ -170,7 +197,7 @@ class ZERORING_NODISCARD PosixShmRegion {
       if (created_new) ::unlink(path);
       return {};
     }
-    return make_region_safe(ptr, bytes, fd, path, unlink_on_destroy, /*unlink_is_path=*/true,
+    return make_region_safe(ptr, bytes, fd, path, unlink_on_destroy && created_new, /*unlink_is_path=*/true,
                             /*read_only=*/false, created_new);
   }
 
@@ -251,12 +278,13 @@ class ZERORING_NODISCARD PosixShmRegion {
     struct stat st {};
     if (::fstat(fd, &st) != 0) return false;
     const size_t cur_size = (st.st_size > 0) ? static_cast<size_t>(st.st_size) : 0u;
-    // Never shrink an already-sufficient region (avoids SIGBUS for live peers and macOS EINVAL on shm_open).
-    if (cur_size >= bytes) {
-      return true;
-    }
 #if defined(__linux__)
     (void)is_named_shm;
+    // Never shrink an already-sufficient region, but still fallocate pre-existing sparse files.
+    if (cur_size >= bytes && st.st_blocks >= 0 &&
+        static_cast<uint64_t>(st.st_blocks) * 512ULL >= static_cast<uint64_t>(bytes)) {
+      return true;
+    }
     int rc = 0;
     do {
       rc = ::posix_fallocate(fd, 0, static_cast<off_t>(bytes));
@@ -265,10 +293,14 @@ class ZERORING_NODISCARD PosixShmRegion {
       return true;
     }
     if (rc == EOPNOTSUPP || rc == EINVAL) {
-      return FtruncateRetry(fd, static_cast<off_t>(bytes));
+      return cur_size >= bytes ? true : FtruncateRetry(fd, static_cast<off_t>(bytes));
     }
     return false;
 #elif defined(__APPLE__)
+    // Never shrink an already-sufficient region (avoids SIGBUS for live peers and macOS EINVAL on shm_open).
+    if (cur_size >= bytes) {
+      return true;
+    }
     if (!is_named_shm) {
       const size_t delta = bytes - cur_size;
       fstore_t store{};
@@ -289,6 +321,9 @@ class ZERORING_NODISCARD PosixShmRegion {
     return FtruncateRetry(fd, static_cast<off_t>(bytes));
 #else
     (void)is_named_shm;
+    if (cur_size >= bytes) {
+      return true;
+    }
     return FtruncateRetry(fd, static_cast<off_t>(bytes));
 #endif
   }
@@ -321,12 +356,15 @@ class ZERORING_NODISCARD PosixShmRegion {
   }
 
   static PosixShmRegion open_named_impl(const char* name, size_t min_bytes, bool read_only) noexcept {
-    if (name == nullptr) return {};
+    if (name == nullptr || name[0] == '\0') return {};
     int open_flags = read_only ? O_RDONLY : O_RDWR;
 #if defined(__linux__) && defined(O_NOFOLLOW)
     open_flags |= O_NOFOLLOW;
 #endif
-    const int fd = ::shm_open(name, open_flags, 0);
+    int fd = -1;
+    do {
+      fd = ::shm_open(name, open_flags, 0);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return {};
     EnsureCloexec(fd);
     return map_existing_fd(fd, name, min_bytes, /*unlink_is_path=*/false, read_only);
@@ -353,7 +391,8 @@ class ZERORING_NODISCARD PosixShmRegion {
   static PosixShmRegion map_existing_fd(int fd, const char* name, size_t min_bytes, bool unlink_is_path,
                                         bool read_only) noexcept {
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
       ::close(fd);
       return {};
     }
@@ -439,7 +478,10 @@ inline long ShmLinuxFutexWait(uint32_t* addr, uint32_t expected, const int64_t* 
     struct timespec ts {};
     ts.tv_sec = static_cast<time_t>(ns / 1000000000LL);
     ts.tv_nsec = static_cast<long>(ns % 1000000000LL);
-    return ::syscall(SYS_futex_time64, addr, FUTEX_WAIT, expected, &ts, nullptr, 0);
+    const long rc = ::syscall(SYS_futex_time64, addr, FUTEX_WAIT, expected, &ts, nullptr, 0);
+    if (rc == 0 || errno != ENOSYS) {
+      return rc;
+    }
   }
 #endif
 #if defined(SYS_futex)
@@ -562,6 +604,56 @@ inline std::chrono::nanoseconds ShmRemainingUntil(std::chrono::steady_clock::tim
   if (now >= deadline) return std::chrono::nanoseconds::zero();
   return std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
 }
+
+template <typename Reader, typename Arg0>
+auto ShmTryTakeViewOneArg(Reader& reader, ShmTakeStatus& st, Arg0&& arg0) noexcept {
+  if constexpr (std::is_convertible_v<Arg0, ShmTakeStatus*>) {
+    ShmTakeStatus* user_status = arg0;
+    auto view = reader.try_take(&st);
+    if (user_status != nullptr) *user_status = st;
+    return view;
+  } else {
+    return reader.try_take(std::forward<Arg0>(arg0));
+  }
+}
+
+template <typename Reader, typename... ExtraArgs>
+auto ShmTryTakeViewWithStatus(Reader& reader, ShmTakeStatus& st, ExtraArgs&&... extra) noexcept {
+  st = ShmTakeStatus::kEmpty;
+  if constexpr (sizeof...(ExtraArgs) == 0u) {
+    return reader.try_take(&st);
+  } else if constexpr (sizeof...(ExtraArgs) == 1u) {
+    return ShmTryTakeViewOneArg(reader, st, std::forward<ExtraArgs>(extra)...);
+  } else {
+    return reader.try_take(std::forward<ExtraArgs>(extra)...);
+  }
+}
+
+template <typename Reader, typename Arg0, typename Arg1>
+bool ShmTryTakeCopyTwoArgs(Reader& reader, void* dst, ShmTakeStatus& st, Arg0&& arg0, Arg1&& arg1) noexcept {
+  if constexpr (std::is_convertible_v<Arg1, ShmTakeStatus*>) {
+    ShmTakeStatus* user_status = arg1;
+    const bool ok = reader.try_take(dst, std::forward<Arg0>(arg0), &st);
+    if (user_status != nullptr) *user_status = st;
+    return ok;
+  } else {
+    return reader.try_take(dst, std::forward<Arg0>(arg0), std::forward<Arg1>(arg1));
+  }
+}
+
+template <typename Reader, typename... ExtraArgs>
+bool ShmTryTakeCopyWithStatus(Reader& reader, void* dst, ShmTakeStatus& st, ExtraArgs&&... extra) noexcept {
+  st = ShmTakeStatus::kEmpty;
+  if constexpr (sizeof...(ExtraArgs) == 0u) {
+    return reader.try_take(dst, nullptr, &st);
+  } else if constexpr (sizeof...(ExtraArgs) == 1u) {
+    return reader.try_take(dst, std::forward<ExtraArgs>(extra)..., &st);
+  } else if constexpr (sizeof...(ExtraArgs) == 2u) {
+    return ShmTryTakeCopyTwoArgs(reader, dst, st, std::forward<ExtraArgs>(extra)...);
+  } else {
+    return reader.try_take(dst, std::forward<ExtraArgs>(extra)...);
+  }
+}
 }  // namespace detail
 
 // -----------------------------------------------------------------------------
@@ -576,15 +668,19 @@ ZERORING_NODISCARD auto ShmTakeUntil(Reader& reader, std::chrono::steady_clock::
                                      ExtraArgs&&... extra) noexcept
     -> decltype(reader.try_take(std::forward<ExtraArgs>(extra)...)) {
   for (;;) {
-    if (auto view = reader.try_take(extra...)) {
+    ShmTakeStatus st = ShmTakeStatus::kEmpty;
+    if (auto view = detail::ShmTryTakeViewWithStatus(reader, st, extra...)) {
       return view;
+    }
+    if (st != ShmTakeStatus::kEmpty) {
+      return {};
     }
     const auto rem = detail::ShmRemainingUntil(deadline);
     if (rem <= std::chrono::nanoseconds::zero()) {
-      return reader.try_take(extra...);
+      return detail::ShmTryTakeViewWithStatus(reader, st, extra...);
     }
     if (!reader.wait_for_data(MakeShmFutexWaiter(rem))) {
-      return reader.try_take(extra...);
+      return detail::ShmTryTakeViewWithStatus(reader, st, extra...);
     }
   }
 }
@@ -596,15 +692,21 @@ ZERORING_NODISCARD auto ShmTakeFor(Reader& reader, std::chrono::nanoseconds time
                       std::forward<ExtraArgs>(extra)...);
 }
 
-template <typename Reader, typename... ExtraArgs>
+template <typename Reader, typename... ExtraArgs,
+          std::enable_if_t<
+              !std::is_same_v<decltype(std::declval<Reader&>().try_take(std::declval<ExtraArgs>()...)), bool>, int> = 0>
 ZERORING_NODISCARD auto ShmTakeBlocking(Reader& reader, ExtraArgs&&... extra) noexcept
     -> decltype(reader.try_take(std::forward<ExtraArgs>(extra)...)) {
   for (;;) {
-    if (auto view = reader.try_take(extra...)) {
+    ShmTakeStatus st = ShmTakeStatus::kEmpty;
+    if (auto view = detail::ShmTryTakeViewWithStatus(reader, st, extra...)) {
       return view;
     }
+    if (st != ShmTakeStatus::kEmpty) {
+      return {};
+    }
     if (!reader.wait_for_data(MakeShmFutexWaiterForever())) {
-      return reader.try_take(extra...);
+      return detail::ShmTryTakeViewWithStatus(reader, st, extra...);
     }
   }
 }
@@ -614,15 +716,19 @@ template <typename Reader, typename... ExtraArgs>
 ZERORING_NODISCARD bool ShmTakeUntil(Reader& reader, void* dst, std::chrono::steady_clock::time_point deadline,
                                      ExtraArgs&&... extra) noexcept {
   for (;;) {
-    if (reader.try_take(dst, extra...)) {
+    ShmTakeStatus st = ShmTakeStatus::kEmpty;
+    if (detail::ShmTryTakeCopyWithStatus(reader, dst, st, extra...)) {
       return true;
+    }
+    if (st != ShmTakeStatus::kEmpty) {
+      return false;
     }
     const auto rem = detail::ShmRemainingUntil(deadline);
     if (rem <= std::chrono::nanoseconds::zero()) {
-      return reader.try_take(dst, extra...);
+      return detail::ShmTryTakeCopyWithStatus(reader, dst, st, extra...);
     }
     if (!reader.wait_for_data(MakeShmFutexWaiter(rem))) {
-      return reader.try_take(dst, extra...);
+      return detail::ShmTryTakeCopyWithStatus(reader, dst, st, extra...);
     }
   }
 }
@@ -637,11 +743,15 @@ ZERORING_NODISCARD bool ShmTakeFor(Reader& reader, void* dst, std::chrono::nanos
 template <typename Reader, typename... ExtraArgs>
 ZERORING_NODISCARD bool ShmTakeBlocking(Reader& reader, void* dst, ExtraArgs&&... extra) noexcept {
   for (;;) {
-    if (reader.try_take(dst, extra...)) {
+    ShmTakeStatus st = ShmTakeStatus::kEmpty;
+    if (detail::ShmTryTakeCopyWithStatus(reader, dst, st, extra...)) {
       return true;
     }
+    if (st != ShmTakeStatus::kEmpty) {
+      return false;
+    }
     if (!reader.wait_for_data(MakeShmFutexWaiterForever())) {
-      return reader.try_take(dst, extra...);
+      return detail::ShmTryTakeCopyWithStatus(reader, dst, st, extra...);
     }
   }
 }
@@ -649,6 +759,7 @@ ZERORING_NODISCARD bool ShmTakeBlocking(Reader& reader, void* dst, ExtraArgs&&..
 // `ShmSpscRing::Consumer` blocking pop helpers.
 template <typename Consumer, typename T>
 ZERORING_NODISCARD bool ShmPopUntil(Consumer& cons, T& out, std::chrono::steady_clock::time_point deadline) noexcept {
+  if (!cons.valid()) return false;
   for (;;) {
     if (cons.try_pop(out)) return true;
     const auto rem = detail::ShmRemainingUntil(deadline);
@@ -664,6 +775,7 @@ ZERORING_NODISCARD bool ShmPopFor(Consumer& cons, T& out, std::chrono::nanosecon
 
 template <typename Consumer, typename T>
 ZERORING_NODISCARD bool ShmPopBlocking(Consumer& cons, T& out) noexcept {
+  if (!cons.valid()) return false;
   for (;;) {
     if (cons.try_pop(out)) return true;
     if (!cons.wait_for_data(MakeShmFutexWaiterForever())) return cons.try_pop(out);
@@ -675,6 +787,7 @@ template <typename Subscriber, typename T>
 ZERORING_NODISCARD auto ShmReadUntil(Subscriber& sub, T* out, size_t max_count,
                                      std::chrono::steady_clock::time_point deadline) noexcept
     -> decltype(sub.try_read(out, max_count)) {
+  if (!sub.valid() || (max_count > 0u && out == nullptr)) return {};
   for (;;) {
     auto res = sub.try_read(out, max_count);
     if (res || res.truncated) return res;
@@ -693,6 +806,7 @@ ZERORING_NODISCARD auto ShmReadFor(Subscriber& sub, T* out, size_t max_count, st
 template <typename Subscriber, typename T>
 ZERORING_NODISCARD auto ShmReadBlocking(Subscriber& sub, T* out,
                                         size_t max_count) noexcept -> decltype(sub.try_read(out, max_count)) {
+  if (!sub.valid() || (max_count > 0u && out == nullptr)) return {};
   for (;;) {
     auto res = sub.try_read(out, max_count);
     if (res || res.truncated) return res;
@@ -704,6 +818,7 @@ ZERORING_NODISCARD auto ShmReadBlocking(Subscriber& sub, T* out,
 template <typename Producer, typename T>
 ZERORING_NODISCARD bool ShmPushUntil(Producer& prod, const T& value,
                                      std::chrono::steady_clock::time_point deadline) noexcept {
+  if (!prod.valid()) return false;
   for (;;) {
     if (prod.try_push(value)) return true;
     const auto rem = detail::ShmRemainingUntil(deadline);
@@ -719,6 +834,7 @@ ZERORING_NODISCARD bool ShmPushFor(Producer& prod, const T& value, std::chrono::
 
 template <typename Producer, typename T>
 ZERORING_NODISCARD bool ShmPushBlocking(Producer& prod, const T& value) noexcept {
+  if (!prod.valid()) return false;
   for (;;) {
     if (prod.try_push(value)) return true;
     if (!prod.wait_for_space(1u, MakeShmFutexWaiterForever())) return prod.try_push(value);
@@ -730,6 +846,7 @@ template <typename Writer, typename... MetaArgs>
 ZERORING_NODISCARD auto ShmPublishUntil(
     Writer& writer, const void* data, std::chrono::steady_clock::time_point deadline,
     const MetaArgs&... meta) noexcept -> decltype(writer.wait_for_space(MakeShmFutexWaiterForever()), bool{}) {
+  if (!writer.valid() || data == nullptr) return false;
   for (;;) {
     if (writer.try_publish(data, meta...)) return true;
     const auto rem = detail::ShmRemainingUntil(deadline);
@@ -748,6 +865,7 @@ ZERORING_NODISCARD auto ShmPublishFor(Writer& writer, const void* data, std::chr
 template <typename Writer, typename... MetaArgs>
 ZERORING_NODISCARD auto ShmPublishBlocking(Writer& writer, const void* data, const MetaArgs&... meta) noexcept
     -> decltype(writer.wait_for_space(MakeShmFutexWaiterForever()), bool{}) {
+  if (!writer.valid() || data == nullptr) return false;
   for (;;) {
     if (writer.try_publish(data, meta...)) return true;
     if (!writer.wait_for_space(MakeShmFutexWaiterForever())) return writer.try_publish(data, meta...);
@@ -760,6 +878,7 @@ ZERORING_NODISCARD auto ShmPublishUntil(Writer& writer, const void* data, size_t
                                         std::chrono::steady_clock::time_point deadline,
                                         const MetaArgs&... meta) noexcept
     -> decltype(writer.wait_for_space(uint32_t{}, MakeShmFutexWaiterForever()), bool{}) {
+  if (!writer.valid() || (size > 0u && data == nullptr)) return false;
   if constexpr (sizeof(size_t) > sizeof(uint32_t)) {
     if (size > 0xFFFFFFFFu) return false;
   }
@@ -784,6 +903,7 @@ template <typename Writer, typename... MetaArgs>
 ZERORING_NODISCARD auto ShmPublishBlocking(Writer& writer, const void* data, size_t size,
                                            const MetaArgs&... meta) noexcept
     -> decltype(writer.wait_for_space(uint32_t{}, MakeShmFutexWaiterForever()), bool{}) {
+  if (!writer.valid() || (size > 0u && data == nullptr)) return false;
   if constexpr (sizeof(size_t) > sizeof(uint32_t)) {
     if (size > 0xFFFFFFFFu) return false;
   }
@@ -798,6 +918,7 @@ ZERORING_NODISCARD auto ShmPublishBlocking(Writer& writer, const void* data, siz
 template <typename Writer>
 ZERORING_NODISCARD auto ShmReserveUntil(Writer& writer, std::chrono::steady_clock::time_point deadline) noexcept
     -> decltype(writer.try_reserve()) {
+  if (!writer.valid()) return {};
   for (;;) {
     if (auto res = writer.try_reserve()) return res;
     const auto rem = detail::ShmRemainingUntil(deadline);
@@ -814,6 +935,7 @@ ZERORING_NODISCARD auto ShmReserveFor(Writer& writer,
 
 template <typename Writer>
 ZERORING_NODISCARD auto ShmReserveBlocking(Writer& writer) noexcept -> decltype(writer.try_reserve()) {
+  if (!writer.valid()) return {};
   for (;;) {
     if (auto res = writer.try_reserve()) return res;
     if (!writer.wait_for_space(MakeShmFutexWaiterForever())) return writer.try_reserve();
@@ -825,6 +947,7 @@ template <typename Writer, typename SizeT>
 ZERORING_NODISCARD auto ShmReserveUntil(Writer& writer, SizeT count_or_bytes,
                                         std::chrono::steady_clock::time_point deadline) noexcept
     -> decltype(writer.try_reserve(count_or_bytes)) {
+  if (!writer.valid()) return {};
   for (;;) {
     if (auto res = writer.try_reserve(count_or_bytes)) return res;
     const auto rem = detail::ShmRemainingUntil(deadline);
@@ -842,6 +965,7 @@ ZERORING_NODISCARD auto ShmReserveFor(Writer& writer, SizeT count_or_bytes, std:
 template <typename Writer, typename SizeT>
 ZERORING_NODISCARD auto ShmReserveBlocking(Writer& writer, SizeT count_or_bytes) noexcept
     -> decltype(writer.try_reserve(count_or_bytes)) {
+  if (!writer.valid()) return {};
   for (;;) {
     if (auto res = writer.try_reserve(count_or_bytes)) return res;
     if (!writer.wait_for_space(count_or_bytes, MakeShmFutexWaiterForever())) return writer.try_reserve(count_or_bytes);

@@ -216,6 +216,7 @@ class LatestBuffer {
   WriteLease acquire_write() noexcept {
     const uint32_t start = write_hint_.fetch_add(1u, std::memory_order_relaxed);
     uint32_t spins = 0u;
+    uint32_t busy_retries = 0u;
     for (;;) {
       bool saw_cleanup = false;
       for (size_t step = 0; step < kNumSlots; ++step) {
@@ -229,7 +230,7 @@ class LatestBuffer {
           saw_cleanup = true;
         }
       }
-      if (!saw_cleanup) {
+      if (!saw_cleanup && ++busy_retries >= 32u) {
         return WriteLease{};
       }
       detail::SpinBackoffStep(spins);
@@ -287,10 +288,25 @@ class LatestBuffer {
 
     const uint16_t tag16 = static_cast<uint16_t>(seq & 0xFFFFu);
     const uint32_t new_state = (static_cast<uint32_t>(tag16) << 16u) | idx;
-    const uint32_t old_state = latest_state_.exchange(new_state, std::memory_order_acq_rel);
-    const uint16_t old_idx = static_cast<uint16_t>(old_state & 0xFFFFu);
-    if (old_idx != kEmptySlot) {
-      release_slot_ref(old_idx);
+    uint32_t old_state = latest_state_.load(std::memory_order_acquire);
+    for (;;) {
+      const uint16_t old_idx = static_cast<uint16_t>(old_state & 0xFFFFu);
+      if (old_idx != kEmptySlot) {
+        const uint16_t old_tag16 = static_cast<uint16_t>(old_state >> 16u);
+        const uint16_t diff = static_cast<uint16_t>(tag16 - old_tag16);
+        if (diff == 0u || diff >= 0x8000u) {
+          // A newer concurrent writer already published; drop our obsolete slot cleanly.
+          release_slot_ref(idx);
+          return;
+        }
+      }
+      if (latest_state_.compare_exchange_weak(old_state, new_state, std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+        if (old_idx != kEmptySlot) {
+          release_slot_ref(old_idx);
+        }
+        return;
+      }
     }
   }
 

@@ -339,6 +339,8 @@ class ConsumerGroupTable {
       }
 
       g.is_strict.store(is_strict ? 1u : 0u, std::memory_order_relaxed);
+      g.dropped_frames.store(0u, std::memory_order_relaxed);
+      g.dropped_bytes.store(0u, std::memory_order_relaxed);
       g.state.store(GroupSlot::kAttaching, std::memory_order_seq_cst);
       if (start == SubscribeStart::kTail || start == SubscribeStart::kLatestSample) {
         const uint32_t init_pos = resolve_attach(start, attach_pin, 0u, false);

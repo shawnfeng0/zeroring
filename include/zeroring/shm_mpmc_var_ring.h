@@ -99,6 +99,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
   static constexpr uint32_t kEpBound = 1u;
   static constexpr uint32_t kEpDetachedWithViews = 2u;
   static constexpr uint32_t kEpBusy = 3u;
+  static constexpr uint32_t kEpReclaiming = 4u;
   static constexpr uint32_t kNoConsumerSlot = 0xFFFFFFFFu;
 
   static constexpr uint32_t PackProdState(uint32_t head_gran, uint32_t seq13) noexcept {
@@ -565,7 +566,9 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
       if (dead_owner_id == 0u) return 0u;
       auto* h = hot();
       const uint32_t dead_tag = dead_owner_id & 0x7FFFFFFFu;
-      auto match_dead = [dead_tag](uint32_t id) noexcept { return dead_tag != 0u && (id & 0x7FFFFFFFu) == dead_tag; };
+      auto match_dead = [dead_owner_id, dead_tag](uint32_t id) noexcept {
+        return id == dead_owner_id || (dead_tag != 0u && id == dead_tag);
+      };
 
       uint32_t reclaimed = 0u;
 
@@ -573,9 +576,10 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
       for (uint32_t e = 0u; e < held_slots; ++e) {
         HeldEndpoint* ep = held_at(e);
         uint32_t st = ep->state.load(std::memory_order_acquire);
-        if (st != kEpBound && st != kEpDetachedWithViews) continue;
+        if (st != kEpBound && st != kEpDetachedWithViews && st != kEpBusy) continue;
         if (ep->owner_id.load(std::memory_order_acquire) != dead_owner_id) continue;
-        if (!ep->state.compare_exchange_strong(st, kEpBusy, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (!ep->state.compare_exchange_strong(st, kEpReclaiming, std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
           continue;
         }
         if (ep->owner_id.load(std::memory_order_relaxed) != dead_owner_id) {
@@ -593,7 +597,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
             }
           }
         }
-        if (st == kEpBound) {
+        if (st == kEpBound || st == kEpBusy) {
           const uint32_t cslot = ep->consumer_slot.load(std::memory_order_relaxed);
           if (cslot < consumer_table_slots) {
             // Pass 0u (not dead_owner_id) as lock owner so our own lock cannot be misidentified as dead,
@@ -602,7 +606,9 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
             detail::ShmConsumerTableUnbind(h, consumer_table(), consumer_table_slots, consumer_table_stride,
                                            static_cast<int8_t>(cslot), 0u, match_dead, dead_owner_id);
           }
-          detail::ShmSubClampedAtomic(h->active_readers, 1u);
+          if (st == kEpBound) {
+            detail::ShmSubClampedAtomic(h->active_readers, 1u);
+          }
         }
         ep->owner_id.store(0u, std::memory_order_relaxed);
         ep->consumer_slot.store(kNoConsumerSlot, std::memory_order_relaxed);
@@ -653,7 +659,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
         for (uint32_t e = 0u; e < held_slots; ++e) {
           const HeldEndpoint* ep = held_at(e);
           const uint32_t st = ep->state.load(std::memory_order_acquire);
-          if (st != kEpBound && st != kEpDetachedWithViews) continue;
+          if (st != kEpBound && st != kEpDetachedWithViews && st != kEpBusy) continue;
           const uint32_t oid = ep->owner_id.load(std::memory_order_acquire);
           if (oid != 0u && static_cast<bool>(is_dead(oid))) {
             total += reclaim_owner_impl(oid);
@@ -769,11 +775,21 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
     auto* ahot = reinterpret_cast<VarArenaHotBlock*>(base + kArenaHotOffset);
 
     uint32_t next_epoch = 1u;
+    uint32_t init_wake_bell = 0u;
+    uint32_t init_space_bell = 0u;
+    bool bumped_existing = false;
     if (bump_epoch_if_existing && hdr->magic == detail::kShmMagic && hdr->version == detail::kShmVersion &&
         hdr->kind == static_cast<uint32_t>(ShmEngineKind::kMpmcVar) &&
         hdr->line_bytes == static_cast<uint32_t>(LineBytes) && hdr->checksum == hdr->expected_checksum() &&
         hdr->ready.load(std::memory_order_acquire) == detail::kShmStateReady) {
-      next_epoch = detail::ShmNextEpoch(hot->epoch.load(std::memory_order_relaxed));
+      next_epoch = detail::ShmNextEpoch(hot->epoch.load(std::memory_order_acquire));
+      init_wake_bell = hot->wake_bell.load(std::memory_order_acquire) + 1u;
+      init_space_bell = hot->space_bell.load(std::memory_order_acquire) + 1u;
+      hot->epoch.store(0u, std::memory_order_release);
+      hdr->ready.store(detail::kShmStateInit, std::memory_order_seq_cst);
+      bumped_existing = true;
+    } else if (bump_epoch_if_existing) {
+      hdr->ready.store(detail::kShmStateInit, std::memory_order_seq_cst);
     }
 
     ::new (hdr) detail::ShmHeader{};
@@ -816,7 +832,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
     cfg->reserved[2] = 0u;
     cfg->config_checksum = cfg->expected_checksum();
 
-    detail::ShmInitMpmcHotCommon(hot, 0u);
+    detail::ShmInitMpmcHotCommon(hot, 0u, init_wake_bell, init_space_bell);
     ::new (ahot) VarArenaHotBlock{};
     ahot->prod_state.store(0u, std::memory_order_relaxed);
     ahot->release_seq13.store(0u, std::memory_order_relaxed);
@@ -831,10 +847,11 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
 
     RingView v{};
     InitViewFromLayout(base, lay, v);
+    const uint32_t init_gen16 = (((next_epoch - 1u) * 257u) & 0xFFFEu) | 1u;
     for (uint32_t i = 0u; i < lay.physical_slots; ++i) {
       auto* d = ::new (v.desc_at(i)) VarSlotDesc{};
       d->slot_tag.store(detail::ShmMakeSlotTag(i, detail::kShmSlotEmpty), std::memory_order_relaxed);
-      d->lease_state.store(uint32_t{1u} << 16u, std::memory_order_relaxed);
+      d->lease_state.store(init_gen16 << 16u, std::memory_order_relaxed);
       d->slot_seq.store(i, std::memory_order_relaxed);
       d->payload_offset.store(0u, std::memory_order_relaxed);
       d->actual_len.store(0u, std::memory_order_relaxed);
@@ -863,6 +880,10 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
 
     hot->epoch.store(next_epoch, std::memory_order_release);
     hdr->ready.store(detail::kShmStateReady, std::memory_order_release);
+    if (bumped_existing) {
+      hot->wake_bell.fetch_add(1u, std::memory_order_release);
+      hot->space_bell.fetch_add(1u, std::memory_order_release);
+    }
     return ShmMpmcVarRing(v, lay.total_bytes);
   }
 
@@ -885,6 +906,10 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
 
     // Stack-snapshot immutable config block once to prevent TOCTOU double-reads.
     const VarConfigBlock cfg = *reinterpret_cast<const VarConfigBlock*>(base + kConfigOffset);
+    if (reinterpret_cast<const detail::ShmHeader*>(base)->ready.load(std::memory_order_seq_cst) !=
+        detail::kShmStateReady) {
+      return {};
+    }
     if (cfg.config_checksum != cfg.expected_checksum()) return {};
     if (cfg.meta_size != kMetaSize || cfg.meta_align != kMetaAlign) return {};
     if (!core::IsPowerOfTwo(cfg.payload_align) || cfg.payload_align < 4u || cfg.payload_align > 128u ||
@@ -1094,6 +1119,13 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
     return n;
   }
 
+  bool has_group_delivery_conflict(uint32_t group_id, DeliveryMode delivery) const noexcept {
+    if (!valid() || group_id == 0u) return false;
+    const bool eff_strict = detail::ShmResolveEffectiveStrict(view_.overflow(), delivery);
+    return detail::ShmConsumerTableHasDeliveryConflict(view_.consumer_table(), view_.consumer_table_slots,
+                                                       view_.consumer_table_stride, group_id, eff_strict);
+  }
+
 #ifdef ZERORING_RELACY_MODE
   void destroy_relacy_atomics() noexcept {
     if (!valid()) return;
@@ -1212,21 +1244,27 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
       }
 
       // 1. Uncontended Shrink-on-Commit using locally cached granule bounds (immune to SHM tampering).
+      // Store shrunk `claimed_granules` BEFORE rewinding `prod_state` (and restore if CAS fails)
+      // so a SIGKILL mid-shrink can never leave `tail_granules` over-advancing past `head_gran`.
       const uint32_t gbytes = v.granule_bytes;
       const uint32_t gshift = v.granule_shift;
       const uint32_t cap_gran = cap >> gshift;
       const uint32_t act_gran =
           actual_len == 0u ? 1u : static_cast<uint32_t>(detail::ShmAlignUp(actual_len, gbytes) >> gshift);
+      bool shrunk_space = false;
       if (act_gran < cap_gran) {
         const uint32_t saved = cap_gran - act_gran;
         if (saved < claimed_gran) {
           const uint32_t rewound_gran = (end_gran - saved) & kGranuleMask;
           uint32_t exp_prod = PackProdState(end_gran, next_s13);
           const uint32_t des_prod = PackProdState(rewound_gran, next_s13);
+          d->claimed_granules.store(claimed_gran - saved, std::memory_order_release);
           if (ahot->prod_state.compare_exchange_strong(exp_prod, des_prod, std::memory_order_acq_rel,
                                                        std::memory_order_acquire)) {
-            d->claimed_granules.store(claimed_gran - saved, std::memory_order_release);
             d->capacity.store(act_gran << gshift, std::memory_order_relaxed);
+            shrunk_space = true;
+          } else {
+            d->claimed_granules.store(claimed_gran, std::memory_order_release);
           }
         }
       }
@@ -1255,6 +1293,12 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
       detail::ShmAdvanceSeqMonotonic(hot->write_seq, (seq + 1u) & detail::kShmSeqMask);
       detail::ShmPublishLatestSeq(hot->latest_seq, hot->published_count, seq);
       hot->wake_bell.fetch_add(1u, std::memory_order_release);
+      if (shrunk_space) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (hot->space_waiters.load(std::memory_order_relaxed) != 0u) {
+          hot->space_bell.fetch_add(1u, std::memory_order_release);
+        }
+      }
       detail::ShmSignalDoorbell(db, mode, hot->wake_waiters);
 
       if (v.overflow() == OverflowPolicy::kDropOldest) {
@@ -1318,7 +1362,10 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
       if (v.retention() == RetentionPolicy::kAtLeastOneConsumed) {
         v.advance_consumed_seq();
       }
-      (void)v.try_advance_release(detail::ShmNeverDeadPred{});
+      const bool advanced = v.try_advance_release(detail::ShmNeverDeadPred{});
+      if (discarded || advanced) {
+        hot->space_bell.fetch_add(1u, std::memory_order_release);
+      }
       if (discarded) {
         hot->wake_bell.fetch_add(1u, std::memory_order_release);
         detail::ShmSignalDoorbell(db, mode, hot->wake_waiters);
@@ -1643,11 +1690,39 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
         }
       }
 
-      if (detail::ShmSlotTagState(d->slot_tag.load(std::memory_order_acquire)) != detail::kShmSlotEmpty) {
-        if (!is_overwrite) return false;
-        const uint32_t oldest = ahot->oldest_ring_seq.load(std::memory_order_acquire) & detail::kShmSeqMask;
-        const VarSlotDesc* od = view_.desc_at(oldest & view_.desc_mask);
-        return (od->lease_state.load(std::memory_order_acquire) & kLeaseReadersMask) == 0u;
+      const uint32_t rel13 = ahot->release_seq13.load(std::memory_order_acquire) & kProdSeqMask;
+      // Mirrors `evict_one_oldest_for_space()` against the actual release-frontier slot `rel13`
+      // so `wait_for_space()` never livelocks when `rel13` is pinned, writing, or held by a strict floor.
+      auto can_evict_rel = [&]() noexcept -> bool {
+        if (!is_overwrite || rel13 == seq13) return false;
+        const VarSlotDesc* rd = view_.desc_at(rel13 & view_.desc_mask);
+        const uint32_t rs = rd->slot_seq.load(std::memory_order_acquire) & detail::kShmSeqMask;
+        const uint32_t rtag = rd->slot_tag.load(std::memory_order_acquire);
+        if (rtag == detail::ShmMakeSlotTag(rs, detail::kShmSlotDiscarded)) {
+          return true;
+        }
+        if (rtag != detail::ShmMakeSlotTag(rs, detail::kShmSlotCommitted)) {
+          return false;
+        }
+        if ((rd->lease_state.load(std::memory_order_acquire) & kLeaseReadersMask) != 0u) {
+          return false;
+        }
+        if (has_backpressure) {
+          const uint32_t cur_write = hot->write_seq.load(std::memory_order_acquire) & detail::kShmSeqMask;
+          uint32_t min_floor = cur_write;
+          const bool has_floor = detail::ShmComputeBackpressureFloor(
+              view_.overflow(), view_.retention(), view_.drop_when_no_readers(), hot, view_.consumer_table(),
+              view_.consumer_table_slots, view_.consumer_table_stride, cur_write, &min_floor);
+          if (has_floor && !detail::ShmSeqAfter(min_floor, rs)) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const bool slots_full = ((seq13 - rel13) & kProdSeqMask) >= view_.physical_slots;
+      if (slots_full || detail::ShmSlotTagState(d->slot_tag.load(std::memory_order_acquire)) != detail::kShmSlotEmpty) {
+        return can_evict_rel();
       }
 
       const uint32_t off_gran = head_gran & arena_gran_mask;
@@ -1658,10 +1733,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
       if (used_gran <= view_.arena_granules && (view_.arena_granules - used_gran) >= claim_gran) {
         return true;
       }
-      if (!is_overwrite) return false;
-      const uint32_t oldest = ahot->oldest_ring_seq.load(std::memory_order_acquire) & detail::kShmSeqMask;
-      const VarSlotDesc* od = view_.desc_at(oldest & view_.desc_mask);
-      return (od->lease_state.load(std::memory_order_acquire) & kLeaseReadersMask) == 0u;
+      return can_evict_rel();
     }
 
     // Dekker zero-spin backpressure waiter: publishes `space_waiters`, re-checks `has_space(size)` / `closed`,
@@ -1713,11 +1785,16 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
         const uint32_t live_mask = hot->strict_mask.load(std::memory_order_acquire);
         const bool has_backpressure = protect_zero || is_at_least_one || (live_mask != 0u);
 
-        // 1. Ensure descriptor slot is free (and strict/retention logical depth allows claim).
+        // 1. Ensure descriptor slot is free (and inflight < physical_slots so a concurrent
+        // writer that just CAS'd prod_state before storing kShmSlotWriting cannot be lapped).
+        const uint32_t rel13 = ahot->release_seq13.load(std::memory_order_acquire) & kProdSeqMask;
+        const bool slots_full = ((seq13 - rel13) & kProdSeqMask) >= view_.physical_slots;
         const uint32_t tag = d->slot_tag.load(std::memory_order_acquire);
-        if (detail::ShmSlotTagState(tag) != detail::kShmSlotEmpty) {
+        if (slots_full || detail::ShmSlotTagState(tag) != detail::kShmSlotEmpty) {
           (void)view_.try_advance_release(is_dead);
-          if (detail::ShmSlotTagState(d->slot_tag.load(std::memory_order_acquire)) != detail::kShmSlotEmpty) {
+          const uint32_t rel13_after = ahot->release_seq13.load(std::memory_order_acquire) & kProdSeqMask;
+          const bool still_full = ((seq13 - rel13_after) & kProdSeqMask) >= view_.physical_slots;
+          if (still_full || detail::ShmSlotTagState(d->slot_tag.load(std::memory_order_acquire)) != detail::kShmSlotEmpty) {
             if (is_overwrite && evict_one_oldest_for_space(is_dead)) {
               state = ahot->prod_state.load(std::memory_order_acquire);
               continue;
@@ -2040,8 +2117,9 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
       const auto* ahot = view_.arena_hot();
       const uint32_t latest = hot->latest_seq.load(std::memory_order_acquire);
       if (latest == detail::kShmInvalidSeq) return false;
-      if (hot->epoch.load(std::memory_order_acquire) != epoch_) {
-        return opts_.start == SubscribeStart::kLatestSample || opts_.start == SubscribeStart::kOldestAvailable;
+      const uint32_t live_epoch = hot->epoch.load(std::memory_order_acquire);
+      if (live_epoch != epoch_) {
+        return live_epoch != 0u;
       }
 
       const uint32_t cursor_seq =
@@ -2120,16 +2198,21 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
         const uint64_t saved_drops = dropped_count_;
         const RingView saved_view = view_;
         const ShmMpmcReaderOptions saved_opts = opts_;
+        ShmMpmcReaderOptions rebind_opts = saved_opts;
+        if (rebind_opts.start == SubscribeStart::kTail) {
+          rebind_opts.start = SubscribeStart::kOldestAvailable;
+        }
         registered_ = false;
         ep_slot_ = -1;
         consumer_slot_ = -1;
-        if (!bind_view(saved_view, saved_opts, is_dead)) {
+        if (!bind_view(saved_view, rebind_opts, is_dead)) {
           view_ = saved_view;  // Preserve view_ so subsequent try_take() can retry rebind.
           opts_ = saved_opts;
           dropped_count_ = saved_drops;
           if (status_out != nullptr) *status_out = TakeStatus::kBusy;
           return {};
         }
+        opts_ = saved_opts;
         dropped_count_ = saved_drops;
       }
 
@@ -2186,6 +2269,10 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
           if (view_.retention() == RetentionPolicy::kAtLeastOneConsumed) {
             view_.advance_consumed_seq();
           }
+          if (is_strict_ || view_.retention() == RetentionPolicy::kAtLeastOneConsumed) {
+            (void)view_.try_advance_release(is_dead);
+            notify_space();
+          }
           if (status_out != nullptr) *status_out = TakeStatus::kOk;
           return result;
         }
@@ -2195,12 +2282,24 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
 
       // Standalone ConsumePolicy::kSequential
       const uint32_t max_iters = view_.physical_slots * 4u + 64u;
+      bool advanced_cursor = false;
+      auto finish_empty = [&]() noexcept -> View {
+        if (advanced_cursor) {
+          publish_reader_cursor();
+          if (view_.retention() == RetentionPolicy::kAtLeastOneConsumed) {
+            view_.advance_consumed_seq();
+          }
+          (void)view_.try_advance_release(is_dead);
+          notify_space();
+        }
+        if (status_out != nullptr) *status_out = TakeStatus::kEmpty;
+        return {};
+      };
       for (uint32_t iter = 0u; iter < max_iters; ++iter) {
         const uint32_t cur_write = hot->write_seq.load(std::memory_order_acquire) & detail::kShmSeqMask;
         const uint32_t avail = detail::ShmSeqDiff(cur_write, next_seq_);
         if (avail == 0u || avail >= detail::kShmSeqHalf) {
-          if (status_out != nullptr) *status_out = TakeStatus::kEmpty;
-          return {};
+          return finish_empty();
         }
 
         if (!is_strict_) {
@@ -2208,6 +2307,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
           if (detail::ShmSeqAfter(oldest_live, next_seq_)) {
             dropped_count_ += detail::ShmSeqDiff(oldest_live, next_seq_);
             next_seq_ = oldest_live;
+            advanced_cursor = true;
           }
         }
 
@@ -2221,6 +2321,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
         if (tag == exp_discarded) {
           next_seq_ = (desired + 1u) & detail::kShmSeqMask;
           publish_reader_cursor();
+          advanced_cursor = true;
           continue;
         }
         if (tag != exp_committed) {
@@ -2236,6 +2337,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
             }
             next_seq_ = (desired + 1u) & detail::kShmSeqMask;
             publish_reader_cursor();
+            advanced_cursor = true;
             continue;
           }
           if (tag == detail::ShmMakeSlotTag(desired, detail::kShmSlotWriting)) {
@@ -2247,13 +2349,13 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
                 ++dropped_count_;
                 next_seq_ = (desired + 1u) & detail::kShmSeqMask;
                 publish_reader_cursor();
+                advanced_cursor = true;
                 (void)view_.try_advance_release(is_dead);
               }
               continue;
             }
           }
-          if (status_out != nullptr) *status_out = TakeStatus::kEmpty;
-          return {};
+          return finish_empty();
         }
 
         uint32_t gen16 = 0u;
@@ -2268,6 +2370,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
           ++dropped_count_;
           next_seq_ = (desired + 1u) & detail::kShmSeqMask;
           publish_reader_cursor();
+          advanced_cursor = true;
           continue;
         }
 
@@ -2280,15 +2383,29 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
         }
         if (is_strict_ || view_.retention() == RetentionPolicy::kAtLeastOneConsumed) {
           (void)view_.try_advance_release(is_dead);
+          notify_space();
         }
         if (status_out != nullptr) *status_out = TakeStatus::kOk;
         return result;
       }
-      if (status_out != nullptr) *status_out = TakeStatus::kEmpty;
-      return {};
+      return finish_empty();
     }
 
    private:
+    void notify_space() noexcept {
+      if (!is_strict_ && view_.overflow() != OverflowPolicy::kWaitAllReaders &&
+          view_.retention() != RetentionPolicy::kAtLeastOneConsumed) {
+        return;
+      }
+      auto* hot = view_.hot();
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (ZERORING_UNLIKELY(opts_.space_doorbell_mode == ShmDoorbellMode::kAlways ||
+                            hot->space_waiters.load(std::memory_order_relaxed) != 0u)) {
+        hot->space_bell.fetch_add(1u, std::memory_order_release);
+        detail::ShmSignalDoorbell(opts_.space_doorbell, opts_.space_doorbell_mode, hot->space_waiters);
+      }
+    }
+
     template <typename IsDeadPred>
     bool bind_view(const RingView& v, const ShmMpmcReaderOptions& opts, IsDeadPred&& is_dead) noexcept {
       const bool eff_strict = detail::ShmResolveEffectiveStrict(v.overflow(), opts.delivery);
@@ -2301,7 +2418,33 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
       epoch_ = view_.hot()->epoch.load(std::memory_order_acquire);
       next_seq_ = compute_initial_cursor();
 
-      // Acquire a HeldEndpoint slot (reclaiming dead owners once if full).
+      auto* hot = view_.hot();
+      const bool anchor_current = (opts_.start == SubscribeStart::kTail);
+
+      // 1. Bind ConsumerTable FIRST (so we never hold a HeldEndpoint in `kEpBusy` across `table_lock`).
+      int8_t bound_cslot = -1;
+      if (is_strict_ || opts_.group_id != 0u) {
+        if (!detail::ShmConsumerTableBind(hot, view_.consumer_table(), view_.consumer_table_slots,
+                                          view_.consumer_table_stride, opts_.group_id, is_strict_, next_seq_,
+                                          anchor_current, epoch_, opts_.owner_id,
+                                          /*dec_stale_active_readers=*/false, &bound_cslot, is_dead)) {
+          view_ = RingView{};
+          return false;
+        }
+        detail::ShmConsumerEntry* ce = view_.consumer_at(static_cast<uint32_t>(bound_cslot));
+        if (is_strict_ && !anchor_current) {
+          const uint32_t oldest_live =
+              view_.arena_hot()->oldest_ring_seq.load(std::memory_order_seq_cst) & detail::kShmSeqMask;
+          const uint32_t c0 = ce->claim_seq.load(std::memory_order_acquire) & detail::kShmSeqMask;
+          if (detail::ShmSeqAfter(oldest_live, c0)) {
+            detail::ShmAdvanceSeqMonotonic(ce->claim_seq, oldest_live);
+            detail::ShmAdvanceSeqMonotonic(ce->safe_seq, oldest_live);
+          }
+        }
+        next_seq_ = ce->claim_seq.load(std::memory_order_acquire) & detail::kShmSeqMask;
+      }
+
+      // 2. Acquire a HeldEndpoint slot (reclaiming dead owners once if full).
       int acquired_ep = -1;
       for (int attempt = 0; attempt < 2 && acquired_ep < 0; ++attempt) {
         for (uint32_t e = 0u; e < view_.held_slots; ++e) {
@@ -2310,7 +2453,8 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
           if (ep->state.compare_exchange_strong(expected, kEpBusy, std::memory_order_acq_rel,
                                                 std::memory_order_acquire)) {
             ep->owner_id.store(opts_.owner_id, std::memory_order_relaxed);
-            ep->consumer_slot.store(kNoConsumerSlot, std::memory_order_relaxed);
+            ep->consumer_slot.store(
+                bound_cslot >= 0 ? static_cast<uint32_t>(bound_cslot) : kNoConsumerSlot, std::memory_order_relaxed);
             for (size_t k = 0u; k < kMaxHeldPerReader; ++k) {
               ep->held[k].store(0u, std::memory_order_relaxed);
             }
@@ -2323,42 +2467,24 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
         }
       }
       if (acquired_ep < 0) {
+        if (bound_cslot >= 0) {
+          detail::ShmConsumerTableUnbind(hot, view_.consumer_table(), view_.consumer_table_slots,
+                                         view_.consumer_table_stride, bound_cslot, opts_.owner_id, is_dead);
+        }
         view_ = RingView{};
         return false;
       }
+      consumer_slot_ = bound_cslot;
       ep_slot_ = static_cast<int8_t>(acquired_ep);
       HeldEndpoint* ep = view_.held_at(static_cast<uint32_t>(ep_slot_));
-
-      auto* hot = view_.hot();
-      if (is_strict_ || opts_.group_id != 0u) {
-        const bool anchor_current = (opts_.start == SubscribeStart::kTail);
-        if (!detail::ShmConsumerTableBind(hot, view_.consumer_table(), view_.consumer_table_slots,
-                                          view_.consumer_table_stride, opts_.group_id, is_strict_, next_seq_,
-                                          anchor_current, epoch_, opts_.owner_id,
-                                          /*dec_stale_active_readers=*/false, &consumer_slot_, is_dead)) {
-          ep->owner_id.store(0u, std::memory_order_relaxed);
-          ep->state.store(kEpFree, std::memory_order_release);
-          ep_slot_ = -1;
-          view_ = RingView{};
-          return false;
-        }
-        detail::ShmConsumerEntry* ce = view_.consumer_at(static_cast<uint32_t>(consumer_slot_));
-        if (is_strict_ && !anchor_current) {
-          const uint32_t oldest_live =
-              view_.arena_hot()->oldest_ring_seq.load(std::memory_order_seq_cst) & detail::kShmSeqMask;
-          const uint32_t c0 = ce->claim_seq.load(std::memory_order_acquire) & detail::kShmSeqMask;
-          if (detail::ShmSeqAfter(oldest_live, c0)) {
-            detail::ShmAdvanceSeqMonotonic(ce->claim_seq, oldest_live);
-            detail::ShmAdvanceSeqMonotonic(ce->safe_seq, oldest_live);
-          }
-        }
-        next_seq_ = ce->claim_seq.load(std::memory_order_acquire) & detail::kShmSeqMask;
-        ep->consumer_slot.store(static_cast<uint32_t>(consumer_slot_), std::memory_order_relaxed);
-      }
 
       ep->state.store(kEpBound, std::memory_order_release);
       hot->active_readers.fetch_add(1u, std::memory_order_acq_rel);
       registered_ = true;
+      if (is_strict_ && anchor_current) {
+        (void)view_.try_advance_release(is_dead);
+        notify_space();
+      }
       return true;
     }
 
@@ -2413,6 +2539,9 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
       const uint32_t len = d->actual_len.load(std::memory_order_relaxed);
       if (confirm_tag != expected_tag || cap == 0u || cap > view_.arena_bytes || off > view_.arena_bytes - cap ||
           len > cap) {
+        if (confirm_tag == expected_tag) {
+          status_out = TakeStatus::kCorrupted;
+        }
         (void)DecrementLeaseReaderForGen(d, gen16);
         (void)view_.try_advance_release(detail::ShmNeverDeadPred{});
         return false;
@@ -2445,6 +2574,8 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
       detail::ShmConsumerEntry* entry = view_.consumer_at(static_cast<uint32_t>(consumer_slot_));
 
       View result{};
+      bool advanced_cursor = false;
+      TakeStatus hard_err = TakeStatus::kOk;
       {
         detail::ShmConsumerInflightGuard inflight_guard(entry);
 
@@ -2468,15 +2599,18 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
                                                         std::memory_order_acquire)) {
               continue;
             }
+            advanced_cursor = true;
             uint32_t gen16 = 0u;
             uint32_t validated_off = 0u;
             uint32_t validated_len = 0u;
             TakeStatus lease_st = TakeStatus::kOk;
             if (!try_lease_slot(latest, d, gen16, validated_off, validated_len, lease_st)) {
               if (lease_st != TakeStatus::kOk) {
-                if (status_out != nullptr) *status_out = lease_st;
-                return {};
+                hard_err = lease_st;
+                break;
               }
+              const uint32_t lost = detail::ShmSeqDiff(after_latest, cur_claim);
+              if (lost > 0u && lost < detail::kShmSeqHalf) dropped_count_ += lost;
               detail::SpinBackoffStep(spins);
               continue;
             }
@@ -2500,6 +2634,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
                 if (entry->claim_seq.compare_exchange_weak(desired, oldest_live, std::memory_order_acq_rel,
                                                            std::memory_order_acquire)) {
                   dropped_count_ += detail::ShmSeqDiff(oldest_live, desired);
+                  advanced_cursor = true;
                 }
                 continue;
               }
@@ -2512,8 +2647,10 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
 
             uint32_t tag = d->slot_tag.load(std::memory_order_acquire);
             if (tag == exp_discarded) {
-              (void)entry->claim_seq.compare_exchange_weak(desired, (desired + 1u) & detail::kShmSeqMask,
-                                                           std::memory_order_acq_rel, std::memory_order_acquire);
+              if (entry->claim_seq.compare_exchange_weak(desired, (desired + 1u) & detail::kShmSeqMask,
+                                                         std::memory_order_acq_rel, std::memory_order_acquire)) {
+                advanced_cursor = true;
+              }
               continue;
             }
             if (tag != exp_committed) {
@@ -2524,8 +2661,10 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
               }
               const uint32_t slot_s = d->slot_seq.load(std::memory_order_acquire) & detail::kShmSeqMask;
               if (detail::ShmSeqAfter(slot_s, desired)) {
-                (void)entry->claim_seq.compare_exchange_weak(desired, (desired + 1u) & detail::kShmSeqMask,
-                                                             std::memory_order_acq_rel, std::memory_order_acquire);
+                if (entry->claim_seq.compare_exchange_weak(desired, (desired + 1u) & detail::kShmSeqMask,
+                                                           std::memory_order_acq_rel, std::memory_order_acquire)) {
+                  advanced_cursor = true;
+                }
                 continue;
               }
               if (tag == detail::ShmMakeSlotTag(desired, detail::kShmSlotWriting)) {
@@ -2537,6 +2676,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
                     if (entry->claim_seq.compare_exchange_weak(desired, (desired + 1u) & detail::kShmSeqMask,
                                                                std::memory_order_acq_rel, std::memory_order_acquire)) {
                       ++dropped_count_;
+                      advanced_cursor = true;
                     }
                     (void)view_.try_advance_release(is_dead);
                   }
@@ -2551,6 +2691,7 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
                                                         std::memory_order_acquire)) {
               continue;
             }
+            advanced_cursor = true;
 
             uint32_t gen16 = 0u;
             uint32_t validated_off = 0u;
@@ -2558,8 +2699,8 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
             TakeStatus lease_st = TakeStatus::kOk;
             if (!try_lease_slot(desired, d, gen16, validated_off, validated_len, lease_st)) {
               if (lease_st != TakeStatus::kOk) {
-                if (status_out != nullptr) *status_out = lease_st;
-                return {};
+                hard_err = lease_st;
+                break;
               }
               ++dropped_count_;
               continue;
@@ -2577,10 +2718,20 @@ class ZERORING_NODISCARD ShmMpmcVarRing {
         }
         if (is_strict_ || view_.retention() == RetentionPolicy::kAtLeastOneConsumed) {
           (void)view_.try_advance_release(is_dead);
+          notify_space();
         }
         if (status_out != nullptr) *status_out = TakeStatus::kOk;
-      } else if (status_out != nullptr) {
-        *status_out = TakeStatus::kEmpty;
+      } else {
+        if (advanced_cursor) {
+          if (view_.retention() == RetentionPolicy::kAtLeastOneConsumed) {
+            view_.advance_consumed_seq();
+          }
+          (void)view_.try_advance_release(is_dead);
+          notify_space();
+        }
+        if (status_out != nullptr) {
+          *status_out = (hard_err != TakeStatus::kOk) ? hard_err : TakeStatus::kEmpty;
+        }
       }
       return result;
     }

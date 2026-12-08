@@ -98,7 +98,11 @@ struct ShmMpmcHotCommon {
   std::atomic<uint32_t> space_waiters;
 };
 
-// Fixed 32-byte per-consumer-group / strict-subscriber entry (strided to LineBytes in SHM).
+inline constexpr size_t kShmMaxGroupOwners = 8u;
+
+// Fixed 64-byte per-consumer-group / strict-subscriber entry (strided to LineBytes >= 64B in SHM).
+// Uses the previously unused 32B cache-line padding to track per-member owner_ids for multi-member
+// competing groups (zero extra SHM bytes on 64B/128B cache lines).
 struct ShmConsumerEntry {
   std::atomic<uint32_t> state_flags;
   std::atomic<uint32_t> group_id;
@@ -107,21 +111,23 @@ struct ShmConsumerEntry {
   std::atomic<uint32_t> enter_epoch;
   std::atomic<uint32_t> owner_id;
   std::atomic<uint32_t> epoch;
-  std::atomic<uint32_t> reserved;
+  std::atomic<uint32_t> inflight_packed;  // bits 16..31: recovery gen16, bits 0..15: inflight count
+  std::atomic<uint32_t> member_owners[kShmMaxGroupOwners];
 };
 
 #ifndef ZERORING_RELACY_MODE
 static_assert(sizeof(ShmMpmcHotCommon) == 64u, "ShmMpmcHotCommon must be fixed 64B ABI");
-static_assert(sizeof(ShmConsumerEntry) == 32u, "ShmConsumerEntry must be fixed 32B ABI");
+static_assert(sizeof(ShmConsumerEntry) == 64u, "ShmConsumerEntry must be fixed 64B ABI");
 #endif
 
-inline void ShmInitMpmcHotCommon(ShmMpmcHotCommon* hot, uint32_t next_epoch) noexcept {
+inline void ShmInitMpmcHotCommon(ShmMpmcHotCommon* hot, uint32_t next_epoch, uint32_t init_wake_bell = 0u,
+                                 uint32_t init_space_bell = 0u) noexcept {
   ::new (hot) ShmMpmcHotCommon{};
   hot->epoch.store(next_epoch, std::memory_order_relaxed);
   hot->write_seq.store(0u, std::memory_order_relaxed);
   hot->latest_seq.store(kShmInvalidSeq, std::memory_order_relaxed);
   hot->published_count.store(0u, std::memory_order_relaxed);
-  hot->wake_bell.store(0u, std::memory_order_relaxed);
+  hot->wake_bell.store(init_wake_bell, std::memory_order_relaxed);
   hot->wake_waiters.store(0u, std::memory_order_relaxed);
   hot->active_writers.store(0u, std::memory_order_relaxed);
   hot->active_readers.store(0u, std::memory_order_relaxed);
@@ -131,7 +137,7 @@ inline void ShmInitMpmcHotCommon(ShmMpmcHotCommon* hot, uint32_t next_epoch) noe
   hot->table_lock.store(0u, std::memory_order_relaxed);
   hot->ever_filled_depth.store(0u, std::memory_order_relaxed);
   hot->closed.store(0u, std::memory_order_relaxed);
-  hot->space_bell.store(0u, std::memory_order_relaxed);
+  hot->space_bell.store(init_space_bell, std::memory_order_relaxed);
   hot->space_waiters.store(0u, std::memory_order_relaxed);
 }
 
@@ -153,7 +159,10 @@ inline void ShmConsumerTableInit(std::byte* table_base, uint32_t slots, size_t s
     e->enter_epoch.store(0u, std::memory_order_relaxed);
     e->owner_id.store(0u, std::memory_order_relaxed);
     e->epoch.store(0u, std::memory_order_relaxed);
-    e->reserved.store(0u, std::memory_order_relaxed);
+    e->inflight_packed.store(0u, std::memory_order_relaxed);
+    for (size_t k = 0u; k < kShmMaxGroupOwners; ++k) {
+      e->member_owners[k].store(0u, std::memory_order_relaxed);
+    }
   }
 }
 
@@ -163,6 +172,27 @@ inline bool ShmResolveEffectiveStrict(OverflowPolicy overflow, DeliveryMode deli
   return overflow == OverflowPolicy::kWaitAllReaders;
 }
 
+inline bool ShmConsumerTableHasDeliveryConflict(const std::byte* table_base, uint32_t slots, size_t stride,
+                                                uint32_t group_id, bool is_strict) noexcept {
+  if (table_base == nullptr || group_id == 0u) return false;
+  for (uint32_t i = 0u; i < slots; ++i) {
+    const ShmConsumerEntry* e = ShmConsumerEntryAt(table_base, i, stride);
+    const uint32_t sf = e->state_flags.load(std::memory_order_acquire);
+    if (ShmConsState(sf) != kShmConsActive) continue;
+    if (e->group_id.load(std::memory_order_acquire) != group_id) continue;
+    return ShmConsIsStrict(sf) != is_strict;
+  }
+  return false;
+}
+
+template <typename IsDeadPred>
+inline bool ShmTableLockHolderIsDead(uint32_t lock_word, IsDeadPred&& is_dead) noexcept {
+  if (lock_word == 0u) return false;
+  if (lock_word != 0x80000000u && static_cast<bool>(is_dead(lock_word))) return true;
+  const uint32_t lo = lock_word & 0x7FFFFFFFu;
+  return lo != 0u && lo != lock_word && static_cast<bool>(is_dead(lo));
+}
+
 // Cold-path spinlock guard (used ONLY on attach/detach/reclaim/epoch-resync — NEVER on
 // publish/try_take hot paths). Recovers automatically when a peer holding `table_lock`
 // is confirmed dead by `is_dead(holder_owner_id)`.
@@ -170,7 +200,7 @@ class ShmTableLockGuard {
  public:
   template <typename IsDeadPred>
   ShmTableLockGuard(ShmMpmcHotCommon* hot, uint32_t my_owner_id, IsDeadPred&& is_dead) noexcept
-      : hot_(hot), lock_val_(0x80000000u | (my_owner_id & 0x7FFFFFFFu)) {
+      : hot_(hot), lock_val_((my_owner_id != 0u) ? my_owner_id : 0x80000000u) {
     if (hot_ == nullptr) return;
     constexpr uint32_t kMaxLockAttempts = 512u;
     uint32_t attempts = 0u;
@@ -182,14 +212,11 @@ class ShmTableLockGuard {
         locked_ = true;
         return;
       }
-      if (attempts >= 8u) {
-        const uint32_t holder = expected & 0x7FFFFFFFu;
-        if (holder != 0u && static_cast<bool>(is_dead(holder))) {
-          if (hot_->table_lock.compare_exchange_strong(expected, lock_val_, std::memory_order_acq_rel,
-                                                       std::memory_order_acquire)) {
-            locked_ = true;
-            return;
-          }
+      if (attempts >= 8u && ShmTableLockHolderIsDead(expected, is_dead)) {
+        if (hot_->table_lock.compare_exchange_strong(expected, lock_val_, std::memory_order_acq_rel,
+                                                     std::memory_order_acquire)) {
+          locked_ = true;
+          return;
         }
       }
       SpinBackoffStep(spins);
@@ -216,15 +243,31 @@ class ShmTableLockGuard {
   bool locked_{false};
 };
 
-// Lock-free Dekker-epoch in-flight guard for competing consumer group workers.
-// Guarantees `entry->safe_seq` NEVER overtakes any in-flight worker's read while
-// catching up to `entry->claim_seq` with zero permanent lag once all workers leave.
+// Lock-free generation-tagged Dekker-epoch in-flight guard for competing consumer group workers.
+// Guarantees `entry->safe_seq` NEVER overtakes any in-flight worker's read while catching up to
+// `entry->claim_seq` with zero permanent lag once all workers leave — and supports crash recovery
+// (via `ShmConsumerRecoverInflight`) if a worker is SIGKILLed mid-read without underflowing live peers.
 class ShmConsumerInflightGuard {
  public:
   explicit ShmConsumerInflightGuard(ShmConsumerEntry* e) noexcept : e_(e) {
     if (e_ != nullptr) {
       e_->enter_epoch.fetch_add(1u, std::memory_order_seq_cst);
-      e_->state_flags.fetch_add(kShmConsInflightInc, std::memory_order_seq_cst);
+      uint32_t cur = e_->inflight_packed.load(std::memory_order_acquire);
+      for (;;) {
+        const uint32_t gen = cur & 0xFFFF0000u;
+        const uint32_t cnt = cur & 0x0000FFFFu;
+        if (cnt == 0xFFFFu) {
+          my_gen_ = gen;
+          tracked_ = false;
+          break;
+        }
+        if (e_->inflight_packed.compare_exchange_weak(cur, gen | (cnt + 1u), std::memory_order_seq_cst,
+                                                      std::memory_order_acquire)) {
+          my_gen_ = gen;
+          tracked_ = true;
+          break;
+        }
+      }
     }
   }
 
@@ -233,14 +276,27 @@ class ShmConsumerInflightGuard {
   void leave() noexcept {
     if (e_ == nullptr) return;
     ShmConsumerEntry* e = e_;
+    const uint32_t gen = my_gen_;
+    const bool was_tracked = tracked_;
     e_ = nullptr;
-    const uint32_t prev = e->state_flags.fetch_sub(kShmConsInflightInc, std::memory_order_seq_cst);
-    if (ShmConsInflight(prev) == 1u) {
+    tracked_ = false;
+    if (!was_tracked) return;
+
+    uint32_t cur = e->inflight_packed.load(std::memory_order_acquire);
+    uint32_t prev_cnt = 0u;
+    while ((cur & 0xFFFF0000u) == gen && (cur & 0x0000FFFFu) > 0u) {
+      if (e->inflight_packed.compare_exchange_weak(cur, cur - 1u, std::memory_order_seq_cst,
+                                                   std::memory_order_acquire)) {
+        prev_cnt = cur & 0x0000FFFFu;
+        break;
+      }
+    }
+    if (prev_cnt == 1u) {
       const uint32_t ep1 = e->enter_epoch.load(std::memory_order_seq_cst);
       const uint32_t s = e->claim_seq.load(std::memory_order_acquire) & kShmSeqMask;
-      const uint32_t st = e->state_flags.load(std::memory_order_seq_cst);
+      const uint32_t st = e->inflight_packed.load(std::memory_order_seq_cst);
       const uint32_t ep2 = e->enter_epoch.load(std::memory_order_seq_cst);
-      if (ShmConsInflight(st) == 0u && ep1 == ep2) {
+      if ((st & 0x0000FFFFu) == 0u && ep1 == ep2) {
         ShmAdvanceSeqMonotonic(e->safe_seq, s);
       }
     }
@@ -250,8 +306,86 @@ class ShmConsumerInflightGuard {
   ShmConsumerInflightGuard& operator=(const ShmConsumerInflightGuard&) = delete;
 
  private:
-  ShmConsumerEntry* e_;
+  ShmConsumerEntry* e_{nullptr};
+  uint32_t my_gen_{0u};
+  bool tracked_{false};
 };
+
+// Cold-path crash recovery for a group whose member was SIGKILLed mid-`ShmConsumerInflightGuard`.
+// Bumps the 16-bit generation and zeroes the inflight counter so surviving members never deadlock
+// `safe_seq` and any in-flight live sibling skips decrementing without underflow.
+inline void ShmConsumerRecoverInflight(ShmConsumerEntry* e) noexcept {
+  const uint32_t s = e->claim_seq.load(std::memory_order_acquire) & kShmSeqMask;
+  uint32_t cur = e->inflight_packed.load(std::memory_order_acquire);
+  for (;;) {
+    const uint32_t next_gen = (cur + 0x00010000u) & 0xFFFF0000u;
+    if (e->inflight_packed.compare_exchange_weak(cur, next_gen, std::memory_order_seq_cst,
+                                                 std::memory_order_acquire)) {
+      break;
+    }
+  }
+  if ((e->inflight_packed.load(std::memory_order_seq_cst) & 0x0000FFFFu) == 0u) {
+    ShmAdvanceSeqMonotonic(e->safe_seq, s);
+  }
+}
+
+inline void ShmConsumerRecordOwnerLocked(ShmConsumerEntry* e, uint32_t owner_id) noexcept {
+  if (owner_id == 0u) return;
+  for (size_t k = 0u; k < kShmMaxGroupOwners; ++k) {
+    if (e->member_owners[k].load(std::memory_order_relaxed) == 0u) {
+      e->member_owners[k].store(owner_id, std::memory_order_release);
+      break;
+    }
+  }
+  if (e->owner_id.load(std::memory_order_relaxed) == 0u) {
+    e->owner_id.store(owner_id, std::memory_order_release);
+  }
+}
+
+inline void ShmConsumerRefreshPrimaryOwnerLocked(ShmConsumerEntry* e) noexcept {
+  uint32_t first_live = 0u;
+  for (size_t k = 0u; k < kShmMaxGroupOwners; ++k) {
+    const uint32_t oid = e->member_owners[k].load(std::memory_order_relaxed);
+    if (oid != 0u) {
+      first_live = oid;
+      break;
+    }
+  }
+  e->owner_id.store(first_live, std::memory_order_release);
+}
+
+inline void ShmConsumerRemoveOneOwnerLocked(ShmConsumerEntry* e, uint32_t target_oid) noexcept {
+  if (target_oid == 0u) return;
+  bool removed = false;
+  for (size_t k = 0u; k < kShmMaxGroupOwners; ++k) {
+    if (e->member_owners[k].load(std::memory_order_relaxed) == target_oid) {
+      e->member_owners[k].store(0u, std::memory_order_release);
+      removed = true;
+      break;
+    }
+  }
+  if (removed || e->owner_id.load(std::memory_order_relaxed) == target_oid) {
+    ShmConsumerRefreshPrimaryOwnerLocked(e);
+  }
+}
+
+template <typename MatchOwnerPred>
+inline uint32_t ShmConsumerCountMatchingOwners(const ShmConsumerEntry* e, MatchOwnerPred&& match_owner) noexcept {
+  uint32_t cnt = 0u;
+  for (size_t k = 0u; k < kShmMaxGroupOwners; ++k) {
+    const uint32_t oid = e->member_owners[k].load(std::memory_order_acquire);
+    if (oid != 0u && static_cast<bool>(match_owner(oid))) {
+      ++cnt;
+    }
+  }
+  if (cnt == 0u) {
+    const uint32_t oid = e->owner_id.load(std::memory_order_acquire);
+    if (oid != 0u && static_cast<bool>(match_owner(oid))) {
+      cnt = 1u;
+    }
+  }
+  return cnt;
+}
 
 template <typename MatchOwnerPred>
 inline uint32_t ShmConsumerTableReclaimMatchingLocked(ShmMpmcHotCommon* hot, std::byte* table_base, uint32_t slots,
@@ -269,11 +403,11 @@ inline uint32_t ShmConsumerTableReclaimMatchingLocked(ShmMpmcHotCommon* hot, std
     const ShmConsumerEntry* e = ShmConsumerEntryAt(table_base, i, stride);
     const uint32_t sf = e->state_flags.load(std::memory_order_acquire);
     if (ShmConsState(sf) != kShmConsActive) continue;
-    const uint32_t oid = e->owner_id.load(std::memory_order_acquire);
-    if (oid == 0u || !static_cast<bool>(match_owner(oid))) continue;
+    const uint32_t dead_m = ShmConsumerCountMatchingOwners(e, match_owner);
+    if (dead_m == 0u) continue;
 
     const uint32_t members = ShmConsMembers(sf);
-    if (e->group_id.load(std::memory_order_acquire) != 0u && members > 1u) continue;
+    if (e->group_id.load(std::memory_order_acquire) != 0u && members > dead_m) continue;
     if (ShmConsIsStrict(sf)) {
       reclaim_strict_mask |= (uint32_t{1u} << i);
       const uint32_t c = e->safe_seq.load(std::memory_order_acquire) & kShmSeqMask;
@@ -298,30 +432,43 @@ inline uint32_t ShmConsumerTableReclaimMatchingLocked(ShmMpmcHotCommon* hot, std
     hot->strict_mask.fetch_and(~reclaim_strict_mask, std::memory_order_acq_rel);
   }
 
-  // Pass 2: release all matching entries (preserving multi-member competing groups).
+  // Pass 2: release all matching entries (preserving multi-member competing groups with live siblings).
   uint32_t reclaimed = 0u;
   for (uint32_t i = 0u; i < slots; ++i) {
     ShmConsumerEntry* e = ShmConsumerEntryAt(table_base, i, stride);
     const uint32_t sf = e->state_flags.load(std::memory_order_acquire);
     if (ShmConsState(sf) != kShmConsActive) continue;
-    const uint32_t oid = e->owner_id.load(std::memory_order_acquire);
-    if (oid == 0u || !static_cast<bool>(match_owner(oid))) continue;
+
+    uint32_t removed = 0u;
+    for (size_t k = 0u; k < kShmMaxGroupOwners; ++k) {
+      const uint32_t oid = e->member_owners[k].load(std::memory_order_acquire);
+      if (oid != 0u && static_cast<bool>(match_owner(oid))) {
+        e->member_owners[k].store(0u, std::memory_order_release);
+        ++removed;
+      }
+    }
+    if (removed == 0u) {
+      const uint32_t oid = e->owner_id.load(std::memory_order_acquire);
+      if (oid == 0u || !static_cast<bool>(match_owner(oid))) continue;
+      removed = 1u;
+    }
 
     const uint32_t members = ShmConsMembers(sf);
-    if (e->group_id.load(std::memory_order_acquire) != 0u && members > 1u) {
+    if (e->group_id.load(std::memory_order_acquire) != 0u && members > removed) {
       // Preserve active competing group for remaining live sibling members.
       uint32_t cur_sf = sf;
-      while (ShmConsState(cur_sf) == kShmConsActive && ShmConsMembers(cur_sf) > 1u) {
-        if (e->state_flags.compare_exchange_weak(cur_sf, cur_sf - kShmConsMemberInc, std::memory_order_acq_rel,
-                                                 std::memory_order_acquire)) {
+      while (ShmConsState(cur_sf) == kShmConsActive && ShmConsMembers(cur_sf) > removed) {
+        if (e->state_flags.compare_exchange_weak(cur_sf, cur_sf - (removed * kShmConsMemberInc),
+                                                 std::memory_order_acq_rel, std::memory_order_acquire)) {
           break;
         }
       }
       if (dec_active_readers) {
-        ShmSubClampedAtomic(hot->active_readers, 1u);
+        ShmSubClampedAtomic(hot->active_readers, removed);
       }
-      e->owner_id.store(0u, std::memory_order_release);
-      ++reclaimed;
+      ShmConsumerRefreshPrimaryOwnerLocked(e);
+      ShmConsumerRecoverInflight(e);
+      reclaimed += removed;
       continue;
     }
 
@@ -330,8 +477,12 @@ inline uint32_t ShmConsumerTableReclaimMatchingLocked(ShmMpmcHotCommon* hot, std
     }
     e->group_id.store(0u, std::memory_order_relaxed);
     e->owner_id.store(0u, std::memory_order_relaxed);
+    e->inflight_packed.store(0u, std::memory_order_relaxed);
+    for (size_t k = 0u; k < kShmMaxGroupOwners; ++k) {
+      e->member_owners[k].store(0u, std::memory_order_relaxed);
+    }
     e->state_flags.store(kShmConsFree, std::memory_order_release);
-    ++reclaimed;
+    reclaimed += (members > 0u ? members : 1u);
   }
   return reclaimed;
 }
@@ -352,17 +503,21 @@ inline uint32_t ShmConsumerTableReclaimStaleLocked(ShmMpmcHotCommon* hot, std::b
 }
 
 inline uint32_t ShmConsumerTableReclaimOwner(ShmMpmcHotCommon* hot, std::byte* table_base, uint32_t slots,
-                                             size_t stride, uint32_t dead_owner_id, bool dec_active_readers) noexcept {
+                                             size_t stride, uint32_t dead_owner_id, bool dec_active_readers,
+                                             uint32_t caller_owner_id = 0u) noexcept {
   if (hot == nullptr || table_base == nullptr || slots == 0u || dead_owner_id == 0u) return 0u;
-  const uint32_t dead_tag = dead_owner_id & 0x7FFFFFFFu;
-  ShmTableLockGuard lk(hot, 0u, [dead_tag](uint32_t holder) noexcept { return dead_tag != 0u && holder == dead_tag; });
+  const uint32_t dead_lo = dead_owner_id & 0x7FFFFFFFu;
+  ShmTableLockGuard lk(hot, caller_owner_id, [dead_owner_id, dead_lo](uint32_t holder) noexcept {
+    return holder == dead_owner_id || (dead_lo != 0u && holder == dead_lo);
+  });
   if (!lk.acquired()) return 0u;
   return ShmConsumerTableReclaimOwnerLocked(hot, table_base, slots, stride, dead_owner_id, dec_active_readers);
 }
 
 template <typename IsDeadPred>
 inline uint32_t ShmConsumerTableReclaimStale(ShmMpmcHotCommon* hot, std::byte* table_base, uint32_t slots,
-                                             size_t stride, bool dec_active_readers, IsDeadPred&& is_dead) noexcept {
+                                             size_t stride, bool dec_active_readers, IsDeadPred&& is_dead,
+                                             uint32_t caller_owner_id = 0u) noexcept {
   if constexpr (std::is_same_v<std::decay_t<IsDeadPred>, ShmNeverDeadPred>) {
     (void)hot;
     (void)table_base;
@@ -370,6 +525,7 @@ inline uint32_t ShmConsumerTableReclaimStale(ShmMpmcHotCommon* hot, std::byte* t
     (void)stride;
     (void)dec_active_readers;
     (void)is_dead;
+    (void)caller_owner_id;
     return 0u;
   } else {
     if (hot == nullptr || table_base == nullptr || slots == 0u) return 0u;
@@ -377,16 +533,18 @@ inline uint32_t ShmConsumerTableReclaimStale(ShmMpmcHotCommon* hot, std::byte* t
     for (uint32_t i = 0u; i < slots; ++i) {
       const ShmConsumerEntry* e = ShmConsumerEntryAt(table_base, i, stride);
       const uint32_t sf = e->state_flags.load(std::memory_order_acquire);
-      if (ShmConsState(sf) == kShmConsActive) {
-        const uint32_t oid = e->owner_id.load(std::memory_order_acquire);
-        if (oid != 0u && static_cast<bool>(is_dead(oid))) {
-          any_dead = true;
-          break;
-        }
+      if (ShmConsState(sf) == kShmConsActive && ShmConsumerCountMatchingOwners(e, is_dead) > 0u) {
+        any_dead = true;
+        break;
       }
     }
-    if (!any_dead) return 0u;
-    ShmTableLockGuard lk(hot, 0u, is_dead);
+    if (!any_dead) {
+      const uint32_t lock_word = hot->table_lock.load(std::memory_order_acquire);
+      if (!ShmTableLockHolderIsDead(lock_word, is_dead)) {
+        return 0u;
+      }
+    }
+    ShmTableLockGuard lk(hot, caller_owner_id, is_dead);
     if (!lk.acquired()) return 0u;
     return ShmConsumerTableReclaimStaleLocked(hot, table_base, slots, stride, dec_active_readers, is_dead);
   }
@@ -419,9 +577,12 @@ inline bool ShmConsumerTableBind(ShmMpmcHotCommon* hot, std::byte* table_base, u
           break;
         }
       }
-      const uint32_t prev_owner = e->owner_id.load(std::memory_order_relaxed);
-      if (owner_id != 0u && (prev_owner == 0u || static_cast<bool>(is_dead(prev_owner)))) {
-        e->owner_id.store(owner_id, std::memory_order_release);
+      ShmConsumerRecordOwnerLocked(e, owner_id);
+      if (owner_id != 0u) {
+        const uint32_t prev_owner = e->owner_id.load(std::memory_order_relaxed);
+        if (prev_owner == 0u || static_cast<bool>(is_dead(prev_owner))) {
+          e->owner_id.store(owner_id, std::memory_order_release);
+        }
       }
       *out_slot = static_cast<int8_t>(i);
       return true;
@@ -455,7 +616,11 @@ inline bool ShmConsumerTableBind(ShmMpmcHotCommon* hot, std::byte* table_base, u
   e->enter_epoch.store(0u, std::memory_order_relaxed);
   e->owner_id.store(owner_id, std::memory_order_relaxed);
   e->epoch.store(cur_epoch, std::memory_order_relaxed);
-  e->reserved.store(0u, std::memory_order_relaxed);
+  e->inflight_packed.store(0u, std::memory_order_relaxed);
+  e->member_owners[0].store(owner_id, std::memory_order_relaxed);
+  for (size_t k = 1u; k < kShmMaxGroupOwners; ++k) {
+    e->member_owners[k].store(0u, std::memory_order_relaxed);
+  }
   e->state_flags.store(ShmMakeConsStateFlags(is_strict, 1u), std::memory_order_release);
 
   if (is_strict) {
@@ -507,25 +672,18 @@ inline void ShmConsumerTableUnbind(ShmMpmcHotCommon* hot, std::byte* table_base,
     }
     e->group_id.store(0u, std::memory_order_relaxed);
     e->owner_id.store(0u, std::memory_order_relaxed);
+    e->inflight_packed.store(0u, std::memory_order_relaxed);
+    for (size_t k = 0u; k < kShmMaxGroupOwners; ++k) {
+      e->member_owners[k].store(0u, std::memory_order_relaxed);
+    }
     e->state_flags.store(kShmConsFree, std::memory_order_release);
   } else {
     const uint32_t target_oid = (unbinding_owner_id != 0u) ? unbinding_owner_id : owner_id;
-    if (target_oid != 0u && e->owner_id.load(std::memory_order_acquire) == target_oid) {
-      e->owner_id.store(0u, std::memory_order_release);
+    ShmConsumerRemoveOneOwnerLocked(e, target_oid);
+    if (unbinding_owner_id != 0u) {
+      // Unbind triggered by crash reclamation of a dead member -> recover any stuck inflight count.
+      ShmConsumerRecoverInflight(e);
     }
-  }
-}
-
-template <typename IsDeadPred>
-inline void ShmConsumerSyncGroupEpoch(ShmMpmcHotCommon* hot, ShmConsumerEntry* e, uint32_t new_epoch,
-                                      uint32_t reset_seq, uint32_t owner_id, IsDeadPred&& is_dead) noexcept {
-  ShmTableLockGuard lk(hot, owner_id, is_dead);
-  if (!lk.acquired()) return;
-  if (e->epoch.load(std::memory_order_acquire) != new_epoch) {
-    const uint32_t s = reset_seq & kShmSeqMask;
-    e->claim_seq.store(s, std::memory_order_release);
-    e->safe_seq.store(s, std::memory_order_release);
-    e->epoch.store(new_epoch, std::memory_order_release);
   }
 }
 

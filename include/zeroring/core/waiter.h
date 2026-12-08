@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "config.h"
 #include "sync.h"
@@ -17,7 +18,7 @@ class Waiter {
  public:
   explicit Waiter(const CommonOptions& opt) noexcept
       : strategy_(opt.wait_strategy),
-        spin_limit_(opt.wait_strategy == WaitStrategy::kSpinThenPark ? static_cast<uint32_t>(opt.spin_limit) : 0u),
+        spin_limit_(opt.wait_strategy == WaitStrategy::kSpinThenPark ? ClampSpinLimit(opt.spin_limit) : 0u),
         park_duration_(opt.park_duration),
         enable_notify_(opt.enable_notify) {}
 
@@ -30,14 +31,16 @@ class Waiter {
   // `try_fn()` is guaranteed never to be invoked again once it returns a truthy result.
   template <typename ResultT, typename NotifierT, typename TryFn, typename StopFn>
   ResultT wait_until(NotifierT& notifier, std::chrono::steady_clock::time_point deadline, TryFn&& try_fn,
-                     StopFn&& stop_fn, AtomicStats* stats = nullptr) const noexcept {
-    return wait_impl<true, false, ResultT>(notifier, deadline, static_cast<TryFn&&>(try_fn),
-                                           static_cast<StopFn&&>(stop_fn), stats);
+                     StopFn&& stop_fn, AtomicStats* stats = nullptr) const
+      noexcept(ZERORING_HAS_EXCEPTIONS == 0 || (noexcept(try_fn()) && noexcept(stop_fn()))) {
+    return wait_impl<true, false, false, ResultT>(notifier, deadline, static_cast<TryFn&&>(try_fn),
+                                                  static_cast<StopFn&&>(stop_fn), stats);
   }
 
   template <typename ResultT, typename NotifierT, typename TryFn, typename StopFn>
   ResultT wait_for(NotifierT& notifier, std::chrono::nanoseconds timeout, TryFn&& try_fn, StopFn&& stop_fn,
-                   AtomicStats* stats = nullptr) const noexcept {
+                   AtomicStats* stats = nullptr) const
+      noexcept(ZERORING_HAS_EXCEPTIONS == 0 || (noexcept(try_fn()) && noexcept(stop_fn()))) {
     if (timeout <= std::chrono::nanoseconds::zero()) {
       return try_fn();
     }
@@ -69,18 +72,23 @@ class Waiter {
     }
     const auto now = MonotonicNow();
     const auto deadline = SafeAddDeadline(now, timeout);
-    return wait_impl<true, true, ResultT>(notifier, deadline, static_cast<TryFn&&>(try_fn),
-                                          static_cast<StopFn&&>(stop_fn), stats);
+    return wait_impl<true, true, true, ResultT>(notifier, deadline, static_cast<TryFn&&>(try_fn),
+                                                static_cast<StopFn&&>(stop_fn), stats);
   }
 
   template <typename ResultT, typename NotifierT, typename TryFn, typename StopFn>
-  ResultT wait_forever(NotifierT& notifier, TryFn&& try_fn, StopFn&& stop_fn,
-                       AtomicStats* stats = nullptr) const noexcept {
-    return wait_impl<false, false, ResultT>(notifier, std::chrono::steady_clock::time_point{},
-                                            static_cast<TryFn&&>(try_fn), static_cast<StopFn&&>(stop_fn), stats);
+  ResultT wait_forever(NotifierT& notifier, TryFn&& try_fn, StopFn&& stop_fn, AtomicStats* stats = nullptr) const
+      noexcept(ZERORING_HAS_EXCEPTIONS == 0 || (noexcept(try_fn()) && noexcept(stop_fn()))) {
+    return wait_impl<false, false, false, ResultT>(notifier, std::chrono::steady_clock::time_point{},
+                                                   static_cast<TryFn&&>(try_fn), static_cast<StopFn&&>(stop_fn), stats);
   }
 
  private:
+  static constexpr uint32_t ClampSpinLimit(size_t limit) noexcept {
+    constexpr size_t kMaxU32 = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+    return limit > kMaxU32 ? std::numeric_limits<uint32_t>::max() : static_cast<uint32_t>(limit);
+  }
+
   template <bool UseMonotonic>
   static std::chrono::steady_clock::time_point CurrentTime() noexcept {
     if constexpr (UseMonotonic) {
@@ -90,14 +98,18 @@ class Waiter {
     }
   }
 
-  template <bool HasDeadline, bool UseMonotonic, typename ResultT, typename NotifierT, typename TryFn, typename StopFn>
+  template <bool HasDeadline, bool UseMonotonic, bool SkipInitialCheck, typename ResultT, typename NotifierT,
+            typename TryFn, typename StopFn>
   ResultT wait_impl(NotifierT& notifier, std::chrono::steady_clock::time_point deadline, TryFn&& try_fn,
-                    StopFn&& stop_fn, AtomicStats* stats) const noexcept {
-    if (auto res = try_fn()) {
-      return res;
-    }
-    if (stop_fn()) {
-      return ResultT{};
+                    StopFn&& stop_fn, AtomicStats* stats) const
+      noexcept(ZERORING_HAS_EXCEPTIONS == 0 || (noexcept(try_fn()) && noexcept(stop_fn()))) {
+    if constexpr (!SkipInitialCheck) {
+      if (auto res = try_fn()) {
+        return res;
+      }
+      if (stop_fn()) {
+        return ResultT{};
+      }
     }
 
     // Optional bounded spin phase (only when WaitStrategy::kSpinThenPark with spin_limit > 0).

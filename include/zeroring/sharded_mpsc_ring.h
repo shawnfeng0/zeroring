@@ -415,7 +415,8 @@ class ShardedMpscRing {
       return batch;
     }
 
-    ZERORING_NODISCARD bool try_pop(T& out) noexcept {
+    ZERORING_NODISCARD bool try_pop(T& out) noexcept(ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> ||
+                                                     std::is_nothrow_move_assignable_v<T>) {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return false;
       auto& r = *raw_;
       const uint32_t hw = r.high_water_.load(std::memory_order_acquire);
@@ -445,17 +446,20 @@ class ShardedMpscRing {
       return false;
     }
 
-    bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept {
-      if (raw_ == nullptr) return false;
+    bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept(
+        ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
+      if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return false;
       return raw_->waiter_.template wait_for<bool>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_pop(out); },
+          raw_->prod_notifier_, timeout,
+          [&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     void pop(T& out) {
-      if (raw_ == nullptr) return;
+      if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return;
       (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->prod_notifier_, [&]() noexcept { return try_pop(out); },
+          raw_->prod_notifier_,
+          [&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 

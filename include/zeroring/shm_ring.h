@@ -74,10 +74,15 @@ class ZERORING_NODISCARD ShmSpscRing {
     if (requested_capacity > kMaxCapacity) return 0u;
     const size_t min_cap = requested_capacity == 0u ? size_t{1} : requested_capacity;
     const uint32_t cap = core::RoundUpPowOfTwo(static_cast<uint32_t>(min_cap));
-    if (cap > kMaxCapacity) return 0u;
+    if (cap == 0u || cap > kMaxCapacity) return 0u;
     const size_t payload = static_cast<size_t>(cap) * sizeof(T);
     if (payload / sizeof(T) != static_cast<size_t>(cap)) return 0u;
-    return detail::ShmAlignUp(kDataOffset + payload, LineBytes);
+    constexpr size_t kMaxTotal = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+    if (payload > kMaxTotal - kDataOffset) return 0u;
+    const size_t raw_total = kDataOffset + payload;
+    const size_t total = detail::ShmAlignUp(raw_total, LineBytes);
+    if (total < raw_total || total > kMaxTotal) return 0u;
+    return total;
   }
 
   ShmSpscRing() noexcept = default;
@@ -110,15 +115,11 @@ class ZERORING_NODISCARD ShmSpscRing {
       return {};
     }
     const uint32_t cap = core::RoundUpPowOfTwo(static_cast<uint32_t>(requested_capacity));
-    if (cap > kMaxCapacity) {
+    if (cap == 0u || cap > kMaxCapacity) {
       return {};
     }
-    const size_t payload_bytes = static_cast<size_t>(cap) * sizeof(T);
-    if (payload_bytes / sizeof(T) != static_cast<size_t>(cap)) {
-      return {};
-    }
-    const size_t total = detail::ShmAlignUp(kDataOffset + payload_bytes, LineBytes);
-    if (total > bytes || total > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+    const size_t total = RequiredBufferBytes(cap);
+    if (total == 0u || total > bytes) {
       return {};
     }
 
@@ -126,7 +127,7 @@ class ZERORING_NODISCARD ShmSpscRing {
 #ifndef ZERORING_RELACY_MODE
     auto* prev_hdr = reinterpret_cast<detail::ShmHeader*>(base);
     if (prev_hdr->magic == detail::kShmMagic && prev_hdr->version == detail::kShmVersion) {
-      prev_hdr->ready.store(detail::kShmStateInit, std::memory_order_relaxed);
+      prev_hdr->ready.store(detail::kShmStateInit, std::memory_order_release);
     }
 #endif
     std::memset(base, 0, total);
@@ -181,7 +182,9 @@ class ZERORING_NODISCARD ShmSpscRing {
       return {};
     }
     const size_t expected_total = RequiredBufferBytes(hs.capacity);
-    if (expected_total == 0u || hs.total_bytes != static_cast<uint32_t>(expected_total)) {
+    if (expected_total == 0u || expected_total > bytes ||
+        expected_total > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
+        hs.total_bytes != static_cast<uint32_t>(expected_total)) {
       return {};
     }
     return ShmSpscRing(base, hs.capacity, expected_total);
@@ -234,8 +237,8 @@ class ZERORING_NODISCARD ShmSpscRing {
       ProdLine* const pl = prod_line();
       ConsLine* const cl = cons_line();
       pl->closed.store(1u, std::memory_order_release);
-      pl->cons_bell.store(pl->cons_bell.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
-      cl->prod_bell.store(cl->prod_bell.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
+      pl->cons_bell.fetch_add(1u, std::memory_order_release);
+      cl->prod_bell.fetch_add(1u, std::memory_order_release);
     }
   }
 
@@ -619,7 +622,9 @@ class ZERORING_NODISCARD ShmSpscRing {
     // and only calls `wait_fn()` or `wait_fn(prod_wake_bell, expected_bell)` if still unable to reserve.
     template <typename WaitFn>
     ZERORING_NODISCARD bool wait_for_space(size_t need, WaitFn&& wait_fn) noexcept {
-      if (ring_ == nullptr || ring_->base_ == nullptr || need == 0u || need > ring_->capacity_) return false;
+      if (ring_ == nullptr || ring_->base_ == nullptr || reserve_active_ || need == 0u || need > ring_->capacity_) {
+        return false;
+      }
       auto& r = *ring_;
       ProdLine* const pl = r.prod_line();
       ConsLine* const cl = r.cons_line();
@@ -862,7 +867,7 @@ class ZERORING_NODISCARD ShmSpscRing {
     // and only calls `wait_fn()` or `wait_fn(cons_wake_bell, expected_bell)` if still empty!
     template <typename WaitFn>
     ZERORING_NODISCARD bool wait_for_data(WaitFn&& wait_fn) noexcept {
-      if (ring_ == nullptr || ring_->base_ == nullptr) return false;
+      if (ring_ == nullptr || ring_->base_ == nullptr || read_active_) return false;
       auto& r = *ring_;
       ProdLine* const pl = r.prod_line();
       ConsLine* const cl = r.cons_line();
@@ -1126,6 +1131,8 @@ class ZERORING_NODISCARD ShmPubSubRing {
     std::atomic<uint32_t> anchors[kNumAnchors];
     std::atomic<uint32_t> wake_bell;
     std::atomic<uint32_t> wake_waiters;
+    std::atomic<uint32_t> wrap_skip_from;
+    std::atomic<uint32_t> wrap_skip_to;
   };
 
   static constexpr size_t kStateOffset = detail::ShmAlignUp(sizeof(detail::ShmHeader), LineBytes);
@@ -1141,21 +1148,26 @@ class ZERORING_NODISCARD ShmPubSubRing {
   static constexpr uint32_t FrameBytesConst(uint32_t elem_count) noexcept { return Geo::FrameBytesConst(elem_count); }
 
   static constexpr uint32_t NormalizeCapacityBytes(size_t requested_bytes) noexcept {
+    if (requested_bytes > kMaxBufferBytes) return 0u;
     const size_t min_frame = static_cast<size_t>(FrameBytesConst(1u));
     const size_t min_gran = static_cast<size_t>(kGranulesPerWord) * kFrameAlign;
     const size_t min_arena = min_gran > (min_frame * 2u) ? min_gran : (min_frame * 2u);
     const size_t req = requested_bytes > min_arena ? requested_bytes : min_arena;
-    return core::RoundUpPowOfTwo(static_cast<uint32_t>(req));
+    if (req > kMaxBufferBytes) return 0u;
+    const uint32_t cap = core::RoundUpPowOfTwo(static_cast<uint32_t>(req));
+    return (cap == 0u || cap > kMaxBufferBytes) ? 0u : cap;
   }
 
   static constexpr size_t RequiredBufferBytes(size_t requested_capacity_bytes) noexcept {
     const uint32_t cap_bytes = NormalizeCapacityBytes(requested_capacity_bytes);
+    if (cap_bytes == 0u) return 0u;
     const uint32_t cap_units = cap_bytes >> kUnitShift;
     const uint32_t tag_words = cap_units / kGranulesPerWord;
     const size_t arena_storage = detail::ShmPayloadStorageBytes(cap_bytes);
     const size_t tag_off = detail::ShmAlignUp(kDataOffset + arena_storage, LineBytes);
     const size_t tag_bytes = static_cast<size_t>(tag_words) * sizeof(std::atomic<uint32_t>);
-    return detail::ShmAlignUp(tag_off + tag_bytes, LineBytes);
+    const size_t total = detail::ShmAlignUp(tag_off + tag_bytes, LineBytes);
+    return total <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ? total : 0u;
   }
 
   ShmPubSubRing() noexcept = default;
@@ -1211,7 +1223,7 @@ class ZERORING_NODISCARD ShmPubSubRing {
       return {};
     }
     const uint32_t cap_bytes = NormalizeCapacityBytes(requested_capacity_bytes);
-    if (cap_bytes > kMaxBufferBytes) {
+    if (cap_bytes == 0u || cap_bytes > kMaxBufferBytes) {
       return {};
     }
     const uint32_t cap_units = cap_bytes >> kUnitShift;
@@ -1228,7 +1240,7 @@ class ZERORING_NODISCARD ShmPubSubRing {
 #ifndef ZERORING_RELACY_MODE
     auto* prev_hdr = reinterpret_cast<detail::ShmHeader*>(base);
     if (prev_hdr->magic == detail::kShmMagic && prev_hdr->version == detail::kShmVersion) {
-      prev_hdr->ready.store(detail::kShmStateInit, std::memory_order_relaxed);
+      prev_hdr->ready.store(detail::kShmStateInit, std::memory_order_release);
     }
 #endif
     std::memset(base, 0, total);
@@ -1258,6 +1270,8 @@ class ZERORING_NODISCARD ShmPubSubRing {
     }
     st->wake_bell.store(0u, std::memory_order_relaxed);
     st->wake_waiters.store(0u, std::memory_order_relaxed);
+    st->wrap_skip_from.store(0u, std::memory_order_relaxed);
+    st->wrap_skip_to.store(0u, std::memory_order_relaxed);
 
     detail::ShmInitPayloadAtomicWords(base + kDataOffset, cap_bytes);
     auto* tw = reinterpret_cast<std::atomic<uint32_t>*>(base + tag_off);
@@ -1352,8 +1366,8 @@ class ZERORING_NODISCARD ShmPubSubRing {
     Publisher(const Publisher&) = delete;
     Publisher& operator=(const Publisher&) = delete;
 
-    explicit operator bool() const noexcept { return ring_ != nullptr; }
-    bool valid() const noexcept { return ring_ != nullptr; }
+    explicit operator bool() const noexcept { return ring_ != nullptr && ring_->state_ != nullptr; }
+    bool valid() const noexcept { return ring_ != nullptr && ring_->state_ != nullptr; }
 
     void set_doorbell(ShmDoorbell db, ShmDoorbellMode mode = ShmDoorbellMode::kOnWaiter) noexcept {
       doorbell_ = db;
@@ -1361,7 +1375,7 @@ class ZERORING_NODISCARD ShmPubSubRing {
     }
 
     void notify_close() noexcept {
-      if (ring_ == nullptr) return;
+      if (ring_ == nullptr || ring_->state_ == nullptr) return;
       ring_->close();
       detail::ShmSignalDoorbell(doorbell_, doorbell_mode_, ring_->state_->wake_waiters);
     }
@@ -1369,7 +1383,7 @@ class ZERORING_NODISCARD ShmPubSubRing {
     bool publish(const T& value) noexcept { return try_publish_batch(&value, 1u); }
 
     bool try_publish_batch(const T* values, size_t count) noexcept {
-      if (ZERORING_UNLIKELY(ring_ == nullptr || values == nullptr || count == 0u ||
+      if (ZERORING_UNLIKELY(ring_ == nullptr || ring_->state_ == nullptr || values == nullptr || count == 0u ||
                             count > ring_->max_frame_elements_ || ring_->is_closed())) {
         return false;
       }
@@ -1411,6 +1425,8 @@ class ZERORING_NODISCARD ShmPubSubRing {
           r.store_arena_header(off_u << kUnitShift, kSkipBit | (wrap_lap8 << kLapShift) | wrap_bytes);
           r.set_granule_tag_0cas(off_u, wrap_tag);
         } else {
+          r.state_->wrap_skip_from.store(old_u, std::memory_order_relaxed);
+          r.state_->wrap_skip_to.store(frame_u, std::memory_order_release);
           r.clear_granules_0cas(0u, r.capacity_units_);
         }
       } else {
@@ -1463,28 +1479,27 @@ class ZERORING_NODISCARD ShmPubSubRing {
     Subscriber(const Subscriber&) = delete;
     Subscriber& operator=(const Subscriber&) = delete;
 
-    bool valid() const noexcept { return ring_ != nullptr; }
+    bool valid() const noexcept { return ring_ != nullptr && ring_->state_ != nullptr; }
     explicit operator bool() const noexcept { return valid(); }
 
     uint64_t dropped_bytes() const noexcept { return total_dropped_bytes_ + pending_dropped_bytes_; }
 
     bool has_data() const noexcept {
-      if (ZERORING_UNLIKELY(ring_ == nullptr)) return false;
+      if (ZERORING_UNLIKELY(ring_ == nullptr || ring_->state_ == nullptr)) return false;
       const auto& r = *ring_;
       uint64_t cur = cursor_units_;
       for (uint32_t hop = 0u; hop < 2u; ++hop) {
         const uint64_t claim1 = r.load_claim_units_64();
         if (cur >= claim1) return false;
         if ((claim1 - cur) > r.capacity_units_) {
-          return r.state_->anchor_valid_mask.load(std::memory_order_acquire) != 0u;
+          return has_live_anchor_ahead(r, claim1, cur);
         }
         const uint32_t off_u = static_cast<uint32_t>(cur) & r.unit_mask_;
         const uint32_t expected_tag = (((cur >> r.cap_unit_shift_) & 1ULL) == 0ULL) ? 1u : 2u;
         const uint32_t actual_tag = r.load_granule_tag(off_u, std::memory_order_acquire);
         if (actual_tag != expected_tag) {
           const uint64_t claim2 = r.load_claim_units_64();
-          return (claim2 - cur) > r.capacity_units_ &&
-                 r.state_->anchor_valid_mask.load(std::memory_order_acquire) != 0u;
+          return (claim2 - cur) > r.capacity_units_ && has_live_anchor_ahead(r, claim2, cur);
         }
         const uint32_t off_bytes = off_u << kUnitShift;
         const uint32_t hdr = r.load_arena_header(off_bytes);
@@ -1494,7 +1509,7 @@ class ZERORING_NODISCARD ShmPubSubRing {
         const uint32_t skip_bytes = hdr & kPayloadMask;
         if (skip_bytes < kFrameAlign || skip_bytes > (r.capacity_bytes_ - off_bytes) ||
             (skip_bytes & (kFrameAlign - 1u)) != 0u) {
-          return r.state_->anchor_valid_mask.load(std::memory_order_acquire) != 0u;
+          return has_live_anchor_ahead(r, claim1, cur);
         }
         cur += (skip_bytes >> kUnitShift);
       }
@@ -1505,7 +1520,7 @@ class ZERORING_NODISCARD ShmPubSubRing {
     // On read-only mappings, skips writing `wake_waiters` (use `ShmDoorbellMode::kAlways` on publisher).
     template <typename WaitFn>
     ZERORING_NODISCARD bool wait_for_data(WaitFn&& wait_fn) noexcept {
-      if (ZERORING_UNLIKELY(ring_ == nullptr)) return false;
+      if (ZERORING_UNLIKELY(ring_ == nullptr || ring_->state_ == nullptr)) return false;
       auto& r = *ring_;
       return detail::ShmDekkerWait(
           r.state_->wake_bell, r.state_->wake_waiters, [this]() noexcept { return has_data(); },
@@ -1513,7 +1528,7 @@ class ZERORING_NODISCARD ShmPubSubRing {
     }
 
     ReadResult try_read(T* dst, size_t max_count) noexcept {
-      if (ZERORING_UNLIKELY(ring_ == nullptr)) return {};
+      if (ZERORING_UNLIKELY(ring_ == nullptr || ring_->state_ == nullptr)) return {};
       const auto& r = *ring_;
 
       constexpr uint32_t kMaxReadAttempts = 1024u;
@@ -1615,6 +1630,21 @@ class ZERORING_NODISCARD ShmPubSubRing {
     }
 
    private:
+    static bool has_live_anchor_ahead(const ShmPubSubRing& r, uint64_t claim_64, uint64_t cur) noexcept {
+      const uint32_t valid_mask = r.state_->anchor_valid_mask.load(std::memory_order_acquire);
+      if (valid_mask == 0u) return false;
+      for (size_t i = 0; i < kNumAnchors; ++i) {
+        if ((valid_mask & (1u << i)) == 0u) continue;
+        const uint32_t alo = r.state_->anchors[i].load(std::memory_order_acquire);
+        const uint32_t diff = static_cast<uint32_t>(claim_64) - alo;
+        if (diff <= r.capacity_units_) {
+          const uint64_t a64 = claim_64 - diff;
+          if (a64 > cur) return true;
+        }
+      }
+      return false;
+    }
+
     void init_cursor(SubscribeStart start) noexcept {
       if (ring_ == nullptr) return;
       const uint64_t claim = ring_->load_claim_units_64();
@@ -1693,7 +1723,17 @@ class ZERORING_NODISCARD ShmPubSubRing {
         return false;
       }
 
-      pending_dropped_bytes_ += (best - cursor_units_) << kUnitShift;
+      // If the subscriber was caught up at `wrap_skip_from` and a single huge frame wrapped
+      // straight to `wrap_skip_to` without dropping any data frames, do not charge wrap padding
+      // into `dropped_bytes`.
+      const uint32_t ws_to = r.state_->wrap_skip_to.load(std::memory_order_acquire);
+      const uint32_t ws_from = r.state_->wrap_skip_from.load(std::memory_order_relaxed);
+      const bool is_pure_huge_wrap = ((best - cursor_units_) < r.capacity_units_) &&
+                                     (static_cast<uint32_t>(best) == ws_to) &&
+                                     (static_cast<uint32_t>(cursor_units_) == ws_from);
+      if (!is_pure_huge_wrap) {
+        pending_dropped_bytes_ += (best - cursor_units_) << kUnitShift;
+      }
       cursor_units_ = best;
       return true;
     }
@@ -1919,6 +1959,7 @@ class ZERORING_NODISCARD ShmLatestSlot {
     std::atomic<uint32_t> has_value;
     std::atomic<uint32_t> wake_bell;
     std::atomic<uint32_t> wake_waiters;
+    std::atomic<uint32_t> closed;
   };
 
   static constexpr size_t kStateOffset = detail::ShmAlignUp(sizeof(detail::ShmHeader), LineBytes);
@@ -1993,6 +2034,7 @@ class ZERORING_NODISCARD ShmLatestSlot {
     st->has_value.store(0u, std::memory_order_relaxed);
     st->wake_bell.store(0u, std::memory_order_relaxed);
     st->wake_waiters.store(0u, std::memory_order_relaxed);
+    st->closed.store(0u, std::memory_order_relaxed);
     detail::ShmInitPayloadAtomicWords(base + kDataOffset, static_cast<uint32_t>(sizeof(T)));
 
     hdr->ready.store(detail::kShmStateReady, std::memory_order_release);
@@ -2021,6 +2063,16 @@ class ZERORING_NODISCARD ShmLatestSlot {
 #endif
   bool is_read_only() const noexcept { return read_only_; }
   size_t total_bytes() const noexcept { return kTotalBytes; }
+
+  void close(ShmDoorbell doorbell = {}, ShmDoorbellMode mode = ShmDoorbellMode::kAlways) noexcept {
+    if (state_ != nullptr && !read_only_) {
+      state_->closed.store(1u, std::memory_order_release);
+      state_->wake_bell.fetch_add(1u, std::memory_order_release);
+      detail::ShmSignalDoorbell(doorbell, mode, state_->wake_waiters);
+    }
+  }
+
+  bool is_closed() const noexcept { return state_ != nullptr && state_->closed.load(std::memory_order_acquire) != 0u; }
 
   bool has_value() const noexcept {
     return state_ != nullptr && state_->has_value.load(std::memory_order_acquire) != 0u;
@@ -2059,16 +2111,23 @@ class ZERORING_NODISCARD ShmLatestSlot {
   }
 
   // Single-writer 0-CAS wait-free snapshot publish.
+  // Self-heals odd seqlock parity if a previous writer was SIGKILLed mid-write, and skips
+  // `even_seq == 0` on 32-bit wrap so `(seq >> 1)` never collides with sentinel `last_seen_seq == 0`.
   void write(const T& value, ShmDoorbell doorbell = {}, ShmDoorbellMode mode = ShmDoorbellMode::kOnWaiter) noexcept {
     if (ZERORING_UNLIKELY(state_ == nullptr || read_only_)) return;
     const uint32_t cur = state_->seq.load(std::memory_order_relaxed);
-    state_->seq.store(cur + 1u, std::memory_order_relaxed);
+    const uint32_t odd_seq = (cur + 1u) | 1u;
+    state_->seq.store(odd_seq, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
     detail::ShmWritePayloadAtomic(payload_, &value, static_cast<uint32_t>(sizeof(T)));
     if (ZERORING_UNLIKELY(state_->has_value.load(std::memory_order_relaxed) == 0u)) {
       state_->has_value.store(1u, std::memory_order_relaxed);
     }
-    state_->seq.store(cur + 2u, std::memory_order_release);
+    uint32_t even_seq = odd_seq + 1u;
+    if (ZERORING_UNLIKELY(even_seq == 0u)) {
+      even_seq = 2u;
+    }
+    state_->seq.store(even_seq, std::memory_order_release);
     state_->wake_bell.store(state_->wake_bell.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
     detail::ShmSignalDoorbell(doorbell, mode, state_->wake_waiters);
   }
@@ -2083,7 +2142,7 @@ class ZERORING_NODISCARD ShmLatestSlot {
       return ((s & 1u) == 0u) && ((s >> 1u) != last_seen_seq);
     };
     return detail::ShmDekkerWait(
-        state_->wake_bell, state_->wake_waiters, has_newer, []() noexcept { return false; },
+        state_->wake_bell, state_->wake_waiters, has_newer, [this]() noexcept { return is_closed(); },
         static_cast<WaitFn&&>(wait_fn), read_only_);
   }
 
@@ -2094,12 +2153,12 @@ class ZERORING_NODISCARD ShmLatestSlot {
     if ((s1 & 1u) != 0u) return false;
     if (state_->has_value.load(std::memory_order_acquire) == 0u) return false;
 
-    T tmp{};
-    detail::ShmReadPayloadAtomic(&tmp, payload_, static_cast<uint32_t>(sizeof(T)));
+    alignas(T) std::byte raw[sizeof(T)];
+    detail::ShmReadPayloadAtomic(raw, payload_, static_cast<uint32_t>(sizeof(T)));
     std::atomic_thread_fence(std::memory_order_acquire);
     const uint32_t s2 = state_->seq.load(std::memory_order_acquire);
     if (s1 != s2) return false;
-    out = tmp;
+    std::memcpy(static_cast<void*>(&out), raw, sizeof(T));
     if (out_seq != nullptr) {
       *out_seq = s2 >> 1u;
     }

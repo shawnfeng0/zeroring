@@ -578,6 +578,33 @@ class ZeroCopyBroadcast {
       init_cursor(start);
     }
 
+    ~Subscriber() = default;
+    Subscriber(const Subscriber&) = delete;
+    Subscriber& operator=(const Subscriber&) = delete;
+
+    Subscriber(Subscriber&& other) noexcept
+        : holder_(std::move(other.holder_)),
+          topic_(other.topic_),
+          next_seq_(other.next_seq_),
+          dropped_(other.dropped_) {
+      other.topic_ = nullptr;
+      other.next_seq_ = 0u;
+      other.dropped_ = 0u;
+    }
+
+    Subscriber& operator=(Subscriber&& other) noexcept {
+      if (this != &other) {
+        holder_ = std::move(other.holder_);
+        topic_ = other.topic_;
+        next_seq_ = other.next_seq_;
+        dropped_ = other.dropped_;
+        other.topic_ = nullptr;
+        other.next_seq_ = 0u;
+        other.dropped_ = 0u;
+      }
+      return *this;
+    }
+
     bool valid() const noexcept { return topic_ != nullptr; }
     explicit operator bool() const noexcept { return valid(); }
     uint64_t dropped_frames() const noexcept { return dropped_; }
@@ -775,16 +802,23 @@ class ZeroCopyBroadcast {
       detail::SpinBackoffStep(busy_spins);
     }
 
-    // Invalidate `slot.seq` during replacement, fence strictly before overwriting token/retained
-    // chunk so concurrent Seqlock readers cannot observe torn `(new_idx, old_gen)` with old `seq`.
-    slot.seq.store(seq ^ 0x80000000u, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    const ChunkToken tok = sc.token();
-    slot.retained = std::move(sc);
-    slot.tok_idx.store(tok.index, std::memory_order_relaxed);
-    slot.tok_gen.store(tok.generation, std::memory_order_release);
-    slot.seq.store(seq, std::memory_order_release);
-    slot.busy.store(0u, std::memory_order_release);
+    // Guard against multi-writer stale overwrite when >ring_cap_ writers lap the same physical slot.
+    const uint32_t cur_seq = slot.seq.load(std::memory_order_relaxed);
+    if (ZERORING_UNLIKELY(slot.published && (cur_seq == seq || core::IsPosBehind(seq, cur_seq)))) {
+      slot.busy.store(0u, std::memory_order_release);
+    } else {
+      // Invalidate `slot.seq` during replacement, fence strictly before overwriting token/retained
+      // chunk so concurrent Seqlock readers cannot observe torn `(new_idx, old_gen)` with old `seq`.
+      slot.seq.store(seq ^ 0x80000000u, std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_release);
+      const ChunkToken tok = sc.token();
+      slot.retained = std::move(sc);
+      slot.tok_idx.store(tok.index, std::memory_order_relaxed);
+      slot.tok_gen.store(tok.generation, std::memory_order_release);
+      slot.published = true;
+      slot.seq.store(seq, std::memory_order_release);
+      slot.busy.store(0u, std::memory_order_release);
+    }
 
     // Advance contiguous/monotonic `pub_seq_` horizon with yield backoff (RTOS-safe).
     const uint32_t next_pub = seq + 1u;
@@ -797,9 +831,6 @@ class ZeroCopyBroadcast {
     }
     if (ZERORING_UNLIKELY(expected == seq && ((seq ^ next_pub) & 0x80000000u) != 0u)) {
       pub_half_epochs_.fetch_add(1u, std::memory_order_acq_rel);
-    }
-    if (ZERORING_UNLIKELY(seq == ring_cap_ - 1u)) {
-      has_wrapped_.store(true, std::memory_order_release);
     }
     if (ZERORING_LIKELY(enable_notify_)) {
       pub_notifier_.notify_all();
@@ -833,6 +864,7 @@ class ZeroCopyBroadcast {
     std::atomic<uint32_t> tok_idx{ChunkToken::kInvalidIndex};
     std::atomic<uint32_t> tok_gen{0};
     SharedChunk retained{};
+    bool published{false};
   };
 
   static uint64_t LoadToken32Pair(const Slot& slot) noexcept {
@@ -951,7 +983,6 @@ class ZeroCopyBroadcast {
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> claim_seq_{0};
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> pub_seq_{0};
   std::atomic<uint32_t> pub_half_epochs_{0};
-  std::atomic<bool> has_wrapped_{false};
 
   detail::Waiter waiter_;
   ZERORING_CACHELINE_ALIGN LiteNotifier pub_notifier_;

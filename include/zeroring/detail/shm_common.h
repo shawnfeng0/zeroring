@@ -459,6 +459,9 @@ inline bool ShmReadReadyHeaderSnapshot(const std::byte* base, ShmHeaderSnapshot&
   out.aux_count = hdr->aux_count;
   out.total_bytes = hdr->total_bytes;
   out.checksum = hdr->checksum;
+  if (hdr->ready.load(std::memory_order_seq_cst) != kShmStateReady) {
+    return false;
+  }
   return out.checksum == out.expected_checksum();
 }
 

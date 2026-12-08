@@ -192,8 +192,11 @@ class PubSubRing {
                          std::memory_order_release);
           r.set_granule_tag(wrap_off_u, wrap_tag, std::memory_order_release);
         } else {
-          // Huge frame (> capacity/2) wrapped across entire ring: clear all granules.
+          // Huge frame (> capacity/2) wrapped across entire ring: clear all granules and record
+          // the wrap-skip range so subscribers jumping across the padding don't count it as dropped.
           r.clear_granules(0u, r.capacity_units_);
+          r.wrap_skip_from_.store(old_u, std::memory_order_relaxed);
+          r.wrap_skip_to_.store(frame_u, std::memory_order_release);
         }
       } else {
         r.clear_granules(frame_u & r.unit_mask_, fb_units);
@@ -270,8 +273,33 @@ class PubSubRing {
     ~Subscriber() = default;
     Subscriber(const Subscriber&) = delete;
     Subscriber& operator=(const Subscriber&) = delete;
-    Subscriber(Subscriber&&) = default;
-    Subscriber& operator=(Subscriber&&) = default;
+
+    Subscriber(Subscriber&& other) noexcept
+        : ring_(std::move(other.ring_)),
+          raw_(other.raw_),
+          cursor_units_(other.cursor_units_),
+          pending_dropped_bytes_(other.pending_dropped_bytes_),
+          total_dropped_bytes_(other.total_dropped_bytes_) {
+      other.raw_ = nullptr;
+      other.cursor_units_ = 0u;
+      other.pending_dropped_bytes_ = 0u;
+      other.total_dropped_bytes_ = 0u;
+    }
+
+    Subscriber& operator=(Subscriber&& other) noexcept {
+      if (this != &other) {
+        ring_ = std::move(other.ring_);
+        raw_ = other.raw_;
+        cursor_units_ = other.cursor_units_;
+        pending_dropped_bytes_ = other.pending_dropped_bytes_;
+        total_dropped_bytes_ = other.total_dropped_bytes_;
+        other.raw_ = nullptr;
+        other.cursor_units_ = 0u;
+        other.pending_dropped_bytes_ = 0u;
+        other.total_dropped_bytes_ = 0u;
+      }
+      return *this;
+    }
 
     bool valid() const noexcept { return raw_ != nullptr; }
     explicit operator bool() const noexcept { return valid(); }
@@ -283,14 +311,14 @@ class PubSubRing {
         const uint64_t claim1 = r.load_claim_units_64();
         if (cur >= claim1) return false;
         if ((claim1 - cur) > r.capacity_units_) {
-          return r.anchor_valid_mask_.load(std::memory_order_acquire) != 0u;
+          return has_live_anchor_ahead(r, claim1, cur);
         }
         const uint32_t off_u = static_cast<uint32_t>(cur) & r.unit_mask_;
         const uint32_t expected_tag = (((cur >> r.cap_unit_shift_) & 1ULL) == 0ULL) ? 1u : 2u;
         const uint32_t actual_tag = r.load_granule_tag(off_u, std::memory_order_acquire);
         if (actual_tag != expected_tag) {
           const uint64_t claim2 = r.load_claim_units_64();
-          return (claim2 - cur) > r.capacity_units_ && r.anchor_valid_mask_.load(std::memory_order_acquire) != 0u;
+          return (claim2 - cur) > r.capacity_units_ && has_live_anchor_ahead(r, claim2, cur);
         }
         const uint32_t off_bytes = off_u << kUnitShift;
         const uint32_t hdr = r.load_header(off_bytes, std::memory_order_acquire);
@@ -300,7 +328,7 @@ class PubSubRing {
         const uint32_t skip_bytes = hdr & kPayloadMask;
         if (skip_bytes < kFrameAlign || skip_bytes > (r.capacity_bytes_ - off_bytes) ||
             (skip_bytes & (kFrameAlign - 1u)) != 0u) {
-          return r.anchor_valid_mask_.load(std::memory_order_acquire) != 0u;
+          return has_live_anchor_ahead(r, claim1, cur);
         }
         cur += (skip_bytes >> kUnitShift);
       }
@@ -568,6 +596,21 @@ class PubSubRing {
       return found ? best : claim_64;
     }
 
+    static bool has_live_anchor_ahead(const PubSubRing& r, uint64_t claim_64, uint64_t cur) noexcept {
+      const uint32_t valid_mask = r.anchor_valid_mask_.load(std::memory_order_acquire);
+      if (valid_mask == 0u) return false;
+      for (size_t i = 0; i < kNumAnchors; ++i) {
+        if ((valid_mask & (1u << i)) == 0u) continue;
+        const uint32_t alo = r.anchors_[i].load(std::memory_order_acquire);
+        const uint32_t diff = static_cast<uint32_t>(claim_64) - alo;
+        if (diff <= r.capacity_units_) {
+          const uint64_t a64 = claim_64 - diff;
+          if (a64 > cur) return true;
+        }
+      }
+      return false;
+    }
+
     bool resync_cursor(const PubSubRing& r, uint64_t claim_64) noexcept {
       const uint32_t valid_mask = r.anchor_valid_mask_.load(std::memory_order_acquire);
       if (valid_mask == 0u) return false;
@@ -607,7 +650,14 @@ class PubSubRing {
         return false;
       }
 
-      pending_dropped_bytes_ += (best - cursor_units_) << kUnitShift;
+      uint64_t drop_units = best - cursor_units_;
+      const uint32_t skip_to = r.wrap_skip_to_.load(std::memory_order_acquire);
+      const uint32_t skip_from = r.wrap_skip_from_.load(std::memory_order_acquire);
+      if (static_cast<uint32_t>(cursor_units_) == skip_from && static_cast<uint32_t>(best) == skip_to &&
+          drop_units < r.capacity_units_) {
+        drop_units = 0u;
+      }
+      pending_dropped_bytes_ += drop_units << kUnitShift;
       cursor_units_ = best;
       return true;
     }
@@ -860,6 +910,8 @@ class PubSubRing {
 
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> claim_units_{0};
   std::atomic<uint32_t> half_epochs_{0};
+  std::atomic<uint32_t> wrap_skip_from_{0};
+  std::atomic<uint32_t> wrap_skip_to_{0};
 
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> anchor_valid_mask_{0};
   std::atomic<uint32_t> anchors_[kNumAnchors];

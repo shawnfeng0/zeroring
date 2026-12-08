@@ -240,7 +240,8 @@ class SpscCore {
   void publish_release(uint32_t end_index) noexcept { out_.store(end_index, std::memory_order_release); }
 
   // Consumer-only single-item pop.
-  bool try_pop_one(T& out, uint32_t& cached_in, uint32_t& cached_last) noexcept {
+  bool try_pop_one(T& out, uint32_t& cached_in, uint32_t& cached_last) noexcept(
+      ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
     const uint32_t cur = out_.load(std::memory_order_relaxed);
     uint32_t in = cached_in;
     uint32_t last = cached_last;
@@ -281,7 +282,8 @@ class SpscCore {
   }
 
   // Consumer-only bulk pop (memcpy for trivially copyable T; move-assign + destroy for movable non-trivial T).
-  size_t try_pop_bulk(T* dst, size_t max_count, uint32_t& cached_in, uint32_t& cached_last) noexcept {
+  size_t try_pop_bulk(T* dst, size_t max_count, uint32_t& cached_in, uint32_t& cached_last) noexcept(
+      ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
     if constexpr (!std::is_trivially_copyable_v<T> && !std::is_move_assignable_v<T>) {
       (void)dst;
       (void)max_count;
@@ -340,10 +342,32 @@ class SpscCore {
       if constexpr (std::is_trivially_copyable_v<T>) {
         std::memcpy(dst, src_ptr, sizeof(T) * n);
       } else {
-        for (size_t i = 0; i < n; ++i) {
-          dst[i] = std::move(src_ptr[i]);
-          DestroyOne(src_ptr + i);
+        size_t popped = 0u;
+#if ZERORING_HAS_EXCEPTIONS
+        if constexpr (std::is_nothrow_move_assignable_v<T>) {
+          for (; popped < n; ++popped) {
+            dst[popped] = std::move(src_ptr[popped]);
+            DestroyOne(src_ptr + popped);
+          }
+        } else {
+          try {
+            for (; popped < n; ++popped) {
+              dst[popped] = std::move(src_ptr[popped]);
+              DestroyOne(src_ptr + popped);
+            }
+          } catch (...) {
+            if (popped > 0u) {
+              out_.store(base_out + static_cast<uint32_t>(popped), std::memory_order_release);
+            }
+            throw;
+          }
         }
+#else
+        for (; popped < n; ++popped) {
+          dst[popped] = std::move(src_ptr[popped]);
+          DestroyOne(src_ptr + popped);
+        }
+#endif
       }
       out_.store(base_out + static_cast<uint32_t>(n), std::memory_order_release);
       return n;
@@ -351,7 +375,8 @@ class SpscCore {
   }
 
   // Consumer-only 2-pass stream pop across physical wraparound boundary.
-  size_t try_pop_stream(T* dst, size_t max_count, uint32_t& cached_in, uint32_t& cached_last) noexcept {
+  size_t try_pop_stream(T* dst, size_t max_count, uint32_t& cached_in, uint32_t& cached_last) noexcept(
+      ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
     size_t total = 0u;
     for (int pass = 0; pass < 2 && total < max_count; ++pass) {
       const size_t n = try_pop_bulk(dst + total, max_count - total, cached_in, cached_last);

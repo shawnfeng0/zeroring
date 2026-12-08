@@ -207,13 +207,9 @@ class MpscRing {
   // ---------------------------------------------------------------------------
   class Producer {
    public:
-    explicit Producer(const std::shared_ptr<MpscRing>& ring) noexcept
-        : ring_(ring),
-          raw_(ring.get()),
-          cached_read_pos_(ring ? ring->read_pos_.load(std::memory_order_acquire) : 0u) {}
+    explicit Producer(const std::shared_ptr<MpscRing>& ring) noexcept : ring_(ring), raw_(ring.get()) {}
 
-    explicit Producer(MpscRing& ring) noexcept
-        : raw_(&ring), cached_read_pos_(ring.read_pos_.load(std::memory_order_acquire)) {}
+    explicit Producer(MpscRing& ring) noexcept : raw_(&ring) {}
 
     ~Producer() = default;
     Producer(const Producer&) = delete;
@@ -389,14 +385,11 @@ class MpscRing {
    private:
     bool claim_frame(MpscRing& r, uint32_t fb, uint32_t& out_pos) noexcept {
       uint32_t wp = r.write_pos_.load(std::memory_order_relaxed);
-      uint32_t rp = cached_read_pos_;
-      bool rp_fresh = false;
+      uint32_t rp = r.read_pos_.load(std::memory_order_acquire);
       while (true) {
         const uint32_t used = wp - rp;
         if (ZERORING_UNLIKELY(used > r.capacity_bytes_)) {
           rp = r.read_pos_.load(std::memory_order_acquire);
-          cached_read_pos_ = rp;
-          rp_fresh = true;
           wp = r.write_pos_.load(std::memory_order_relaxed);
           continue;
         }
@@ -407,10 +400,9 @@ class MpscRing {
 
         if (ZERORING_LIKELY(fb <= to_end)) {
           if (ZERORING_UNLIKELY(free_bytes < fb)) {
-            if (!rp_fresh) {
-              rp = r.read_pos_.load(std::memory_order_acquire);
-              cached_read_pos_ = rp;
-              rp_fresh = true;
+            const uint32_t fresh_rp = r.read_pos_.load(std::memory_order_acquire);
+            if (fresh_rp != rp) {
+              rp = fresh_rp;
               wp = r.write_pos_.load(std::memory_order_relaxed);
               continue;
             }
@@ -424,7 +416,6 @@ class MpscRing {
             out_pos = wp;
             return true;
           }
-          rp_fresh = false;
           zeroring::CpuRelax();
           continue;
         }
@@ -439,15 +430,13 @@ class MpscRing {
             out_pos = wp + to_end;
             return true;
           }
-          rp_fresh = false;
           zeroring::CpuRelax();
           continue;
         }
 
-        if (!rp_fresh) {
-          rp = r.read_pos_.load(std::memory_order_acquire);
-          cached_read_pos_ = rp;
-          rp_fresh = true;
+        const uint32_t fresh_rp = r.read_pos_.load(std::memory_order_acquire);
+        if (fresh_rp != rp) {
+          rp = fresh_rp;
           wp = r.write_pos_.load(std::memory_order_relaxed);
           continue;
         }
@@ -463,7 +452,6 @@ class MpscRing {
             }
             return false;
           }
-          rp_fresh = false;
           zeroring::CpuRelax();
           continue;
         }
@@ -504,7 +492,6 @@ class MpscRing {
 
     std::shared_ptr<MpscRing> ring_;
     MpscRing* raw_{nullptr};
-    uint32_t cached_read_pos_{0};
   };
 
   // ---------------------------------------------------------------------------
@@ -620,7 +607,8 @@ class MpscRing {
       return batch;
     }
 
-    ZERORING_NODISCARD bool try_pop(T& out) noexcept {
+    ZERORING_NODISCARD bool try_pop(T& out) noexcept(ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> ||
+                                                     std::is_nothrow_move_assignable_v<T>) {
       if (ZERORING_UNLIKELY(raw_ == nullptr || external_batch_active_)) return false;
 
       if (try_consume_pending(out)) {
@@ -667,12 +655,14 @@ class MpscRing {
       return pending_.consume_first_or_stash(batch, out, assign_move_out);
     }
 
-    bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept {
+    bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept(
+        ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
       if (ZERORING_UNLIKELY(external_batch_active_)) return false;
       if (try_consume_pending(out)) return true;
       if (raw_ == nullptr) return false;
       return raw_->waiter_.template wait_for<bool>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_pop(out); },
+          raw_->prod_notifier_, timeout,
+          [&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
@@ -681,7 +671,8 @@ class MpscRing {
       if (try_consume_pending(out)) return;
       if (raw_ == nullptr) return;
       (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->prod_notifier_, [&]() noexcept { return try_pop(out); },
+          raw_->prod_notifier_,
+          [&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
@@ -725,7 +716,9 @@ class MpscRing {
       return false;
     }
 
-    static void assign_move_out(T& out, T& src) noexcept {
+    static void assign_move_out(T& out, T& src) noexcept(ZERORING_HAS_EXCEPTIONS == 0 ||
+                                                         std::is_trivially_copyable_v<T> ||
+                                                         std::is_nothrow_move_assignable_v<T>) {
       if constexpr (std::is_trivially_copyable_v<T>) {
         out = src;
       } else {
@@ -733,7 +726,10 @@ class MpscRing {
       }
     }
 
-    bool try_consume_pending(T& out) noexcept { return pending_.try_consume(out, assign_move_out); }
+    bool try_consume_pending(T& out) noexcept(ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> ||
+                                              std::is_nothrow_move_assignable_v<T>) {
+      return pending_.try_consume(out, assign_move_out);
+    }
 
     bool is_drained_and_closed() const noexcept {
       auto& r = *raw_;

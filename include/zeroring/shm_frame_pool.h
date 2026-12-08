@@ -92,6 +92,7 @@ class ZERORING_NODISCARD ShmFramePool {
   static constexpr uint32_t kEpBound = 1u;
   static constexpr uint32_t kEpDetachedWithViews = 2u;
   static constexpr uint32_t kEpBusy = 3u;
+  static constexpr uint32_t kEpReclaiming = 4u;
 
   // Immutable 64-byte geometry header (read-only after CreateInPlace).
   struct PoolConfigBlock {
@@ -392,6 +393,7 @@ class ZERORING_NODISCARD ShmFramePool {
     auto* base = static_cast<std::byte*>(mem);
 
     uint32_t next_epoch = 1u;
+    uint32_t init_wake_bell = 0u;
     if (bump_epoch_if_existing) {
       auto* prev_hdr = reinterpret_cast<detail::ShmHeader*>(base);
       if (prev_hdr->magic == detail::kShmMagic && prev_hdr->version == detail::kShmVersion &&
@@ -401,8 +403,10 @@ class ZERORING_NODISCARD ShmFramePool {
         auto* prev_hot = reinterpret_cast<PoolHotBlock*>(base + kHotOffset);
         const uint32_t prev_ep = prev_hot->epoch.load(std::memory_order_acquire);
         next_epoch = (prev_ep == 0u || prev_ep == std::numeric_limits<uint32_t>::max()) ? 1u : (prev_ep + 1u);
+        init_wake_bell = prev_hot->wake_bell.load(std::memory_order_acquire) + 1u;
+        prev_hot->epoch.store(0u, std::memory_order_release);
       }
-      prev_hdr->ready.store(detail::kShmStateInit, std::memory_order_relaxed);
+      prev_hdr->ready.store(detail::kShmStateInit, std::memory_order_seq_cst);
     }
 
     std::memset(base, 0, lay.data_offset);
@@ -448,13 +452,14 @@ class ZERORING_NODISCARD ShmFramePool {
     hot->active_writers.store(0u, std::memory_order_relaxed);
     hot->active_readers.store(0u, std::memory_order_relaxed);
     hot->closed.store(0u, std::memory_order_relaxed);
-    hot->wake_bell.store(0u, std::memory_order_relaxed);
+    hot->wake_bell.store(init_wake_bell, std::memory_order_relaxed);
     hot->wake_waiters.store(0u, std::memory_order_relaxed);
 
+    const uint32_t init_gen16 = (((next_epoch - 1u) * 257u) & 0xFFFEu) | 1u;
     for (uint32_t i = 0u; i < lay.slot_count; ++i) {
       auto* d =
           ::new (static_cast<void*>(base + lay.desc_offset + static_cast<size_t>(i) * lay.desc_stride)) SlotDesc();
-      d->lease_state.store(PackLease(1u, kFrameFree, 0u), std::memory_order_relaxed);
+      d->lease_state.store(PackLease(init_gen16, kFrameFree, 0u), std::memory_order_relaxed);
       d->seq.store(0u, std::memory_order_relaxed);
       d->epoch.store(0u, std::memory_order_relaxed);
       d->actual_len.store(0u, std::memory_order_relaxed);
@@ -481,6 +486,9 @@ class ZERORING_NODISCARD ShmFramePool {
     // Publish new epoch and ready state strictly AFTER all tables are initialized.
     hot->epoch.store(next_epoch, std::memory_order_release);
     hdr->ready.store(detail::kShmStateReady, std::memory_order_release);
+    if (init_wake_bell != 0u) {
+      hot->wake_bell.fetch_add(1u, std::memory_order_release);
+    }
     return ShmFramePool(make_view(base, lay), lay.total_bytes);
   }
 
@@ -506,6 +514,10 @@ class ZERORING_NODISCARD ShmFramePool {
 
     // Stack-snapshot immutable config block once to eliminate TOCTOU double-reads.
     const PoolConfigBlock cfg = *reinterpret_cast<const PoolConfigBlock*>(base + kConfigOffset);
+    if (reinterpret_cast<const detail::ShmHeader*>(base)->ready.load(std::memory_order_seq_cst) !=
+        detail::kShmStateReady) {
+      return {};
+    }
     if (cfg.pool_checksum != cfg.expected_checksum() || cfg.meta_size != kMetaSize || cfg.meta_align != kMetaAlign) {
       return {};
     }
@@ -655,13 +667,13 @@ class ZERORING_NODISCARD ShmFramePool {
     for (uint32_t e = 0u; e < view_.held_slots; ++e) {
       HeldEndpoint* ep = view_.held_at(e);
       uint32_t st = ep->state.load(std::memory_order_acquire);
-      if (st != kEpBound && st != kEpDetachedWithViews) {
+      if (st != kEpBound && st != kEpDetachedWithViews && st != kEpBusy) {
         continue;
       }
       if (ep->owner_id.load(std::memory_order_acquire) != dead_owner_id) {
         continue;
       }
-      if (!ep->state.compare_exchange_strong(st, kEpBusy, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      if (!ep->state.compare_exchange_strong(st, kEpReclaiming, std::memory_order_acq_rel, std::memory_order_acquire)) {
         continue;
       }
       if (ep->owner_id.load(std::memory_order_relaxed) != dead_owner_id) {
@@ -721,7 +733,7 @@ class ZERORING_NODISCARD ShmFramePool {
     for (uint32_t e = 0u; e < view_.held_slots; ++e) {
       const HeldEndpoint* ep = view_.held_at(e);
       const uint32_t st = ep->state.load(std::memory_order_acquire);
-      if (st != kEpBound && st != kEpDetachedWithViews) continue;
+      if (st != kEpBound && st != kEpDetachedWithViews && st != kEpBusy) continue;
       const uint32_t owner = ep->owner_id.load(std::memory_order_acquire);
       if (owner != 0u && static_cast<bool>(is_dead_owner(owner))) {
         total += reclaim_owner(owner);
@@ -813,8 +825,8 @@ class ZERORING_NODISCARD ShmFramePool {
       }
 
       SlotDesc* desc = view_.desc_at(slot_idx_);
-      // Transition Writing -> exclusive Reclaiming BEFORE incrementing `write_seq` or touching
-      // metadata, so an externally reclaimed slot can NEVER leave a permanent hole in `SeqEntry`
+      // Transition Writing -> exclusive Reclaiming BEFORE touching metadata or incrementing
+      // `write_seq`, so an externally reclaimed slot can NEVER leave a permanent hole in `SeqEntry`
       // or clobber a recycled owner's metadata.
       uint32_t cur_ls = PackLease(gen16_, kFrameWriting, 0u);
       if (ZERORING_UNLIKELY(!desc->lease_state.compare_exchange_strong(
@@ -823,8 +835,7 @@ class ZERORING_NODISCARD ShmFramePool {
         return false;
       }
 
-      const uint32_t seq = hot->write_seq.fetch_add(1u, std::memory_order_acq_rel) & kSeqMask;
-      desc->seq.store(seq, std::memory_order_relaxed);
+      // Prepare slot metadata BEFORE claiming `write_seq` to minimize the commit window.
       desc->epoch.store(epoch_, std::memory_order_relaxed);
       desc->actual_len.store(actual_len, std::memory_order_relaxed);
       if constexpr (kHasMeta) {
@@ -833,6 +844,9 @@ class ZERORING_NODISCARD ShmFramePool {
         (void)meta;
       }
       desc->writer_owner.store(0u, std::memory_order_relaxed);
+
+      const uint32_t seq = hot->write_seq.fetch_add(1u, std::memory_order_acq_rel) & kSeqMask;
+      desc->seq.store(seq, std::memory_order_relaxed);
 
       // Publish slot from exclusive Reclaiming -> Published with release semantics.
       desc->lease_state.store(PackLease(gen16_, kFramePublished, 0u), std::memory_order_release);
@@ -1165,7 +1179,8 @@ class ZERORING_NODISCARD ShmFramePool {
             continue;
           }
           const uint32_t s = desc->seq.load(std::memory_order_acquire) & kSeqMask;
-          const uint32_t lag = SeqDiff30(cur_write, s);
+          const uint32_t raw_lag = SeqDiff30(cur_write, s);
+          const uint32_t lag = (raw_lag < kSeqHalf) ? raw_lag : 0u;
           if (best_any < 0 || lag > best_any_lag) {
             best_any = static_cast<int32_t>(i);
             best_any_lag = lag;
@@ -1324,8 +1339,9 @@ class ZERORING_NODISCARD ShmFramePool {
       if (!valid()) return false;
       const PoolHotBlock* hot = view_.hot();
       const uint32_t latest = hot->latest_seq.load(std::memory_order_acquire);
-      if (hot->epoch.load(std::memory_order_acquire) != epoch_) {
-        return latest != kInvalidSeq && start_ != SubscribeStart::kTail;
+      const uint32_t cur_ep = hot->epoch.load(std::memory_order_acquire);
+      if (cur_ep != epoch_) {
+        return cur_ep != 0u && latest != kInvalidSeq;
       }
       if (latest == kInvalidSeq) return false;
       const uint32_t after_latest = (latest + 1u) & kSeqMask;
@@ -1363,7 +1379,7 @@ class ZERORING_NODISCARD ShmFramePool {
         const PoolView saved_view = view_;
         ep_slot_ = -1;
         registered_ = false;
-        if (!bind_internal(saved_view)) {
+        if (!bind_internal(saved_view, /*is_epoch_rebind=*/true)) {
           view_ = saved_view;  // Preserve view_ so subsequent try_take() can retry rebind.
           set_status(TakeStatus::kBusy);
           return {};
@@ -1388,34 +1404,41 @@ class ZERORING_NODISCARD ShmFramePool {
         return {};
       }
 
+      enum class PinResult : uint8_t { kPinned, kNotReady, kRecycled, kHardErr };
       auto try_pin_seq = [&](uint32_t target_seq, uint32_t& out_slot, uint32_t& out_gen16, uint32_t& out_len,
-                             uint32_t& out_epoch, TakeStatus& hard_err) noexcept -> bool {
+                             uint32_t& out_epoch, TakeStatus& hard_err) noexcept -> PinResult {
         hard_err = TakeStatus::kOk;
         const SeqEntry* seq_entry = view_.seq_at(target_seq & view_.seq_ring_mask);
         const uint32_t expected_tag = MakeSeqTag(target_seq);
-        if (seq_entry->seq_tag.load(std::memory_order_acquire) != expected_tag) {
-          return false;
+        const uint32_t tag1 = seq_entry->seq_tag.load(std::memory_order_acquire);
+        if (tag1 != expected_tag) {
+          if (tag1 != 0u && SeqAfter30((tag1 >> 1u) & kSeqMask, target_seq)) {
+            return PinResult::kRecycled;
+          }
+          return PinResult::kNotReady;
         }
         const uint32_t packed = seq_entry->slot_packed.load(std::memory_order_acquire);
-        if (seq_entry->seq_tag.load(std::memory_order_acquire) != expected_tag) {
-          return false;
+        const uint32_t tag2 = seq_entry->seq_tag.load(std::memory_order_acquire);
+        if (tag2 != expected_tag) {
+          return PinResult::kRecycled;
         }
         const uint32_t gen16 = (packed >> 16u) & 0xFFFFu;
         const uint32_t slot_idx = packed & 0xFFFFu;
         if (ZERORING_UNLIKELY(slot_idx >= view_.slot_count || gen16 == 0u)) {
           hard_err = TakeStatus::kCorrupted;
-          return false;
+          return PinResult::kHardErr;
         }
 
         SlotDesc* desc = view_.desc_at(slot_idx);
         uint32_t ls = desc->lease_state.load(std::memory_order_acquire);
         for (;;) {
           if (LeaseGen(ls) != gen16 || LeaseState(ls) != kFramePublished) {
-            return false;
+            // Writer published `kFramePublished` before `seq_tag`, so mismatch proves recycling.
+            return PinResult::kRecycled;
           }
           if (ZERORING_UNLIKELY(LeaseReaders(ls) == kReadersMask)) {
             hard_err = TakeStatus::kBusy;
-            return false;
+            return PinResult::kHardErr;
           }
           if (desc->lease_state.compare_exchange_weak(ls, ls + 1u, std::memory_order_acq_rel,
                                                       std::memory_order_acquire)) {
@@ -1428,19 +1451,19 @@ class ZERORING_NODISCARD ShmFramePool {
         const uint32_t desc_ep = desc->epoch.load(std::memory_order_relaxed);
         if (ZERORING_UNLIKELY(desc_seq != target_seq)) {
           DecrementReaderForGen(desc, gen16);
-          return false;
+          return PinResult::kRecycled;
         }
         if (ZERORING_UNLIKELY(actual_len > view_.frame_bytes)) {
           DecrementReaderForGen(desc, gen16);
           hard_err = TakeStatus::kCorrupted;
-          return false;
+          return PinResult::kHardErr;
         }
 
         out_slot = slot_idx;
         out_gen16 = gen16;
         out_len = actual_len;
         out_epoch = desc_ep;
-        return true;
+        return PinResult::kPinned;
       };
 
       auto build_view = [&](uint32_t target_seq, uint32_t slot_idx, uint32_t gen16, uint32_t actual_len,
@@ -1471,8 +1494,9 @@ class ZERORING_NODISCARD ShmFramePool {
           }
           uint32_t slot_idx = 0u, gen16 = 0u, actual_len = 0u, desc_ep = 0u;
           TakeStatus hard_err = TakeStatus::kOk;
-          if (!try_pin_seq(latest, slot_idx, gen16, actual_len, desc_ep, hard_err)) {
-            if (hard_err != TakeStatus::kOk) {
+          const PinResult pr = try_pin_seq(latest, slot_idx, gen16, actual_len, desc_ep, hard_err);
+          if (pr != PinResult::kPinned) {
+            if (pr == PinResult::kHardErr) {
               set_status(hard_err);
               return {};
             }
@@ -1492,6 +1516,8 @@ class ZERORING_NODISCARD ShmFramePool {
 
       // ConsumePolicy::kSequential
       const uint32_t max_iters = view_.seq_ring_size * 4u + 64u;
+      uint32_t not_ready_retries = 0u;
+      uint32_t spins = 0u;
       for (uint32_t iter = 0u; iter < max_iters; ++iter) {
         const uint32_t cur_write = hot->write_seq.load(std::memory_order_acquire) & kSeqMask;
         const uint32_t avail = SeqDiff30(cur_write, next_seq_);
@@ -1504,31 +1530,38 @@ class ZERORING_NODISCARD ShmFramePool {
           const uint32_t oldest = (cur_write - view_.seq_ring_size) & kSeqMask;
           dropped_frames_ += SeqDiff30(oldest, next_seq_);
           next_seq_ = oldest;
+          not_ready_retries = 0u;
         }
 
         const uint32_t desired = next_seq_;
         uint32_t slot_idx = 0u, gen16 = 0u, actual_len = 0u, desc_ep = 0u;
         TakeStatus hard_err = TakeStatus::kOk;
-        if (try_pin_seq(desired, slot_idx, gen16, actual_len, desc_ep, hard_err)) {
+        const PinResult pr = try_pin_seq(desired, slot_idx, gen16, actual_len, desc_ep, hard_err);
+        if (pr == PinResult::kPinned) {
           next_seq_ = (desired + 1u) & kSeqMask;
           return build_view(desired, slot_idx, gen16, actual_len, desc_ep);
         }
-        if (hard_err != TakeStatus::kOk) {
+        if (pr == PinResult::kHardErr) {
           set_status(hard_err);
           return {};
         }
-
-        const SeqEntry* seq_entry = view_.seq_at(desired & view_.seq_ring_mask);
-        if (seq_entry->seq_tag.load(std::memory_order_acquire) == MakeSeqTag(desired)) {
-          // Entry was committed, so `try_pin_seq` failed only because slot was already recycled.
+        if (pr == PinResult::kRecycled) {
           ++dropped_frames_;
           next_seq_ = (desired + 1u) & kSeqMask;
+          not_ready_retries = 0u;
           continue;
         }
 
+        // PinResult::kNotReady: writer incremented `write_seq` and is finishing `seq_tag` store.
         const uint32_t fresh_write = hot->write_seq.load(std::memory_order_acquire) & kSeqMask;
         if (SeqDiff30(fresh_write, desired) > view_.seq_ring_size) {
+          not_ready_retries = 0u;
           continue;  // Wrapped; outer loop will jump cleanly.
+        }
+        if (not_ready_retries < 8u) {
+          ++not_ready_retries;
+          detail::SpinBackoffStep(spins);
+          continue;
         }
         set_status(TakeStatus::kEmpty);
         return {};
@@ -1538,21 +1571,40 @@ class ZERORING_NODISCARD ShmFramePool {
     }
 
    private:
-    bool bind_internal(const PoolView& view) noexcept {
+    bool bind_internal(const PoolView& view, bool is_epoch_rebind = false) noexcept {
       view_ = view;
       PoolHotBlock* hot = view_.hot();
       epoch_ = hot->epoch.load(std::memory_order_acquire);
 
       const uint32_t cur_write = hot->write_seq.load(std::memory_order_acquire) & kSeqMask;
       const uint32_t latest = hot->latest_seq.load(std::memory_order_acquire);
+      const SubscribeStart eff_start =
+          (is_epoch_rebind && start_ == SubscribeStart::kTail) ? SubscribeStart::kOldestAvailable : start_;
 
-      if (start_ == SubscribeStart::kLatestSample && latest != kInvalidSeq) {
+      if (eff_start == SubscribeStart::kLatestSample && latest != kInvalidSeq) {
         next_seq_ = latest;
-      } else if (start_ == SubscribeStart::kOldestAvailable && latest != kInvalidSeq) {
+      } else if (eff_start == SubscribeStart::kOldestAvailable && latest != kInvalidSeq) {
         next_seq_ = cur_write;
         for (uint32_t back = view_.seq_ring_size; back > 0u; --back) {
           const uint32_t s = (cur_write - back) & kSeqMask;
-          if (view_.seq_at(s & view_.seq_ring_mask)->seq_tag.load(std::memory_order_acquire) == MakeSeqTag(s)) {
+          const SeqEntry* se = view_.seq_at(s & view_.seq_ring_mask);
+          const uint32_t expected_tag = MakeSeqTag(s);
+          if (se->seq_tag.load(std::memory_order_acquire) != expected_tag) {
+            continue;
+          }
+          const uint32_t packed = se->slot_packed.load(std::memory_order_acquire);
+          if (se->seq_tag.load(std::memory_order_acquire) != expected_tag) {
+            continue;
+          }
+          const uint32_t gen16 = (packed >> 16u) & 0xFFFFu;
+          const uint32_t slot_idx = packed & 0xFFFFu;
+          if (slot_idx >= view_.slot_count || gen16 == 0u) {
+            continue;
+          }
+          const SlotDesc* desc = view_.desc_at(slot_idx);
+          const uint32_t ls = desc->lease_state.load(std::memory_order_acquire);
+          if (LeaseGen(ls) == gen16 && LeaseState(ls) == kFramePublished &&
+              (desc->seq.load(std::memory_order_acquire) & kSeqMask) == s) {
             next_seq_ = s;
             break;
           }

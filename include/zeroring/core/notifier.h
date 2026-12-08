@@ -228,7 +228,7 @@ class Eventcount {
   template <typename Predicate>
   bool wait_until(std::chrono::steady_clock::time_point deadline, Predicate pred) {
     if (pred()) return true;
-    const auto now = MonotonicNow();
+    const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) return false;
     return wait_for(deadline - now, pred);
   }
@@ -600,14 +600,18 @@ class Eventcount {
       if (pred()) return;
 
       ZERORING_TEST_SYNC_POINT(SyncPointId::kEventcountBeforeWaiterInc);
+      struct WaiterScope {
+        std::atomic<uint32_t>& w;
+        ~WaiterScope() noexcept { w.fetch_sub(kUntimedOne, std::memory_order_relaxed); }
+      };
       waiters_.fetch_add(kUntimedOne, std::memory_order_relaxed);
+      WaiterScope scope{waiters_};
       std::atomic_thread_fence(std::memory_order_seq_cst);
       const bool satisfied = pred();
       if (!satisfied && epoch_.load(std::memory_order_seq_cst) == e) {
         ZERORING_TEST_SYNC_POINT(SyncPointId::kEventcountBeforeKernelPark);
         epoch_.wait(e, std::memory_order_acquire);
       }
-      waiters_.fetch_sub(kUntimedOne, std::memory_order_relaxed);
       if (satisfied) return;
     }
 #else
@@ -616,7 +620,12 @@ class Eventcount {
       if (pred()) return;
 
       ZERORING_TEST_SYNC_POINT(SyncPointId::kEventcountBeforeWaiterInc);
+      struct WaiterScope {
+        std::atomic<uint32_t>& w;
+        ~WaiterScope() noexcept { w.fetch_sub(kTimedOne, std::memory_order_relaxed); }
+      };
       waiters_.fetch_add(kTimedOne, std::memory_order_relaxed);
+      WaiterScope scope{waiters_};
       std::atomic_thread_fence(std::memory_order_seq_cst);
       const bool satisfied = pred();
       if (!satisfied && epoch_.load(std::memory_order_seq_cst) == e) {
@@ -624,7 +633,6 @@ class Eventcount {
         UniqueLock<DefaultMutex> lock(mutex_);
         cv_.wait(lock, [&] { return epoch_.load(std::memory_order_acquire) != e; });
       }
-      waiters_.fetch_sub(kTimedOne, std::memory_order_relaxed);
       if (satisfied) return;
     }
 #endif
@@ -647,17 +655,24 @@ class Eventcount {
       const struct timespec dl = PosixCondVar::MakeDeadlineTimespec(cv_.clock_id(), remaining_ns, clamped, &slice_ns);
       while (true) {
         ZERORING_TEST_SYNC_POINT(SyncPointId::kEventcountBeforeWaiterInc);
-        waiters_.fetch_add(kTimedOne, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        const bool satisfied = pred();
+        struct WaiterScope {
+          std::atomic<uint32_t>& w;
+          ~WaiterScope() noexcept { w.fetch_sub(kTimedOne, std::memory_order_relaxed); }
+        };
+        bool satisfied = false;
         bool not_timed_out = true;
-        if (!satisfied && epoch_.load(std::memory_order_seq_cst) == e) {
-          ZERORING_TEST_SYNC_POINT(SyncPointId::kEventcountBeforeKernelPark);
-          UniqueLock<DefaultMutex> lock(mutex_);
-          not_timed_out =
-              cv_.wait_until_timespec(lock, dl, [&] { return epoch_.load(std::memory_order_acquire) != e; });
+        {
+          waiters_.fetch_add(kTimedOne, std::memory_order_relaxed);
+          WaiterScope scope{waiters_};
+          std::atomic_thread_fence(std::memory_order_seq_cst);
+          satisfied = pred();
+          if (!satisfied && epoch_.load(std::memory_order_seq_cst) == e) {
+            ZERORING_TEST_SYNC_POINT(SyncPointId::kEventcountBeforeKernelPark);
+            UniqueLock<DefaultMutex> lock(mutex_);
+            not_timed_out =
+                cv_.wait_until_timespec(lock, dl, [&] { return epoch_.load(std::memory_order_acquire) != e; });
+          }
         }
-        waiters_.fetch_sub(kTimedOne, std::memory_order_relaxed);
 
         if (satisfied) return true;
         if (!not_timed_out) {
@@ -692,16 +707,23 @@ class Eventcount {
       if (std::chrono::steady_clock::now() >= deadline) return false;
 
       ZERORING_TEST_SYNC_POINT(SyncPointId::kEventcountBeforeWaiterInc);
-      waiters_.fetch_add(kTimedOne, std::memory_order_relaxed);
-      std::atomic_thread_fence(std::memory_order_seq_cst);
-      const bool satisfied = pred();
+      struct WaiterScope {
+        std::atomic<uint32_t>& w;
+        ~WaiterScope() noexcept { w.fetch_sub(kTimedOne, std::memory_order_relaxed); }
+      };
+      bool satisfied = false;
       bool not_timed_out = true;
-      if (!satisfied && epoch_.load(std::memory_order_seq_cst) == e) {
-        ZERORING_TEST_SYNC_POINT(SyncPointId::kEventcountBeforeKernelPark);
-        UniqueLock<DefaultMutex> lock(mutex_);
-        not_timed_out = cv_.wait_until(lock, deadline, [&] { return epoch_.load(std::memory_order_acquire) != e; });
+      {
+        waiters_.fetch_add(kTimedOne, std::memory_order_relaxed);
+        WaiterScope scope{waiters_};
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        satisfied = pred();
+        if (!satisfied && epoch_.load(std::memory_order_seq_cst) == e) {
+          ZERORING_TEST_SYNC_POINT(SyncPointId::kEventcountBeforeKernelPark);
+          UniqueLock<DefaultMutex> lock(mutex_);
+          not_timed_out = cv_.wait_until(lock, deadline, [&] { return epoch_.load(std::memory_order_acquire) != e; });
+        }
       }
-      waiters_.fetch_sub(kTimedOne, std::memory_order_relaxed);
 
       if (satisfied) return true;
       if (!not_timed_out) return pred();

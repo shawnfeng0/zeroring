@@ -184,6 +184,9 @@ class MpmcRing {
       std::atomic_thread_fence(std::memory_order_seq_cst);
       p->owner.fetch_and(~PinSlot::kBitBatch, std::memory_order_acq_rel);
       r->try_advance_release(/*from_reader=*/true);
+      if (ZERORING_UNLIKELY(!r->allow_dynamic_chunks_ && r->enable_notify_)) {
+        r->prod_notifier_.notify_all();
+      }
       if (ZERORING_UNLIKELY(r->stats_enabled_)) {
         r->stats_.on_release();
       }
@@ -544,7 +547,12 @@ class MpmcRing {
       return batch;
     }
 
-    ZERORING_NODISCARD bool try_pop(T& out) noexcept {
+    static constexpr bool kNothrowPop =
+        (ZERORING_HAS_EXCEPTIONS == 0) || std::is_trivially_copyable_v<T> ||
+        (std::is_copy_assignable_v<T> ? (std::is_nothrow_copy_assignable_v<T> && std::is_nothrow_move_assignable_v<T>)
+                                      : std::is_nothrow_move_assignable_v<T>);
+
+    ZERORING_NODISCARD bool try_pop(T& out) noexcept(kNothrowPop) {
       if (try_consume_pending(out)) {
         return true;
       }
@@ -553,15 +561,17 @@ class MpmcRing {
       // Guard non-trivial Group 0 move-stealing against concurrent first extra-group attach.
       if constexpr (!std::is_trivially_copyable_v<T>) {
         if (group_ == &raw_->groups_.default_group() && !raw_->groups_.extra_groups_ever_used()) {
+          struct G0MoveGuard {
+            GroupTable* groups;
+            ~G0MoveGuard() noexcept { groups->end_g0_move(); }
+          };
           raw_->groups_.begin_g0_move();
+          G0MoveGuard guard{&raw_->groups_};
           std::atomic_thread_fence(std::memory_order_seq_cst);
           ZERORING_TEST_SYNC_POINT(detail::SyncPointId::kMpmcGroup0MoveInflight);
           if (ZERORING_LIKELY(!raw_->groups_.extra_groups_ever_used())) {
-            const bool ok = try_pop_impl(out, /*allow_move=*/true);
-            raw_->groups_.end_g0_move();
-            return ok;
+            return try_pop_impl(out, /*allow_move=*/true);
           }
-          raw_->groups_.end_g0_move();
         }
         if constexpr (!std::is_copy_assignable_v<T>) {
           // Move-only T cannot be safely moved out once multiple groups coexist; use try_read()/read().
@@ -571,23 +581,31 @@ class MpmcRing {
       return try_pop_impl(out, /*allow_move=*/false);
     }
 
-    bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept {
+    bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept(kNothrowPop) {
       if (try_consume_pending(out)) return true;
-      if (raw_ == nullptr || group_ == nullptr) return false;
+      if (raw_ == nullptr || group_ == nullptr || move_only_blocked()) return false;
       return raw_->waiter_.template wait_for<bool>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_pop(out); },
-          [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
+          raw_->prod_notifier_, timeout, [&]() noexcept(kNothrowPop) { return try_pop(out); },
+          [&]() noexcept { return is_drained_and_closed() || move_only_blocked(); }, &raw_->stats_);
     }
 
     void pop(T& out) {
       if (try_consume_pending(out)) return;
-      if (raw_ == nullptr || group_ == nullptr) return;
+      if (raw_ == nullptr || group_ == nullptr || move_only_blocked()) return;
       (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->prod_notifier_, [&]() noexcept { return try_pop(out); },
-          [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
+          raw_->prod_notifier_, [&]() noexcept(kNothrowPop) { return try_pop(out); },
+          [&]() noexcept { return is_drained_and_closed() || move_only_blocked(); }, &raw_->stats_);
     }
 
    private:
+    bool move_only_blocked() const noexcept {
+      if constexpr (!std::is_trivially_copyable_v<T> && !std::is_copy_assignable_v<T>) {
+        return group_ != &raw_->groups_.default_group() || raw_->groups_.extra_groups_ever_used();
+      } else {
+        return false;
+      }
+    }
+
     void init_attach(const ConsumerOptions& opts) noexcept {
       if (raw_ == nullptr || (opts.group_id & GroupTable::kExclusiveSubBit) != 0u) return;
       group_id_ = opts.group_id & GroupTable::kGroupIdMask;
@@ -681,6 +699,8 @@ class MpmcRing {
         uint32_t last_data_end = pinned_cp;
         uint32_t last_data_off = 0u;
         uint32_t last_data_count = 0u;
+        uint32_t data_bytes_sum = 0u;
+        uint32_t last_data_fb = 0u;
         bool stale = false;
 
         while ((take_latest || committed_frames < max_committed_frames) && (scan - pinned_cp) < avail_bytes) {
@@ -715,6 +735,8 @@ class MpmcRing {
             last_data_end = scan + fb;
             last_data_off = off;
             last_data_count = count;
+            data_bytes_sum += fb;
+            last_data_fb = fb;
             total_items += count;
             scan += fb;
             ++committed_frames;
@@ -758,12 +780,12 @@ class MpmcRing {
           if (ZERORING_UNLIKELY(take_latest)) {
             if (committed_frames > 1u) {
               g.dropped_frames.fetch_add(committed_frames - 1u, std::memory_order_relaxed);
+              g.dropped_bytes.fetch_add(data_bytes_sum - last_data_fb, std::memory_order_relaxed);
             }
             // Only the delivered latest frame is marked consumed; skipped frames remain protected
             // under `RetentionPolicy::kAtLeastOneConsumed` until a sequential reader consumes them.
             r.mark_frame_consumed(last_data_off, last_data_count);
             if (last_data_pos != pinned_cp) {
-              g.dropped_bytes.fetch_add(last_data_pos - pinned_cp, std::memory_order_relaxed);
               slot->pin.store(last_data_pos | 1u, std::memory_order_release);
               std::atomic_thread_fence(std::memory_order_seq_cst);
               r.try_advance_release(/*from_reader=*/true);
@@ -827,7 +849,7 @@ class MpmcRing {
       return Batch(raw_, slot, span.start_pos, span.end_pos, span.total_items);
     }
 
-    bool try_pop_impl(T& out, bool allow_move) noexcept {
+    bool try_pop_impl(T& out, bool allow_move) noexcept(kNothrowPop) {
       // Direct single-frame fast path using `primary_pin_` without `kBitBatch` RMWs when count == 1.
       if (ZERORING_LIKELY(primary_pin_ != nullptr &&
                           (primary_pin_->owner.load(std::memory_order_acquire) & PinSlot::kBitBatch) == 0u)) {
@@ -840,10 +862,10 @@ class MpmcRing {
       }
       pending_allow_move_ = allow_move;
       return pending_.consume_first_or_stash(
-          batch, out, [allow_move](T& dst, T& src) noexcept { assign_item_out(dst, src, allow_move); });
+          batch, out, [allow_move](T& dst, T& src) noexcept(kNothrowPop) { assign_item_out(dst, src, allow_move); });
     }
 
-    bool try_pop_direct(T& out, bool allow_move) noexcept {
+    bool try_pop_direct(T& out, bool allow_move) noexcept(kNothrowPop) {
       auto& r = *raw_;
       PinSlot* const slot = primary_pin_;
 
@@ -853,7 +875,25 @@ class MpmcRing {
       }
 
       T* ptr = r.payload_at(span.first_data_off);
-      assign_item_out(out, ptr[0], allow_move);
+      if constexpr (kNothrowPop) {
+        assign_item_out(out, ptr[0], allow_move);
+      } else {
+        struct DirectPinGuard {
+          MpmcRing* ring;
+          PinSlot* pin_slot;
+          bool active;
+          ~DirectPinGuard() noexcept {
+            if (ZERORING_UNLIKELY(active)) {
+              pin_slot->pin.store(0u, std::memory_order_release);
+              std::atomic_thread_fence(std::memory_order_seq_cst);
+              ring->try_advance_release(/*from_reader=*/true);
+            }
+          }
+        };
+        DirectPinGuard guard{&r, slot, true};
+        assign_item_out(out, ptr[0], allow_move);
+        guard.active = false;
+      }
 
       if (ZERORING_LIKELY(span.first_data_count == 1u)) {
         slot->pin.store(0u, std::memory_order_release);
@@ -878,7 +918,7 @@ class MpmcRing {
       return true;
     }
 
-    static void assign_item_out(T& out, T& src, bool allow_move) noexcept {
+    static void assign_item_out(T& out, T& src, bool allow_move) noexcept(kNothrowPop) {
       if constexpr (std::is_trivially_copyable_v<T>) {
         (void)allow_move;
         out = src;
@@ -894,10 +934,10 @@ class MpmcRing {
       }
     }
 
-    bool try_consume_pending(T& out) noexcept {
+    bool try_consume_pending(T& out) noexcept(kNothrowPop) {
       const bool allow_move = pending_allow_move_;
-      return pending_.try_consume(out,
-                                  [allow_move](T& dst, T& src) noexcept { assign_item_out(dst, src, allow_move); });
+      return pending_.try_consume(
+          out, [allow_move](T& dst, T& src) noexcept(kNothrowPop) { assign_item_out(dst, src, allow_move); });
     }
 
     bool is_drained_and_closed() const noexcept {
@@ -1027,9 +1067,12 @@ class MpmcRing {
       return batch;
     }
 
+    static constexpr bool kNothrowCopyOut =
+        (ZERORING_HAS_EXCEPTIONS == 0) || std::is_trivially_copyable_v<T> || std::is_nothrow_copy_assignable_v<T>;
+
     // Non-blocking single-frame copy-out read (ideal under `kDropOldest`: pins ONLY during copy, never stalls
     // producers).
-    ReadResult try_read(T* dst, size_t max_count) noexcept {
+    ReadResult try_read(T* dst, size_t max_count) noexcept(kNothrowCopyOut) {
       static_assert(std::is_copy_assignable_v<T>,
                     "MpmcRing::Subscriber::try_read requires copy-assignable T (use zero-copy try_read() for "
                     "move-only T)");
@@ -1083,6 +1126,8 @@ class MpmcRing {
         uint32_t data_count = 0u;
         uint32_t data_end = rp;
         uint32_t data_frames_seen = 0u;
+        uint32_t data_bytes_sum = 0u;
+        uint32_t last_data_fb = 0u;
         bool found_data = false;
 
         while ((scan - rp) < dist_rp) {
@@ -1095,6 +1140,8 @@ class MpmcRing {
             data_pos = scan;
             data_off = off;
             data_count = cnt;
+            data_bytes_sum += fb;
+            last_data_fb = fb;
             scan += fb;
             data_end = scan;
             ++data_frames_seen;
@@ -1135,19 +1182,34 @@ class MpmcRing {
         const T* src = r.payload_at(data_off);
         if constexpr (std::is_trivially_copyable_v<T>) {
           std::memcpy(dst, src, data_count * sizeof(T));
-        } else {
+        } else if constexpr (kNothrowCopyOut) {
           for (uint32_t i = 0; i < data_count; ++i) {
             dst[i] = src[i];
           }
+        } else {
+          struct SubPinGuard {
+            Subscriber* self;
+            PinSlot* pin_slot;
+            bool primary;
+            bool active;
+            ~SubPinGuard() noexcept {
+              if (ZERORING_UNLIKELY(active)) {
+                self->unpin_and_finish_empty(pin_slot, primary);
+              }
+            }
+          };
+          SubPinGuard guard{this, slot, is_primary, true};
+          for (uint32_t i = 0; i < data_count; ++i) {
+            dst[i] = src[i];
+          }
+          guard.active = false;
         }
         res.count = data_count;
 
         r.mark_frame_consumed(data_off, data_count);
-        if (ZERORING_UNLIKELY(take_latest && data_pos != rp)) {
-          if (data_frames_seen > 1u) {
-            g.dropped_frames.fetch_add(data_frames_seen - 1u, std::memory_order_relaxed);
-          }
-          g.dropped_bytes.fetch_add(data_pos - rp, std::memory_order_relaxed);
+        if (ZERORING_UNLIKELY(take_latest && data_frames_seen > 1u)) {
+          g.dropped_frames.fetch_add(data_frames_seen - 1u, std::memory_order_relaxed);
+          g.dropped_bytes.fetch_add(data_bytes_sum - last_data_fb, std::memory_order_relaxed);
         }
         res.dropped_bytes = consume_dropped_bytes_delta();
 
@@ -1166,13 +1228,13 @@ class MpmcRing {
     }
 
     // Blocking single-frame copy-out read (returns truncated immediately or empty on close + drain).
-    ReadResult read(T* dst, size_t max_count) noexcept {
+    ReadResult read(T* dst, size_t max_count) noexcept(kNothrowCopyOut) {
       if (raw_ == nullptr || group_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
       auto out = raw_->waiter_.template wait_forever<ReadResult>(
           raw_->prod_notifier_,
-          [&]() noexcept -> ReadResult {
+          [&]() noexcept(kNothrowCopyOut) -> ReadResult {
             auto res = try_read(dst, max_count);
             if (res.truncated) {
               truncated_flag = true;
@@ -1184,13 +1246,13 @@ class MpmcRing {
       return truncated_flag ? last_truncated : out;
     }
 
-    ReadResult read_for(T* dst, size_t max_count, std::chrono::nanoseconds timeout) noexcept {
+    ReadResult read_for(T* dst, size_t max_count, std::chrono::nanoseconds timeout) noexcept(kNothrowCopyOut) {
       if (raw_ == nullptr || group_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
       auto out = raw_->waiter_.template wait_for<ReadResult>(
           raw_->prod_notifier_, timeout,
-          [&]() noexcept -> ReadResult {
+          [&]() noexcept(kNothrowCopyOut) -> ReadResult {
             auto res = try_read(dst, max_count);
             if (res.truncated) {
               truncated_flag = true;
@@ -1202,13 +1264,14 @@ class MpmcRing {
       return truncated_flag ? last_truncated : out;
     }
 
-    ReadResult read_until(T* dst, size_t max_count, std::chrono::steady_clock::time_point deadline) noexcept {
+    ReadResult read_until(T* dst, size_t max_count,
+                          std::chrono::steady_clock::time_point deadline) noexcept(kNothrowCopyOut) {
       if (raw_ == nullptr || group_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
       auto out = raw_->waiter_.template wait_until<ReadResult>(
           raw_->prod_notifier_, deadline,
-          [&]() noexcept -> ReadResult {
+          [&]() noexcept(kNothrowCopyOut) -> ReadResult {
             auto res = try_read(dst, max_count);
             if (res.truncated) {
               truncated_flag = true;
@@ -1220,7 +1283,7 @@ class MpmcRing {
       return truncated_flag ? last_truncated : out;
     }
 
-    ZERORING_NODISCARD bool try_pop(T& out) noexcept {
+    ZERORING_NODISCARD bool try_pop(T& out) noexcept(kNothrowCopyOut) {
       static_assert(std::is_copy_assignable_v<T>,
                     "MpmcRing::Subscriber::try_pop requires copy-assignable T (use zero-copy read() for move-only T)");
       if (try_consume_pending(out)) {
@@ -1230,14 +1293,15 @@ class MpmcRing {
       if (!batch) {
         return false;
       }
-      return pending_.consume_first_or_stash(batch, out, [](T& dst, const T& src) noexcept { dst = src; });
+      return pending_.consume_first_or_stash(
+          batch, out, [](T& dst, const T& src) noexcept(kNothrowCopyOut) { dst = src; });
     }
 
-    bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept {
+    bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept(kNothrowCopyOut) {
       if (try_consume_pending(out)) return true;
       if (raw_ == nullptr || group_ == nullptr) return false;
       return raw_->waiter_.template wait_for<bool>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_pop(out); },
+          raw_->prod_notifier_, timeout, [&]() noexcept(kNothrowCopyOut) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
@@ -1245,7 +1309,7 @@ class MpmcRing {
       if (try_consume_pending(out)) return;
       if (raw_ == nullptr || group_ == nullptr) return;
       (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->prod_notifier_, [&]() noexcept { return try_pop(out); },
+          raw_->prod_notifier_, [&]() noexcept(kNothrowCopyOut) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
@@ -1378,6 +1442,8 @@ class MpmcRing {
         uint32_t last_data_off = 0u;
         uint32_t last_data_count = 0u;
         uint32_t last_data_end = rp;
+        uint32_t data_bytes_sum = 0u;
+        uint32_t last_data_fb = 0u;
 
         while ((take_latest || committed_frames < max_committed_frames) && (scan - rp) < dist_rp) {
           const uint32_t off = scan & r.mask_;
@@ -1389,6 +1455,8 @@ class MpmcRing {
             last_data_pos = scan;
             last_data_off = off;
             last_data_count = count;
+            data_bytes_sum += fb;
+            last_data_fb = fb;
             total_items += count;
             scan += fb;
             last_data_end = scan;
@@ -1420,9 +1488,7 @@ class MpmcRing {
           r.mark_frame_consumed(last_data_off, last_data_count);
           if (committed_frames > 1u) {
             g.dropped_frames.fetch_add(committed_frames - 1u, std::memory_order_relaxed);
-          }
-          if (last_data_pos != rp) {
-            g.dropped_bytes.fetch_add(last_data_pos - rp, std::memory_order_relaxed);
+            g.dropped_bytes.fetch_add(data_bytes_sum - last_data_fb, std::memory_order_relaxed);
           }
           // Advance `g.cons_pos` BEFORE narrowing `slot->pin` so `try_advance_release` sees
           // `g.cons_pos >= last_data_end` and can reclaim `[rp, last_data_pos)` immediately.
@@ -1454,8 +1520,8 @@ class MpmcRing {
       }
     }
 
-    bool try_consume_pending(T& out) noexcept {
-      return pending_.try_consume(out, [](T& dst, const T& src) noexcept { dst = src; });
+    bool try_consume_pending(T& out) noexcept(kNothrowCopyOut) {
+      return pending_.try_consume(out, [](T& dst, const T& src) noexcept(kNothrowCopyOut) { dst = src; });
     }
 
     bool is_drained_and_closed() const noexcept {
@@ -1537,7 +1603,7 @@ class MpmcRing {
     const uint32_t wp = write_pos_.load(std::memory_order_acquire);
     const size_t ag = groups_.active_groups();
     const auto& g0 = groups_.default_group();
-    if (ag == 0u || (ag == 1u && g0.state.load(std::memory_order_acquire) == GroupSlot::kActive)) {
+    if (ag == 1u && g0.state.load(std::memory_order_acquire) == GroupSlot::kActive) {
       return g0.cons_pos.load(std::memory_order_acquire) == wp;
     }
     return release_pos_.load(std::memory_order_acquire) == wp;
@@ -1799,6 +1865,11 @@ class MpmcRing {
         attach_pin, [this](SubscribeStart mode, PinSlot* pin, uint32_t min_floor, bool use_floor) noexcept {
           return resolve_attach_pos(mode, pin, min_floor, use_floor);
         });
+    if constexpr (!std::is_trivially_copyable_v<T> && !std::is_copy_assignable_v<T>) {
+      if (g != nullptr && groups_.extra_groups_ever_used() && ZERORING_UNLIKELY(enable_notify_)) {
+        prod_notifier_.notify_all();
+      }
+    }
     if (g != nullptr &&
         (start != SubscribeStart::kOldestAvailable || evict_request_bytes_.load(std::memory_order_acquire) != 0u)) {
       try_advance_release(/*from_reader=*/true);
@@ -1813,6 +1884,11 @@ class MpmcRing {
         [this](SubscribeStart mode, PinSlot* pin, uint32_t min_floor, bool use_floor) noexcept {
           return resolve_attach_pos(mode, pin, min_floor, use_floor);
         });
+    if constexpr (!std::is_trivially_copyable_v<T> && !std::is_copy_assignable_v<T>) {
+      if (g != nullptr && groups_.extra_groups_ever_used() && ZERORING_UNLIKELY(enable_notify_)) {
+        prod_notifier_.notify_all();
+      }
+    }
     if (g != nullptr &&
         (start != SubscribeStart::kOldestAvailable || evict_request_bytes_.load(std::memory_order_acquire) != 0u)) {
       try_advance_release(/*from_reader=*/true);
@@ -2132,13 +2208,18 @@ class MpmcRing {
 
   void try_advance_release(bool from_reader = false) noexcept {
     const bool evictable = can_evict();
-    const bool any_advanced = reclaim_serializer_.run([this, evictable]() noexcept {
+    const bool track_pass =
+        evictable || drop_when_no_readers_ || retention_policy_ == RetentionPolicy::kAtLeastOneConsumed;
+    const bool any_advanced = reclaim_serializer_.run([this, evictable, track_pass]() noexcept {
       bool advanced = drain_released_prefix();
-      if (ZERORING_UNLIKELY(evictable || evict_request_bytes_.load(std::memory_order_relaxed) != 0u)) {
+      const bool had_evict_req = evict_request_bytes_.load(std::memory_order_relaxed) != 0u;
+      if (ZERORING_UNLIKELY(evictable || had_evict_req)) {
         const uint32_t req = evict_request_bytes_.exchange(0u, std::memory_order_acq_rel);
         if (req > 0u && can_evict()) {
           advanced |= evict_oldest_to_free(req);
         }
+      }
+      if (ZERORING_UNLIKELY(track_pass || had_evict_req)) {
         reclaim_pass_epoch_.fetch_add(1u, std::memory_order_release);
       }
       return advanced;
@@ -2177,11 +2258,27 @@ class MpmcRing {
     if (ZERORING_UNLIKELY(can_evict())) {
       return request_eviction(needed_bytes);
     }
-    if (ZERORING_UNLIKELY((drop_when_no_readers_ || retention_policy_ == RetentionPolicy::kAtLeastOneConsumed) &&
-                          !tried_reclaim)) {
-      tried_reclaim = true;
+    if (ZERORING_UNLIKELY(drop_when_no_readers_ || retention_policy_ == RetentionPolicy::kAtLeastOneConsumed)) {
+      const uint32_t prev_rel = release_pos_.load(std::memory_order_acquire);
+      const uint32_t start_pass = reclaim_pass_epoch_.load(std::memory_order_acquire);
       try_advance_release(/*from_reader=*/false);
-      return true;
+      uint32_t spins = 0u;
+      while (reclaim_serializer_.is_busy()) {
+        if (release_pos_.load(std::memory_order_acquire) != prev_rel) {
+          return true;
+        }
+        if (static_cast<uint32_t>(reclaim_pass_epoch_.load(std::memory_order_acquire) - start_pass) >= 2u) {
+          break;
+        }
+        detail::SpinBackoffStep(spins);
+      }
+      if (release_pos_.load(std::memory_order_acquire) != prev_rel) {
+        return true;
+      }
+      if (!tried_reclaim) {
+        tried_reclaim = true;
+        return true;
+      }
     }
     return false;
   }
@@ -2254,6 +2351,12 @@ class MpmcRing {
             notify_after_publish();
             if (ZERORING_UNLIKELY(can_evict())) {
               wp += to_end;
+              continue;
+            }
+            if (ZERORING_UNLIKELY(drop_when_no_readers_ && groups_.active_groups() == 0u)) {
+              wp += to_end;
+              try_advance_release(/*from_reader=*/false);
+              rp = release_pos_.load(std::memory_order_acquire);
               continue;
             }
             return false;
