@@ -1209,9 +1209,11 @@ TEST(ShmCorruptionFuzzTest, AllSixShmEnginesSurviveMutatedHeadersDescriptorsAndL
     const uint32_t payload = 42u;
     ASSERT_TRUE(w.try_publish(&payload, sizeof(payload), 42u));
 
-    // Poison phys_idx 0 with out-of-bounds offset & length -> `try_take` MUST reject without OOB read or leak!
+    // Poison phys_idx 0 with out-of-bounds offset & length -> `try_take` MUST reject with kCorrupted without OOB read or leak!
     Hook::poison_shm_mpmc_var_descriptor(ring, 0u, 0xFFFFFF00u, 512u, 1024u);
-    ASSERT_FALSE(r.try_take());
+    VarRing::TakeStatus bad_st = VarRing::TakeStatus::kOk;
+    ASSERT_FALSE(r.try_take(&bad_st));
+    ASSERT_EQ(bad_st, VarRing::TakeStatus::kCorrupted);
 
     // Poison `table_lock = 1`: attaching a tracked strict reader or calling `reclaim_owner` MUST bail out
     // cleanly within `kMaxSpinAttempts` (never spin forever!).

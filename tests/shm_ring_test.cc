@@ -1799,7 +1799,8 @@ TEST(ShmMultiProcessTest, ForkShmMpmcSlotAndVarSigkillSelfHeal) {
     const size_t bytes = SlotRing::RequiredBufferBytes(opt);
 
     const std::string name = "/zr_mpmc_slot_" + std::to_string(static_cast<long>(::getpid()));
-    auto region = zeroring::PosixShmRegion::CreateNamed(name.c_str(), bytes);
+    zeroring::PosixShmRegion::UnlinkNamed(name.c_str());
+    auto region = zeroring::PosixShmRegion::CreateNamed(name.c_str(), bytes, /*unlink_on_destroy=*/true);
     ASSERT_TRUE(region);
     auto ring = SlotRing::CreateInPlace(region.data(), region.size(), opt);
     ASSERT_TRUE(ring);
@@ -1856,7 +1857,8 @@ TEST(ShmMultiProcessTest, ForkShmMpmcSlotAndVarSigkillSelfHeal) {
     const size_t bytes = VarRing::RequiredBufferBytes(opt);
 
     const std::string name = "/zr_mpmc_var_" + std::to_string(static_cast<long>(::getpid()));
-    auto region = zeroring::PosixShmRegion::CreateNamed(name.c_str(), bytes);
+    zeroring::PosixShmRegion::UnlinkNamed(name.c_str());
+    auto region = zeroring::PosixShmRegion::CreateNamed(name.c_str(), bytes, /*unlink_on_destroy=*/true);
     ASSERT_TRUE(region);
     auto ring = VarRing::CreateInPlace(region.data(), region.size(), opt);
     ASSERT_TRUE(ring);
@@ -2521,6 +2523,680 @@ TEST(ShmRingTest, ShmMpmcStrictFloorSeqTwoConsumerDetachPreservesUnreadBackpress
     ASSERT_EQ(out[0], i + 1u);
   }
   ASSERT_TRUE(w.try_publish(payload, 100u));
+}
+
+TEST(ShmMpmcSlotRingTest, PureBestEffortShallowRingMultiWriterOverwriteTearFreeAndDropAccounting) {
+  using Ring = zeroring::ShmMpmcSlotRing<uint32_t, 64>;
+  struct CheckedPayload {
+    uint32_t writer_id;
+    uint32_t seq_in_writer;
+    uint32_t magic;
+    uint32_t checksum;
+  };
+  zeroring::ShmMpmcSlotOptions opt{};
+  opt.payload_size = sizeof(CheckedPayload);
+  opt.payload_align = 8u;
+  opt.queue_depth = 8u;  // Shallow ring: forces frequent multi-writer wraparound & lap contention.
+  opt.max_tracked_consumers = 8u;
+  opt.overflow_policy = zeroring::OverflowPolicy::kDropOldest;
+
+  const size_t need = Ring::RequiredBufferBytes(opt);
+  std::vector<std::byte> backing(need + 128u);
+  void* ptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(backing.data()) + 63u) & ~uintptr_t{63u});
+  auto ring = Ring::CreateInPlace(ptr, need, opt);
+  ASSERT_TRUE(ring);
+
+  // Pure Best-Effort (NO kStrict readers at all) so writers take the lock-free unthrottled overwrite path.
+  constexpr uint32_t kWriters = 4u;
+  constexpr uint32_t kPerWriter = 1500u;
+  constexpr uint32_t kTotal = kWriters * kPerWriter;
+
+  std::atomic<uint32_t> readers_ready{0u};
+  std::atomic<bool> writers_done{false};
+  std::atomic<uint32_t> seq_received{0u};
+  std::atomic<uint64_t> seq_dropped{0u};
+  std::atomic<uint32_t> latest_received{0u};
+
+  std::thread seq_reader([&] {
+    auto local = Ring::AttachExisting(ptr, need, &opt);
+    ASSERT_TRUE(local);
+    Ring::Reader r(local, zeroring::ShmMpmcReaderOptions::Standalone(zeroring::SubscribeStart::kOldestAvailable,
+                                                                      zeroring::DeliveryMode::kBestEffort,
+                                                                      zeroring::ConsumePolicy::kSequential, 101u));
+    ASSERT_TRUE(r.valid());
+    readers_ready.fetch_add(1u, std::memory_order_release);
+
+    CheckedPayload out{};
+    Ring::SampleInfo info{};
+    uint32_t cnt = 0u;
+    auto drain_one = [&](bool& took) {
+      took = r.try_take(&out, &info);
+      if (!took) return;
+      ASSERT_EQ(out.magic, 0xA55A1234u);
+      ASSERT_EQ(out.checksum, (out.writer_id * 1315423911u) ^ (out.seq_in_writer * 2654435761u) ^ out.magic);
+      ASSERT_EQ(info.meta, (out.writer_id << 16u) | (out.seq_in_writer & 0xFFFFu));
+      ++cnt;
+    };
+    while (!writers_done.load(std::memory_order_acquire)) {
+      bool took = false;
+      drain_one(took);
+      if (!took) std::this_thread::yield();
+    }
+    for (;;) {
+      bool took = false;
+      drain_one(took);
+      if (!took) break;
+    }
+    seq_received.store(cnt, std::memory_order_release);
+    seq_dropped.store(r.dropped_frames(), std::memory_order_release);
+  });
+
+  std::thread latest_reader([&] {
+    auto local = Ring::AttachExisting(ptr, need, &opt);
+    ASSERT_TRUE(local);
+    Ring::Reader r(local, zeroring::ShmMpmcReaderOptions::Standalone(zeroring::SubscribeStart::kOldestAvailable,
+                                                                      zeroring::DeliveryMode::kBestEffort,
+                                                                      zeroring::ConsumePolicy::kLatest, 102u));
+    ASSERT_TRUE(r.valid());
+    readers_ready.fetch_add(1u, std::memory_order_release);
+
+    CheckedPayload out{};
+    Ring::SampleInfo info{};
+    uint32_t cnt = 0u;
+    while (!writers_done.load(std::memory_order_acquire)) {
+      if (r.try_take(&out, &info)) {
+        ASSERT_EQ(out.magic, 0xA55A1234u);
+        ASSERT_EQ(out.checksum, (out.writer_id * 1315423911u) ^ (out.seq_in_writer * 2654435761u) ^ out.magic);
+        ++cnt;
+      } else {
+        std::this_thread::yield();
+      }
+    }
+    if (r.try_take(&out, &info)) {
+      ASSERT_EQ(out.magic, 0xA55A1234u);
+      ASSERT_EQ(out.checksum, (out.writer_id * 1315423911u) ^ (out.seq_in_writer * 2654435761u) ^ out.magic);
+      ++cnt;
+    }
+    latest_received.store(cnt, std::memory_order_release);
+  });
+
+  while (readers_ready.load(std::memory_order_acquire) < 2u) {
+    std::this_thread::yield();
+  }
+
+  std::vector<std::thread> writers;
+  for (uint32_t wid = 1u; wid <= kWriters; ++wid) {
+    writers.emplace_back([&, wid] {
+      auto local = Ring::AttachExisting(ptr, need, &opt);
+      ASSERT_TRUE(local);
+      Ring::Writer w(local, wid);
+      for (uint32_t i = 0u; i < kPerWriter; ++i) {
+        CheckedPayload p{};
+        p.writer_id = wid;
+        p.seq_in_writer = i;
+        p.magic = 0xA55A1234u;
+        p.checksum = (wid * 1315423911u) ^ (i * 2654435761u) ^ p.magic;
+        const uint32_t meta = (wid << 16u) | (i & 0xFFFFu);
+        if ((i & 3u) == 0u) {
+          for (;;) {
+            if (auto res = w.try_reserve()) {
+              ASSERT_TRUE(res.write_bytes(&p, sizeof(p)));
+              ASSERT_TRUE(res.commit(meta));
+              break;
+            }
+            std::this_thread::yield();
+          }
+        } else {
+          while (!w.try_publish(&p, meta)) {
+            std::this_thread::yield();
+          }
+        }
+      }
+    });
+  }
+
+  for (auto& t : writers) t.join();
+  writers_done.store(true, std::memory_order_release);
+  seq_reader.join();
+  latest_reader.join();
+
+  const auto snap = ring.inspect();
+  ASSERT_EQ(snap.published_count, kTotal);
+  ASSERT_GE(snap.write_seq, kTotal);
+  ASSERT_GT(seq_received.load(std::memory_order_acquire), 0u);
+  ASSERT_GT(latest_received.load(std::memory_order_acquire), 0u);
+  ASSERT_EQ(static_cast<uint64_t>(seq_received.load(std::memory_order_acquire)) +
+                seq_dropped.load(std::memory_order_acquire),
+            static_cast<uint64_t>(snap.write_seq));
+}
+
+TEST(ShmMpmcVarRingTest, PureBestEffortSmallArenaMultiWriterOverwriteShrinkCancelAndZeroLeak) {
+  using Ring = zeroring::ShmMpmcVarRing<uint32_t, 64>;
+  zeroring::ShmMpmcVarOptions opt{};
+  opt.arena_bytes = 4096u;  // Tight arena: forces frequent wrap + eviction under multi-writer overwrite.
+  opt.max_payload_bytes = 256u;
+  opt.payload_align = 16u;
+  opt.queue_depth = 8u;
+  opt.max_readers = 8u;
+  opt.max_tracked_consumers = 8u;
+  opt.overflow_policy = zeroring::OverflowPolicy::kDropOldest;
+
+  const size_t need = Ring::RequiredBufferBytes(opt);
+  std::vector<std::byte> backing(need + 128u);
+  void* ptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(backing.data()) + 63u) & ~uintptr_t{63u});
+  auto ring = Ring::CreateInPlace(ptr, need, opt);
+  ASSERT_TRUE(ring);
+
+  constexpr uint32_t kWriters = 4u;
+  constexpr uint32_t kItersPerWriter = 600u;
+  std::atomic<uint32_t> readers_ready{0u};
+  std::atomic<bool> writers_done{false};
+  std::atomic<uint32_t> total_reads{0u};
+
+  auto verify_view = [](const Ring::View& v) {
+    const uint32_t meta = v.meta();
+    if (v.size() == 0u) {
+      ASSERT_EQ(meta & 0xFFFFu, 0u);
+      return;
+    }
+    ASSERT_GE(v.size(), 8u);
+    uint32_t w0 = 0u;
+    uint32_t w1 = 0u;
+    std::memcpy(&w0, v.bytes(), 4u);
+    std::memcpy(&w1, v.bytes() + 4u, 4u);
+    ASSERT_EQ(w0, meta);
+    ASSERT_EQ(w1, ~meta ^ static_cast<uint32_t>(v.size()));
+    const uint8_t expected_fill = static_cast<uint8_t>(meta & 0xFFu);
+    const auto* raw = reinterpret_cast<const uint8_t*>(v.bytes());
+    ASSERT_EQ(raw[v.size() - 1u], expected_fill);
+  };
+
+  std::vector<std::thread> readers;
+  for (uint32_t ridx = 0u; ridx < 3u; ++ridx) {
+    readers.emplace_back([&, ridx] {
+      auto local = Ring::AttachExisting(ptr, need, &opt);
+      ASSERT_TRUE(local);
+      const auto policy = (ridx == 2u) ? zeroring::ConsumePolicy::kLatest : zeroring::ConsumePolicy::kSequential;
+      Ring::Reader r(local, zeroring::ShmMpmcReaderOptions::Standalone(zeroring::SubscribeStart::kOldestAvailable,
+                                                                        zeroring::DeliveryMode::kBestEffort, policy,
+                                                                        200u + ridx));
+      ASSERT_TRUE(r.valid());
+      readers_ready.fetch_add(1u, std::memory_order_release);
+
+      uint32_t local_cnt = 0u;
+      while (!writers_done.load(std::memory_order_acquire)) {
+        if (auto v = r.try_take()) {
+          verify_view(v);
+          ++local_cnt;
+          // Hold lease briefly on reader 0 to exercise concurrent lease-vs-eviction protection.
+          if (ridx == 0u && (local_cnt & 15u) == 0u) {
+            std::this_thread::yield();
+          }
+          v.release();
+        } else {
+          std::this_thread::yield();
+        }
+      }
+      while (auto v = r.try_take()) {
+        verify_view(v);
+        ++local_cnt;
+        v.release();
+      }
+      total_reads.fetch_add(local_cnt, std::memory_order_relaxed);
+    });
+  }
+
+  while (readers_ready.load(std::memory_order_acquire) < 3u) {
+    std::this_thread::yield();
+  }
+
+  std::vector<std::thread> writers;
+  for (uint32_t wid = 1u; wid <= kWriters; ++wid) {
+    writers.emplace_back([&, wid] {
+      auto local = Ring::AttachExisting(ptr, need, &opt);
+      ASSERT_TRUE(local);
+      Ring::Writer w(local, wid);
+      for (uint32_t i = 0u; i < kItersPerWriter; ++i) {
+        const uint32_t mode = i % 5u;
+        const uint32_t req_len = 16u + ((wid * 37u + i * 29u) % 200u);
+        for (;;) {
+          if (auto res = w.try_reserve(req_len)) {
+            if (mode == 0u) {
+              // Active cancel() interleaving.
+              res.cancel();
+            } else if (mode == 1u) {
+              // Shrink-on-Commit to 0 bytes (EOS frame).
+              const uint32_t meta = (wid << 16u);
+              ASSERT_TRUE(res.commit(0u, meta));
+            } else {
+              // Shrink-on-Commit to smaller variable payload.
+              const uint32_t actual = (mode == 2u) ? (8u + (req_len / 3u)) : req_len;
+              const uint32_t meta = (wid << 16u) | ((i + 1u) & 0xFFFFu);
+              const uint32_t w1 = ~meta ^ actual;
+              std::memset(res.bytes(), static_cast<int>(meta & 0xFFu), actual);
+              std::memcpy(res.bytes(), &meta, 4u);
+              std::memcpy(res.bytes() + 4u, &w1, 4u);
+              ASSERT_TRUE(res.commit(actual, meta));
+            }
+            break;
+          }
+          std::this_thread::yield();
+        }
+      }
+    });
+  }
+
+  for (auto& t : writers) t.join();
+  writers_done.store(true, std::memory_order_release);
+  for (auto& t : readers) t.join();
+
+  ASSERT_GT(total_reads.load(std::memory_order_acquire), 0u);
+  // After all readers detach and we reclaim any unleased tail via a fresh reserve/cancel, no leaks remain.
+  Ring::Writer probe_w(ring, 999u);
+  auto probe_res = probe_w.try_reserve(opt.max_payload_bytes);
+  ASSERT_TRUE(probe_res);
+  probe_res.cancel();
+}
+
+TEST(ShmMpmcVarRingTest, ZeroTrustRuntimeDescriptorCorruptionReportsCorruptedAndRecovers) {
+  using Ring = zeroring::ShmMpmcVarRing<uint32_t, 64>;
+  using Hook = zeroring::detail::WrapTestHook;
+  zeroring::ShmMpmcVarOptions opt{};
+  opt.arena_bytes = 2048u;
+  opt.max_payload_bytes = 256u;
+  opt.payload_align = 16u;
+  opt.queue_depth = 4u;
+  opt.max_readers = 4u;
+  opt.max_tracked_consumers = 4u;
+
+  const size_t need = Ring::RequiredBufferBytes(opt);
+  std::vector<std::byte> backing(need + 128u);
+  void* ptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(backing.data()) + 63u) & ~uintptr_t{63u});
+
+  struct CorruptionCase {
+    uint32_t off;
+    uint32_t cap;
+    uint32_t len;
+  };
+  const CorruptionCase cases[] = {
+      {0xFFFFFF00u, 64u, 16u},   // offset + cap wraps 32-bit / OOB
+      {0u, 0u, 0u},              // cap == 0
+      {0u, 4096u, 16u},          // cap > arena_bytes
+      {1920u, 256u, 16u},        // off + cap > arena_bytes
+      {0u, 64u, 128u},           // actual_len > cap
+  };
+
+  for (const auto& c : cases) {
+    auto ring = Ring::CreateInPlace(ptr, need, opt);
+    ASSERT_TRUE(ring);
+    Ring::Writer w(ring, 1u);
+    Ring::Reader r(ring, zeroring::ShmMpmcReaderOptions::Standalone(zeroring::SubscribeStart::kOldestAvailable,
+                                                                    zeroring::DeliveryMode::kBestEffort,
+                                                                    zeroring::ConsumePolicy::kSequential, 2u));
+    ASSERT_TRUE(r.valid());
+    const uint32_t payload = 0xCAFEBABEu;
+    ASSERT_TRUE(w.try_publish(&payload, sizeof(payload), 7u));
+
+    Hook::poison_shm_mpmc_var_descriptor(ring, 0u, c.off, c.cap, c.len);
+    Ring::TakeStatus st = Ring::TakeStatus::kOk;
+    auto v = r.try_take(&st);
+    ASSERT_FALSE(v);
+    ASSERT_EQ(st, Ring::TakeStatus::kCorrupted);
+  }
+}
+
+TEST(ShmFramePoolTest, ZeroTrustRuntimeSlotAndLengthCorruptionReportsCorrupted) {
+  using Pool = zeroring::ShmFramePool<uint32_t, 64>;
+  using Hook = zeroring::detail::WrapTestHook;
+  zeroring::ShmFramePoolOptions opt{};
+  opt.frame_bytes = 128u;
+  opt.slot_count = 4u;
+  opt.max_readers = 4u;
+
+  const size_t need = Pool::RequiredBufferBytes(opt);
+  std::vector<std::byte> backing(need + 128u);
+  void* ptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(backing.data()) + 63u) & ~uintptr_t{63u});
+
+  // Case 1: Out-of-bounds slot_idx in seq_entry->slot_packed.
+  {
+    auto pool = Pool::CreateInPlace(ptr, need, opt);
+    ASSERT_TRUE(pool);
+    Pool::Writer w(pool, 1u);
+    Pool::Reader r(pool, zeroring::SubscribeStart::kOldestAvailable, zeroring::ConsumePolicy::kSequential, 2u);
+    ASSERT_TRUE(r.valid());
+    const uint32_t val = 123u;
+    ASSERT_TRUE(w.try_publish(&val, sizeof(val), 1u));
+
+    Hook::poison_shm_frame_pool_seq_entry(pool, 0u, (1u << 16u) | 999u);
+    Pool::TakeStatus st = Pool::TakeStatus::kOk;
+    ASSERT_FALSE(r.try_take(&st));
+    ASSERT_EQ(st, Pool::TakeStatus::kCorrupted);
+  }
+
+  // Case 2: actual_len > frame_bytes in SlotDesc.
+  {
+    auto pool = Pool::CreateInPlace(ptr, need, opt);
+    ASSERT_TRUE(pool);
+    Pool::Writer w(pool, 1u);
+    Pool::Reader r(pool, zeroring::SubscribeStart::kOldestAvailable, zeroring::ConsumePolicy::kSequential, 2u);
+    ASSERT_TRUE(r.valid());
+    auto res = w.try_reserve();
+    ASSERT_TRUE(res);
+    const uint32_t slot_idx = res.slot_index();
+    ASSERT_TRUE(res.commit(16u, 2u));
+
+    Hook::poison_shm_frame_pool_actual_len(pool, slot_idx, opt.frame_bytes + 64u);
+    Pool::TakeStatus st = Pool::TakeStatus::kOk;
+    ASSERT_FALSE(r.try_take(&st));
+    ASSERT_EQ(st, Pool::TakeStatus::kCorrupted);
+  }
+}
+
+TEST(ShmRingTest, GroupDeliveryConflictDetectionAndTableFullDisambiguation) {
+  // 1) ShmMpmcSlotRing
+  {
+    using Ring = zeroring::ShmMpmcSlotRing<uint32_t, 64>;
+    zeroring::ShmMpmcSlotOptions opt{};
+    opt.payload_size = 16u;
+    opt.queue_depth = 4u;
+    opt.max_tracked_consumers = 2u;
+    opt.overflow_policy = zeroring::OverflowPolicy::kDropOldest;
+    const size_t need = Ring::RequiredBufferBytes(opt);
+    std::vector<std::byte> backing(need + 128u);
+    void* ptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(backing.data()) + 63u) & ~uintptr_t{63u});
+    auto ring = Ring::CreateInPlace(ptr, need, opt);
+    ASSERT_TRUE(ring);
+
+    ASSERT_FALSE(ring.has_group_delivery_conflict(0u, zeroring::DeliveryMode::kStrict));
+    ASSERT_FALSE(ring.has_group_delivery_conflict(10u, zeroring::DeliveryMode::kStrict));
+
+    {
+      zeroring::ShmMpmcReaderOptions s_opt{};
+      s_opt.group_id = 10u;
+      s_opt.delivery = zeroring::DeliveryMode::kStrict;
+      s_opt.owner_id = 1u;
+      Ring::Reader r1(ring, s_opt);
+      ASSERT_TRUE(r1.valid());
+
+      ASSERT_FALSE(ring.has_group_delivery_conflict(10u, zeroring::DeliveryMode::kStrict));
+      ASSERT_TRUE(ring.has_group_delivery_conflict(10u, zeroring::DeliveryMode::kBestEffort));
+
+      zeroring::ShmMpmcReaderOptions be_conflict = s_opt;
+      be_conflict.delivery = zeroring::DeliveryMode::kBestEffort;
+      be_conflict.owner_id = 2u;
+      Ring::Reader bad_r(ring, be_conflict);
+      ASSERT_FALSE(bad_r.valid());
+
+      // Fill the second (last) tracked consumer slot with another group -> table is now full.
+      zeroring::ShmMpmcReaderOptions g2_opt{};
+      g2_opt.group_id = 20u;
+      g2_opt.delivery = zeroring::DeliveryMode::kBestEffort;
+      g2_opt.owner_id = 3u;
+      Ring::Reader r2(ring, g2_opt);
+      ASSERT_TRUE(r2.valid());
+
+      // Group 30 has NO conflict, yet attach fails due to table full -> caller can distinguish!
+      ASSERT_FALSE(ring.has_group_delivery_conflict(30u, zeroring::DeliveryMode::kStrict));
+      zeroring::ShmMpmcReaderOptions g3_opt{};
+      g3_opt.group_id = 30u;
+      g3_opt.delivery = zeroring::DeliveryMode::kStrict;
+      g3_opt.owner_id = 4u;
+      Ring::Reader full_r(ring, g3_opt);
+      ASSERT_FALSE(full_r.valid());
+    }
+
+    // After group 10 empties, re-joining group 10 with kBestEffort succeeds cleanly.
+    ASSERT_FALSE(ring.has_group_delivery_conflict(10u, zeroring::DeliveryMode::kBestEffort));
+    zeroring::ShmMpmcReaderOptions be_ok{};
+    be_ok.group_id = 10u;
+    be_ok.delivery = zeroring::DeliveryMode::kBestEffort;
+    be_ok.owner_id = 5u;
+    Ring::Reader r_be(ring, be_ok);
+    ASSERT_TRUE(r_be.valid());
+    ASSERT_TRUE(ring.has_group_delivery_conflict(10u, zeroring::DeliveryMode::kStrict));
+  }
+
+  // 2) ShmMpmcVarRing
+  {
+    using Ring = zeroring::ShmMpmcVarRing<uint32_t, 64>;
+    zeroring::ShmMpmcVarOptions opt{};
+    opt.arena_bytes = 2048u;
+    opt.queue_depth = 4u;
+    opt.max_readers = 4u;
+    opt.max_tracked_consumers = 2u;
+    opt.overflow_policy = zeroring::OverflowPolicy::kDropOldest;
+    const size_t need = Ring::RequiredBufferBytes(opt);
+    std::vector<std::byte> backing(need + 128u);
+    void* ptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(backing.data()) + 63u) & ~uintptr_t{63u});
+    auto ring = Ring::CreateInPlace(ptr, need, opt);
+    ASSERT_TRUE(ring);
+
+    zeroring::ShmMpmcReaderOptions g1_opt{};
+    g1_opt.group_id = 77u;
+    g1_opt.delivery = zeroring::DeliveryMode::kBestEffort;
+    g1_opt.owner_id = 1u;
+    Ring::Reader r1(ring, g1_opt);
+    ASSERT_TRUE(r1.valid());
+
+    ASSERT_TRUE(ring.has_group_delivery_conflict(77u, zeroring::DeliveryMode::kStrict));
+    ASSERT_FALSE(ring.has_group_delivery_conflict(77u, zeroring::DeliveryMode::kBestEffort));
+    zeroring::ShmMpmcReaderOptions g1_bad = g1_opt;
+    g1_bad.delivery = zeroring::DeliveryMode::kStrict;
+    g1_bad.owner_id = 2u;
+    Ring::Reader r_bad(ring, g1_bad);
+    ASSERT_FALSE(r_bad.valid());
+  }
+}
+
+TEST(ShmRingTest, ZeroLengthPayloadsAndShrinkToZeroAcrossVarRingAndFramePool) {
+  // 1) ShmMpmcVarRing: try_reserve(0), shrink-to-0 commit(0), try_publish(nullptr, 0)
+  {
+    using Ring = zeroring::ShmMpmcVarRing<uint32_t, 64>;
+    zeroring::ShmMpmcVarOptions opt{};
+    opt.arena_bytes = 2048u;
+    opt.max_payload_bytes = 256u;
+    opt.queue_depth = 8u;
+    opt.max_readers = 4u;
+    opt.overflow_policy = zeroring::OverflowPolicy::kWaitAllReaders;
+    const size_t need = Ring::RequiredBufferBytes(opt);
+    std::vector<std::byte> backing(need + 128u);
+    void* ptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(backing.data()) + 63u) & ~uintptr_t{63u});
+    auto ring = Ring::CreateInPlace(ptr, need, opt);
+    ASSERT_TRUE(ring);
+
+    Ring::Writer w(ring, 1u);
+    Ring::Reader r(ring, zeroring::ShmMpmcReaderOptions::Standalone(zeroring::SubscribeStart::kOldestAvailable,
+                                                                    zeroring::DeliveryMode::kStrict,
+                                                                    zeroring::ConsumePolicy::kSequential, 2u));
+    ASSERT_TRUE(r.valid());
+
+    // 1a. try_reserve(0) -> commit(0)
+    auto res0 = w.try_reserve(0u);
+    ASSERT_TRUE(res0);
+    ASSERT_TRUE(res0.commit(0u, 1001u));
+
+    // 1b. try_reserve(256) -> shrink-on-commit to 0 (must rewind arena tail back to 1 granule)
+    const uint32_t free_before_shrink = ring.free_arena_bytes();
+    auto res1 = w.try_reserve(256u);
+    ASSERT_TRUE(res1);
+    ASSERT_TRUE(res1.commit(0u, 1002u));
+    ASSERT_GT(ring.free_arena_bytes(), free_before_shrink - 256u);
+
+    // 1c. try_publish(nullptr, 0)
+    ASSERT_TRUE(w.try_publish(nullptr, 0u, 1003u));
+
+    for (uint32_t expected_meta : {1001u, 1002u, 1003u}) {
+      Ring::TakeStatus st = Ring::TakeStatus::kEmpty;
+      auto v = r.try_take(&st);
+      ASSERT_TRUE(v);
+      ASSERT_EQ(st, Ring::TakeStatus::kOk);
+      ASSERT_EQ(v.size(), 0u);
+      ASSERT_EQ(v.meta(), expected_meta);
+      v.release();
+    }
+    ASSERT_EQ(ring.free_arena_bytes(), ring.arena_bytes());
+  }
+
+  // 2) ShmFramePool: commit(0) & try_publish(nullptr, 0)
+  {
+    using Pool = zeroring::ShmFramePool<uint32_t, 64>;
+    zeroring::ShmFramePoolOptions opt{};
+    opt.frame_bytes = 64u;
+    opt.slot_count = 4u;
+    opt.max_readers = 4u;
+    const size_t need = Pool::RequiredBufferBytes(opt);
+    std::vector<std::byte> backing(need + 128u);
+    void* ptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(backing.data()) + 63u) & ~uintptr_t{63u});
+    auto pool = Pool::CreateInPlace(ptr, need, opt);
+    ASSERT_TRUE(pool);
+
+    Pool::Writer w(pool, 1u);
+    Pool::Reader r(pool, zeroring::SubscribeStart::kOldestAvailable, zeroring::ConsumePolicy::kSequential, 2u);
+    ASSERT_TRUE(r.valid());
+
+    auto res = w.try_reserve();
+    ASSERT_TRUE(res);
+    ASSERT_TRUE(res.commit(0u, 2001u));
+    ASSERT_TRUE(w.try_publish(nullptr, 0u, 2002u));
+
+    for (uint32_t expected_meta : {2001u, 2002u}) {
+      Pool::TakeStatus st = Pool::TakeStatus::kEmpty;
+      auto v = r.try_take(&st);
+      ASSERT_TRUE(v);
+      ASSERT_EQ(st, Pool::TakeStatus::kOk);
+      ASSERT_EQ(v.size(), 0u);
+      ASSERT_EQ(v.meta(), expected_meta);
+      v.release();
+    }
+  }
+}
+
+TEST(ShmRingTest, ActiveReservationCancelDiscardInterleavingAndDeadTableLockTakeover) {
+  using Hook = zeroring::detail::WrapTestHook;
+
+  // 1) ShmMpmcSlotRing: interleaved cancel() + RAII discard + kSequential/kLatest/Group + dead table_lock takeover.
+  {
+    using Ring = zeroring::ShmMpmcSlotRing<uint32_t, 64>;
+    zeroring::ShmMpmcSlotOptions opt{};
+    opt.payload_size = sizeof(uint32_t);
+    opt.queue_depth = 8u;
+    opt.max_tracked_consumers = 4u;
+    opt.overflow_policy = zeroring::OverflowPolicy::kWaitAllReaders;
+    const size_t need = Ring::RequiredBufferBytes(opt);
+    std::vector<std::byte> backing(need + 128u);
+    void* ptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(backing.data()) + 63u) & ~uintptr_t{63u});
+    auto ring = Ring::CreateInPlace(ptr, need, opt);
+    ASSERT_TRUE(ring);
+
+    Ring::Writer w(ring, 1u);
+    Ring::Reader r_seq(ring, zeroring::ShmMpmcReaderOptions::Standalone(zeroring::SubscribeStart::kOldestAvailable,
+                                                                        zeroring::DeliveryMode::kStrict,
+                                                                        zeroring::ConsumePolicy::kSequential, 10u));
+    Ring::Reader r_lat(ring, zeroring::ShmMpmcReaderOptions::Standalone(zeroring::SubscribeStart::kOldestAvailable,
+                                                                        zeroring::DeliveryMode::kBestEffort,
+                                                                        zeroring::ConsumePolicy::kLatest, 11u));
+    ASSERT_TRUE(r_seq.valid());
+    ASSERT_TRUE(r_lat.valid());
+
+    // Interleave: cancel -> publish(10) -> RAII discard -> publish(20) -> cancel -> publish(30)
+    {
+      auto c1 = w.try_reserve();
+      ASSERT_TRUE(c1);
+      c1.cancel();
+    }
+    uint32_t v10 = 10u;
+    ASSERT_TRUE(w.try_publish(&v10, 10u));
+    {
+      auto c2 = w.try_reserve();
+      ASSERT_TRUE(c2);
+      // Let destructor discard c2.
+    }
+    uint32_t v20 = 20u;
+    ASSERT_TRUE(w.try_publish(&v20, 20u));
+    {
+      auto c3 = w.try_reserve();
+      ASSERT_TRUE(c3);
+      c3.cancel();
+    }
+    uint32_t v30 = 30u;
+    ASSERT_TRUE(w.try_publish(&v30, 30u));
+
+    uint32_t out = 0u;
+    for (uint32_t exp : {10u, 20u, 30u}) {
+      ASSERT_TRUE(r_seq.try_take(&out));
+      ASSERT_EQ(out, exp);
+    }
+    ASSERT_FALSE(r_seq.try_take(&out));
+
+    // kLatest must land cleanly on 30 without getting stuck on discarded slots.
+    ASSERT_TRUE(r_lat.try_take(&out));
+    ASSERT_EQ(out, 30u);
+
+    // Dead table_lock takeover: simulate peer owner_id=4242 dying while holding table_lock.
+    Hook::poison_shm_mpmc_slot_table_lock(ring, 0x80000000u | 4242u);
+    (void)ring.reclaim_stale_owners([](uint32_t oid) noexcept { return oid == 4242u; });
+    // After takeover and unlock, a new tracked reader attaches cleanly.
+    zeroring::ShmMpmcReaderOptions g_opt{};
+    g_opt.group_id = 55u;
+    g_opt.delivery = zeroring::DeliveryMode::kStrict;
+    g_opt.owner_id = 12u;
+    Ring::Reader r_after(ring, g_opt);
+    ASSERT_TRUE(r_after.valid());
+  }
+
+  // 2) ShmMpmcVarRing: interleaved cancel() + RAII discard + dead table_lock takeover.
+  {
+    using Ring = zeroring::ShmMpmcVarRing<uint32_t, 64>;
+    zeroring::ShmMpmcVarOptions opt{};
+    opt.arena_bytes = 2048u;
+    opt.max_payload_bytes = 128u;
+    opt.queue_depth = 8u;
+    opt.max_readers = 4u;
+    opt.max_tracked_consumers = 4u;
+    opt.overflow_policy = zeroring::OverflowPolicy::kWaitAllReaders;
+    const size_t need = Ring::RequiredBufferBytes(opt);
+    std::vector<std::byte> backing(need + 128u);
+    void* ptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(backing.data()) + 63u) & ~uintptr_t{63u});
+    auto ring = Ring::CreateInPlace(ptr, need, opt);
+    ASSERT_TRUE(ring);
+
+    Ring::Writer w(ring, 1u);
+    Ring::Reader r_seq(ring, zeroring::ShmMpmcReaderOptions::Standalone(zeroring::SubscribeStart::kOldestAvailable,
+                                                                        zeroring::DeliveryMode::kStrict,
+                                                                        zeroring::ConsumePolicy::kSequential, 20u));
+    ASSERT_TRUE(r_seq.valid());
+
+    for (uint32_t i = 1u; i <= 3u; ++i) {
+      {
+        auto c = w.try_reserve(64u);
+        ASSERT_TRUE(c);
+        if (i == 2u) c.cancel();
+      }
+      ASSERT_TRUE(w.try_publish(&i, sizeof(i), i * 100u));
+    }
+
+    for (uint32_t i = 1u; i <= 3u; ++i) {
+      auto v = r_seq.try_take();
+      ASSERT_TRUE(v);
+      ASSERT_EQ(v.meta(), i * 100u);
+      uint32_t val = 0u;
+      std::memcpy(&val, v.bytes(), sizeof(val));
+      ASSERT_EQ(val, i);
+      v.release();
+    }
+    ASSERT_FALSE(r_seq.try_take());
+    ASSERT_EQ(ring.free_arena_bytes(), ring.arena_bytes());
+
+    // Dead table_lock takeover on ShmMpmcVarRing.
+    Hook::poison_shm_mpmc_var_table_lock(ring, 0x80000000u | 5353u);
+    (void)ring.reclaim_stale_owners([](uint32_t oid) noexcept { return oid == 5353u; });
+    zeroring::ShmMpmcReaderOptions g_opt{};
+    g_opt.group_id = 66u;
+    g_opt.delivery = zeroring::DeliveryMode::kStrict;
+    g_opt.owner_id = 21u;
+    Ring::Reader r_after(ring, g_opt);
+    ASSERT_TRUE(r_after.valid());
+  }
 }
 
 }  // namespace

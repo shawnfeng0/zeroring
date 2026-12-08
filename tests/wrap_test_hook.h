@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "zeroring/chunk_pool.h"
+#include "zeroring/dma_ring.h"
 #include "zeroring/latest_buffer.h"
 #include "zeroring/mpmc_ring.h"
 #include "zeroring/mpsc_ring.h"
@@ -102,7 +103,6 @@ struct WrapTestHook {
     z.claim_seq_.store(base_seq, std::memory_order_relaxed);
     z.pub_seq_.store(base_seq, std::memory_order_relaxed);
     z.pub_half_epochs_.store(half_epochs, std::memory_order_relaxed);
-    z.has_wrapped_.store(true, std::memory_order_relaxed);
     for (uint32_t i = 0; i < z.ring_cap_; ++i) {
       z.slots_[i].seq.store(base_seq - z.ring_cap_ - 1u, std::memory_order_relaxed);
     }
@@ -281,6 +281,23 @@ struct WrapTestHook {
   }
 
   template <typename MetaT, size_t LineBytes>
+  static void poison_shm_mpmc_slot_table_lock(ShmMpmcSlotRing<MetaT, LineBytes>& r, uint32_t val) noexcept {
+    r.view_.hot()->table_lock.store(val, std::memory_order_release);
+  }
+
+  template <typename MetaT, size_t LineBytes>
+  static void poison_shm_frame_pool_seq_entry(ShmFramePool<MetaT, LineBytes>& pool, uint32_t seq_idx,
+                                              uint32_t bad_packed) noexcept {
+    pool.view_.seq_at(seq_idx & pool.view_.seq_ring_mask)->slot_packed.store(bad_packed, std::memory_order_release);
+  }
+
+  template <typename MetaT, size_t LineBytes>
+  static void poison_shm_frame_pool_actual_len(ShmFramePool<MetaT, LineBytes>& pool, uint32_t slot_idx,
+                                               uint32_t bad_len) noexcept {
+    pool.view_.desc_at(slot_idx)->actual_len.store(bad_len, std::memory_order_release);
+  }
+
+  template <typename MetaT, size_t LineBytes>
   static bool call_clear_lease_ring_bit_for_seq(ShmMpmcVarRing<MetaT, LineBytes>& r, uint32_t phys_idx,
                                                 uint32_t expected_seq) noexcept {
     return ShmMpmcVarRing<MetaT, LineBytes>::ClearLeaseRingBitForSeq(r.view_.desc_at(phys_idx), expected_seq);
@@ -297,6 +314,78 @@ struct WrapTestHook {
   template <typename T, size_t LineBytes>
   static void simulate_shm_pubsub_uncommitted_claim(ShmPubSubRing<T, LineBytes>& r, uint32_t claim_units) noexcept {
     r.state_->claim_units.store(claim_units, std::memory_order_seq_cst);
+  }
+
+  template <typename FrameT, typename CacheOps, size_t DmaLineBytes>
+  static void seed_dma_spsc(DmaSpscRing<FrameT, CacheOps, DmaLineBytes>& r, uint32_t base) noexcept {
+    r.head_.store(base, std::memory_order_relaxed);
+    r.tail_.store(base, std::memory_order_relaxed);
+  }
+
+  template <typename FrameT, typename CacheOps, size_t DmaLineBytes>
+  static uint32_t dma_spsc_head(const DmaSpscRing<FrameT, CacheOps, DmaLineBytes>& r) noexcept {
+    return r.head_.load(std::memory_order_acquire);
+  }
+
+  template <typename MetaT, size_t LineBytes>
+  static void seed_shm_mpmc_slot_epoch(ShmMpmcSlotRing<MetaT, LineBytes>& r, uint32_t ep) noexcept {
+    r.view_.hot()->epoch.store(ep, std::memory_order_release);
+  }
+
+  template <typename MetaT, size_t LineBytes>
+  static void seed_shm_mpmc_var_epoch(ShmMpmcVarRing<MetaT, LineBytes>& r, uint32_t ep) noexcept {
+    r.view_.hot()->epoch.store(ep, std::memory_order_release);
+  }
+
+  template <typename MetaT, size_t LineBytes>
+  static void seed_shm_frame_pool_epoch(ShmFramePool<MetaT, LineBytes>& p, uint32_t ep) noexcept {
+    p.view_.hot()->epoch.store(ep, std::memory_order_release);
+  }
+
+  // Simulates a competing-group worker SIGKILLed mid-`ShmConsumerInflightGuard` (leaving
+  // `inflight_packed` > 0 and `safe_seq` behind `claim_seq`).
+  template <typename RingT>
+  static bool inject_shm_group_inflight_leak(RingT& r, uint32_t group_id, uint32_t delta_inflight,
+                                             uint32_t lag_safe_by = 0u) noexcept {
+    for (uint32_t i = 0u; i < r.view_.consumer_table_slots; ++i) {
+      auto* e = r.view_.consumer_at(i);
+      const uint32_t sf = e->state_flags.load(std::memory_order_acquire);
+      if (detail::ShmConsState(sf) == detail::kShmConsActive &&
+          e->group_id.load(std::memory_order_acquire) == group_id) {
+        e->inflight_packed.fetch_add(delta_inflight, std::memory_order_acq_rel);
+        if (lag_safe_by > 0u) {
+          const uint32_t cs = e->claim_seq.load(std::memory_order_acquire);
+          e->safe_seq.store((cs - lag_safe_by) & kShmSeqMask, std::memory_order_release);
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  template <typename RingT>
+  static bool read_shm_group_state(const RingT& r, uint32_t group_id, uint32_t& out_members, uint32_t& out_inflight,
+                                   uint32_t& out_claim, uint32_t& out_safe) noexcept {
+    for (uint32_t i = 0u; i < r.view_.consumer_table_slots; ++i) {
+      const auto* e = r.view_.consumer_at(i);
+      const uint32_t sf = e->state_flags.load(std::memory_order_acquire);
+      if (detail::ShmConsState(sf) == detail::kShmConsActive &&
+          e->group_id.load(std::memory_order_acquire) == group_id) {
+        out_members = detail::ShmConsMembers(sf);
+        out_inflight = e->inflight_packed.load(std::memory_order_acquire) & 0xFFFFu;
+        out_claim = e->claim_seq.load(std::memory_order_acquire);
+        out_safe = e->safe_seq.load(std::memory_order_acquire);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Simulates a dead writer leaving a ShmMpmcSlotRing slot stuck in kShmSlotWriting.
+  template <typename MetaT, size_t LineBytes>
+  static void poison_shm_mpmc_slot_writing(ShmMpmcSlotRing<MetaT, LineBytes>& r, uint32_t seq30) noexcept {
+    const uint32_t idx = seq30 & r.view_.phys_mask;
+    r.view_.slot_hdr(idx)->slot_tag.store(ShmMakeSlotTag(seq30, kShmSlotWriting), std::memory_order_release);
   }
 };
 
