@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(zeroring
-    VERSION 0.1.1
+    VERSION 0.1.2
     DESCRIPTION "A high-performance lock-free queue library"
     LANGUAGES CXX
 )

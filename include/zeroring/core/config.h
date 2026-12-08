@@ -27,7 +27,7 @@
 
 #define ZERORING_VERSION_MAJOR 0
 #define ZERORING_VERSION_MINOR 1
-#define ZERORING_VERSION_PATCH 1
+#define ZERORING_VERSION_PATCH 2
 
 #ifndef ZERORING_NODISCARD
 #if defined(__has_cpp_attribute)
