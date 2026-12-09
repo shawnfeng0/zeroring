@@ -84,8 +84,9 @@ namespace zeroring {
 #define ZERORING_ARCH_CORTEX_M 0
 #endif
 
-// Compile-time telemetry support (0/1). Disabled by default on Cortex-M to avoid 64-bit
-// atomics (__atomic_*_8) and save SRAM. Also honors legacy ZERORING_DISABLE_TELEMETRY=0/1.
+// Compile-time telemetry support (0/1). Disabled by default on all platforms to save
+// 192B of AtomicStats SRAM per queue and eliminate hot-path telemetry branches.
+// Opt in via -DZERORING_ENABLE_TELEMETRY=1 (or legacy -DZERORING_DISABLE_TELEMETRY=0).
 #ifndef ZERORING_ENABLE_TELEMETRY
 #if defined(ZERORING_DISABLE_TELEMETRY)
 #if ZERORING_DISABLE_TELEMETRY
@@ -93,10 +94,8 @@ namespace zeroring {
 #else
 #define ZERORING_ENABLE_TELEMETRY 1
 #endif
-#elif ZERORING_ARCH_CORTEX_M
-#define ZERORING_ENABLE_TELEMETRY 0
 #else
-#define ZERORING_ENABLE_TELEMETRY 1
+#define ZERORING_ENABLE_TELEMETRY 0
 #endif
 #endif
 

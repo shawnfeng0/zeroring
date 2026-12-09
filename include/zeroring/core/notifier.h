@@ -6,6 +6,7 @@
 
 #include "config.h"
 #include "sync.h"
+#include "types.h"
 
 namespace zeroring {
 
@@ -861,6 +862,93 @@ class LiteNotifier {
   ZERORING_TEST_HOOK_FRIEND
   detail::Eventcount eventcount_;
 #endif
+};
+
+/**
+ * @brief External notification & blocking-wait binding for queues that only reserve `NotifyHooks`.
+ *
+ * Keeps `LiteNotifier`s (OS futex / condvar / RTOS semaphores) completely OUTSIDE the queue
+ * so pure non-blocking / polling / custom-EventLoop topics pay zero notifier RAM or OS handles.
+ */
+class RingNotifyBinding {
+ public:
+  RingNotifyBinding() noexcept {
+    hooks_.on_publish = &OnPublishThunk;
+    hooks_.on_space = &OnSpaceThunk;
+    hooks_.wait_data = &WaitDataThunk;
+    hooks_.wait_space = &WaitSpaceThunk;
+    hooks_.ctx = this;
+  }
+
+  RingNotifyBinding(const RingNotifyBinding&) = delete;
+  RingNotifyBinding& operator=(const RingNotifyBinding&) = delete;
+
+  const NotifyHooks* hooks() const noexcept { return &hooks_; }
+  LiteNotifier& data_notifier() noexcept { return data_notifier_; }
+  LiteNotifier& space_notifier() noexcept { return space_notifier_; }
+
+  template <typename Predicate>
+  void wait_data(Predicate&& pred) {
+    data_notifier_.wait(std::forward<Predicate>(pred));
+  }
+
+  template <typename Rep, typename Period, typename Predicate>
+  bool wait_data_for(const std::chrono::duration<Rep, Period>& timeout, Predicate&& pred) {
+    return data_notifier_.wait_for(timeout, std::forward<Predicate>(pred));
+  }
+
+  template <typename Predicate>
+  bool wait_data_until(std::chrono::steady_clock::time_point deadline, Predicate&& pred) {
+    return data_notifier_.wait_until(deadline, std::forward<Predicate>(pred));
+  }
+
+  template <typename Predicate>
+  void wait_space(Predicate&& pred) {
+    space_notifier_.wait(std::forward<Predicate>(pred));
+  }
+
+  template <typename Rep, typename Period, typename Predicate>
+  bool wait_space_for(const std::chrono::duration<Rep, Period>& timeout, Predicate&& pred) {
+    return space_notifier_.wait_for(timeout, std::forward<Predicate>(pred));
+  }
+
+  template <typename Predicate>
+  bool wait_space_until(std::chrono::steady_clock::time_point deadline, Predicate&& pred) {
+    return space_notifier_.wait_until(deadline, std::forward<Predicate>(pred));
+  }
+
+  void notify_data() noexcept { data_notifier_.notify_all(); }
+  void notify_space() noexcept { space_notifier_.notify_all(); }
+
+ private:
+  static void OnPublishThunk(void* ctx) noexcept {
+    static_cast<RingNotifyBinding*>(ctx)->data_notifier_.notify_all();
+  }
+  static void OnSpaceThunk(void* ctx) noexcept {
+    static_cast<RingNotifyBinding*>(ctx)->space_notifier_.notify_all();
+  }
+  static bool WaitDataThunk(void* ctx, NotifyHooks::WaitPredFn pred, void* pred_ctx, int64_t timeout_ns) {
+    auto* self = static_cast<RingNotifyBinding*>(ctx);
+    auto wrap = [&]() noexcept { return pred(pred_ctx); };
+    if (timeout_ns < 0) {
+      self->data_notifier_.wait(wrap);
+      return true;
+    }
+    return self->data_notifier_.wait_for(std::chrono::nanoseconds(timeout_ns), wrap);
+  }
+  static bool WaitSpaceThunk(void* ctx, NotifyHooks::WaitPredFn pred, void* pred_ctx, int64_t timeout_ns) {
+    auto* self = static_cast<RingNotifyBinding*>(ctx);
+    auto wrap = [&]() noexcept { return pred(pred_ctx); };
+    if (timeout_ns < 0) {
+      self->space_notifier_.wait(wrap);
+      return true;
+    }
+    return self->space_notifier_.wait_for(std::chrono::nanoseconds(timeout_ns), wrap);
+  }
+
+  NotifyHooks hooks_{};
+  LiteNotifier data_notifier_{};
+  LiteNotifier space_notifier_{};
 };
 
 }  // namespace zeroring

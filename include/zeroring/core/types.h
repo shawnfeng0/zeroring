@@ -231,6 +231,21 @@ struct AtomicStats {
 
 }  // namespace detail
 
+// Reserved notification hook interface for all lock-free rings.
+// Queues do NOT own any OS notifier, semaphore, futex, or condvar;
+// upper layers (e.g. umx::EventLoop, RTOS semaphore, or RingNotifyBinding) attach
+// callbacks externally via `options.notify_hooks` or `ring.set_notify_hooks(...)`.
+struct NotifyHooks {
+  using WaitPredFn = bool (*)(void* pred_ctx) noexcept;
+
+  void (*on_publish)(void* ctx) noexcept = nullptr;  // invoked after frame commit / close
+  void (*on_space)(void* ctx) noexcept = nullptr;    // invoked after space reclaim / pin release / close
+  // Optional external blocking wait hooks (timeout_ns < 0 means wait forever; returns true if pred became true).
+  bool (*wait_data)(void* ctx, WaitPredFn pred, void* pred_ctx, int64_t timeout_ns) = nullptr;
+  bool (*wait_space)(void* ctx, WaitPredFn pred, void* pred_ctx, int64_t timeout_ns) = nullptr;
+  void* ctx = nullptr;
+};
+
 // Shared options inherited by all concrete ring option structs.
 struct CommonOptions {
   WaitStrategy wait_strategy{WaitStrategy::kPark};
@@ -242,11 +257,8 @@ struct CommonOptions {
   std::chrono::nanoseconds park_duration{std::chrono::microseconds(50)};
   bool enable_notify{true};
   // Optional high-watermark batch wakeup threshold in bytes (0 = notify on every publish).
-  // When > 0, producers accumulate committed bytes locally and only signal consumers once
-  // reaching min(notify_watermark_bytes, capacity / 2), or unconditionally on full-ring
-  // backpressure, flush(), notify_consumers(), or close(). Ideal for async logging paired
-  // with timed consumer reads (read_for / pop_batch_for).
   size_t notify_watermark_bytes{0};
+  const NotifyHooks* notify_hooks{nullptr};  // Optional external notification hooks (queues own no notifier)
   MemoryResource* memory{DefaultMemoryResource()};
   void* external_buffer{nullptr};
   size_t external_bytes{0};

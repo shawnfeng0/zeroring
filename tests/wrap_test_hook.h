@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "zeroring/chunk_pool.h"
+#include "zeroring/core/notifier.h"
 #include "zeroring/dma_ring.h"
 #include "zeroring/latest_buffer.h"
 #include "zeroring/mpmc_ring.h"

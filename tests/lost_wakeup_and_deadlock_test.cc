@@ -268,9 +268,10 @@ TEST(LostWakeupAndDeadlockTest, EventcountMixedUntimedAndTimedSplitEpochInterlea
 TEST(LostWakeupAndDeadlockTest, QueueMissedBroadcastOnTruncatedFrameAndCancelledCloseNeverDeadlocks) {
   // 4A. PubSubRing::Subscriber::read(small_buf, 1) + missed broadcast on 4-elem truncated frame
   {
+    zeroring::RingNotifyBinding notify_binding;
     zeroring::PubSubOptions opt{};
     opt.capacity = 64u;
-    opt.enable_notify = true;
+    opt.notify_hooks = notify_binding.hooks();
     auto ring = zeroring::PubSubRing<uint32_t>::Create(opt);
     zeroring::PubSubRing<uint32_t>::Publisher pub(ring);
     zeroring::PubSubRing<uint32_t>::Subscriber sub(ring, zeroring::SubscribeStart::kOldestAvailable);
@@ -303,9 +304,10 @@ TEST(LostWakeupAndDeadlockTest, QueueMissedBroadcastOnTruncatedFrameAndCancelled
 
   // 4B. MpmcRing::Subscriber::read(small_buf, 1) + missed broadcast on 4-elem truncated frame
   {
+    zeroring::RingNotifyBinding notify_binding;
     zeroring::MpmcOptions opt{};
     opt.capacity = 64u;
-    opt.enable_notify = true;
+    opt.notify_hooks = notify_binding.hooks();
     auto ring = zeroring::MpmcRing<uint32_t>::Create(opt);
     zeroring::MpmcRing<uint32_t>::Producer prod(ring);
     zeroring::MpmcRing<uint32_t>::Subscriber sub(ring, zeroring::SubscribeStart::kOldestAvailable);
@@ -338,9 +340,10 @@ TEST(LostWakeupAndDeadlockTest, QueueMissedBroadcastOnTruncatedFrameAndCancelled
 
   // 4C. MpscRing::Consumer::read() + contended `SKIP` cancel + `close()` in Missed-Broadcast Window
   {
+    zeroring::RingNotifyBinding notify_binding;
     zeroring::MpscOptions opt{};
     opt.capacity_bytes = 128u;
-    opt.enable_notify = true;
+    opt.notify_hooks = notify_binding.hooks();
     auto ring = zeroring::MpscRing<uint32_t>::Create(opt);
     zeroring::MpscRing<uint32_t>::Producer p1(ring);
     zeroring::MpscRing<uint32_t>::Producer p2(ring);

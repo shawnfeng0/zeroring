@@ -20,12 +20,12 @@
 
 #include "core/concepts.h"
 #include "core/math.h"
-#include "core/notifier.h"
+#include "core/notify_hooks.h"
+#include "core/shared_handle.h"
 #include "core/spsc_core.h"
 #include "core/storage.h"
 #include "core/sync.h"
 #include "core/types.h"
-#include "core/waiter.h"
 
 namespace zeroring {
 
@@ -89,7 +89,7 @@ class ShardedMpscRing {
   class Producer {
    public:
     explicit Producer(const std::shared_ptr<ShardedMpscRing>& ring) noexcept
-        : ring_(ring), raw_(ring.get()), shard_(ring ? ring->acquire_shard() : nullptr) {}
+        : raw_(ring.get()), shard_(ring ? ring->acquire_shard() : nullptr) {}
 
     explicit Producer(ShardedMpscRing& ring) noexcept : raw_(&ring), shard_(ring.acquire_shard()) {}
 
@@ -138,8 +138,7 @@ class ShardedMpscRing {
                             count > static_cast<size_t>(shard_->core.capacity()))) {
         return {};
       }
-      return raw_->waiter_.template wait_forever<Reservation>(
-          raw_->cons_notifier_, [&]() noexcept { return try_reserve(count); },
+      return raw_->notify_.template wait_space_forever<Reservation>([&]() noexcept { return try_reserve(count); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -149,8 +148,7 @@ class ShardedMpscRing {
                             count > static_cast<size_t>(shard_->core.capacity()))) {
         return {};
       }
-      return raw_->waiter_.template wait_for<Reservation>(
-          raw_->cons_notifier_, timeout, [&]() noexcept { return try_reserve(count); },
+      return raw_->notify_.template wait_space_for<Reservation>(timeout, [&]() noexcept { return try_reserve(count); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -160,8 +158,7 @@ class ShardedMpscRing {
                             count > static_cast<size_t>(shard_->core.capacity()))) {
         return {};
       }
-      return raw_->waiter_.template wait_until<Reservation>(
-          raw_->cons_notifier_, deadline, [&]() noexcept { return try_reserve(count); },
+      return raw_->notify_.template wait_space_until<Reservation>(deadline, [&]() noexcept { return try_reserve(count); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -228,8 +225,8 @@ class ShardedMpscRing {
 
         detail::CopyConstructRange(shard_->core.slot(plan.data_offset), values, count, []() noexcept {});
         shard_->core.publish_commit(plan.start_index, need, plan.wrapped);
-        if (ZERORING_UNLIKELY(r.enable_notify_)) {
-          r.prod_notifier_.notify_all();
+        if (ZERORING_UNLIKELY(r.notify_.has_hooks())) {
+          r.notify_.notify_data();
         }
         if (ZERORING_UNLIKELY(r.stats_enabled_)) {
           r.stats_.on_reserve_ok();
@@ -253,8 +250,7 @@ class ShardedMpscRing {
                             bytes > static_cast<size_t>(shard_->core.capacity()))) {
         return false;
       }
-      return raw_->waiter_.template wait_for<bool>(
-          raw_->cons_notifier_, timeout, [&]() noexcept { return try_write_bytes(src, bytes); },
+      return raw_->notify_.template wait_space_for<bool>(timeout, [&]() noexcept { return try_write_bytes(src, bytes); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -266,8 +262,7 @@ class ShardedMpscRing {
                             bytes > static_cast<size_t>(shard_->core.capacity()))) {
         return;
       }
-      (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->cons_notifier_, [&]() noexcept { return try_write_bytes(src, bytes); },
+      (void)raw_->notify_.template wait_space_forever<bool>([&]() noexcept { return try_write_bytes(src, bytes); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -286,12 +281,11 @@ class ShardedMpscRing {
       if (raw_ == nullptr || shard_ == nullptr) return false;
       auto& r = *raw_;
       std::atomic_thread_fence(std::memory_order_release);
-      if (r.waiter_.enable_notify()) {
-        r.prod_notifier_.notify_all();
+      if (r.notify_.has_hooks()) {
+        r.notify_.notify_data();
       }
       const uint32_t target = shard_->core.load_in_acquire();
-      return r.waiter_.template wait_for<bool>(
-          r.cons_notifier_, timeout,
+      return r.notify_.template wait_space_for<bool>(timeout,
           [&]() noexcept { return !core::IsPosBehind(shard_->core.load_out_acquire(), target); },
           []() noexcept { return false; }, nullptr);
     }
@@ -312,8 +306,8 @@ class ShardedMpscRing {
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.on_reserve_fail();
         return false;
       }
-      if (ZERORING_UNLIKELY(r.enable_notify_)) {
-        r.prod_notifier_.notify_all();
+      if (ZERORING_UNLIKELY(r.notify_.has_hooks())) {
+        r.notify_.notify_data();
       }
       if (ZERORING_UNLIKELY(r.stats_enabled_)) {
         r.stats_.on_reserve_ok();
@@ -322,7 +316,6 @@ class ShardedMpscRing {
       return true;
     }
 
-    std::shared_ptr<ShardedMpscRing> ring_;
     ShardedMpscRing* raw_{nullptr};
     Shard* shard_{nullptr};
   };
@@ -332,7 +325,7 @@ class ShardedMpscRing {
   // ---------------------------------------------------------------------------
   class Consumer {
    public:
-    explicit Consumer(const std::shared_ptr<ShardedMpscRing>& ring) noexcept : ring_(ring), raw_(ring.get()) {}
+    explicit Consumer(const std::shared_ptr<ShardedMpscRing>& ring) noexcept : raw_(ring.get()) {}
 
     explicit Consumer(ShardedMpscRing& ring) noexcept : raw_(&ring) {}
 
@@ -375,22 +368,19 @@ class ShardedMpscRing {
 
     Batch read() noexcept {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return {};
-      return raw_->waiter_.template wait_forever<Batch>(
-          raw_->prod_notifier_, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_forever<Batch>([&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     Batch read_for(std::chrono::nanoseconds timeout) noexcept {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return {};
-      return raw_->waiter_.template wait_for<Batch>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_for<Batch>(timeout, [&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     Batch read_until(std::chrono::steady_clock::time_point deadline) noexcept {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return {};
-      return raw_->waiter_.template wait_until<Batch>(
-          raw_->prod_notifier_, deadline, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_until<Batch>(deadline, [&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
@@ -398,8 +388,7 @@ class ShardedMpscRing {
     Batch pop_batch_for(std::chrono::nanoseconds timeout, WakePred&& wake_pred) noexcept {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return {};
       bool woke_by_pred = false;
-      auto batch = raw_->waiter_.template wait_for<Batch>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_read(); },
+      auto batch = raw_->notify_.template wait_data_for<Batch>(timeout, [&]() noexcept { return try_read(); },
           [&]() noexcept {
             if (is_drained_and_closed()) return true;
             if (static_cast<bool>(wake_pred())) {
@@ -431,8 +420,8 @@ class ShardedMpscRing {
         idx = (idx + 1u == hw) ? 0u : (idx + 1u);
         if (s->core.try_pop_one(out, s->cached_in, s->cached_last)) {
           rr_cursor_ = idx;
-          if (ZERORING_UNLIKELY(r.enable_notify_)) {
-            r.cons_notifier_.notify_all();
+          if (ZERORING_UNLIKELY(r.notify_.has_hooks())) {
+            r.notify_.notify_space();
           }
           if (ZERORING_UNLIKELY(r.stats_enabled_)) {
             r.stats_.spsc_on_read_ok(1);
@@ -449,17 +438,14 @@ class ShardedMpscRing {
     bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept(
         ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return false;
-      return raw_->waiter_.template wait_for<bool>(
-          raw_->prod_notifier_, timeout,
+      return raw_->notify_.template wait_data_for<bool>(timeout,
           [&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     void pop(T& out) {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return;
-      (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->prod_notifier_,
-          [&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
+      (void)raw_->notify_.template wait_data_forever<bool>([&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
@@ -469,7 +455,6 @@ class ShardedMpscRing {
       return r.closed_.load(std::memory_order_acquire) && r.empty();
     }
 
-    std::shared_ptr<ShardedMpscRing> ring_;
     ShardedMpscRing* raw_{nullptr};
     uint32_t rr_cursor_{0};
     bool read_active_{false};
@@ -494,6 +479,9 @@ class ShardedMpscRing {
                                 "zeroring::ShardedMpscRing backing allocation exceeds size_t");
   }
 
+  using SharedProducer = SharedHandle<ShardedMpscRing, Producer>;
+  using SharedConsumer = SharedHandle<ShardedMpscRing, Consumer>;
+
   static std::shared_ptr<ShardedMpscRing> Create(const ShardedMpscOptions& options = ShardedMpscOptions{}) {
     return std::shared_ptr<ShardedMpscRing>(new ShardedMpscRing(options));
   }
@@ -502,13 +490,12 @@ class ShardedMpscRing {
       : num_shards_(NormalizeShardCount(options.num_shards)),
         shard_cap_(NormalizeShardCapacity(options.shard_capacity)),
         slice_bytes_(ComputeShardSliceBytes(options.shard_capacity)),
-        enable_notify_(options.enable_notify),
         stats_enabled_(options.telemetry != TelemetryLevel::kOff),
         arena_(options.memory,
                core::CheckedSizeMul(static_cast<size_t>(num_shards_), slice_bytes_,
                                     "zeroring::ShardedMpscRing backing allocation exceeds size_t"),
                kSliceAlign, options.external_buffer, options.external_bytes),
-        waiter_(options),
+        notify_(options.notify_hooks),
         stats_(options.telemetry) {
     for (uint32_t i = 0; i < num_shards_; ++i) {
       T* slice_ptr = reinterpret_cast<T*>(arena_.data() + static_cast<size_t>(i) * slice_bytes_);
@@ -527,9 +514,8 @@ class ShardedMpscRing {
 
   void close() noexcept {
     const bool was_closed = closed_.exchange(true, std::memory_order_acq_rel);
-    if (!was_closed && waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-      cons_notifier_.notify_all();
+    if (!was_closed) {
+      notify_.notify_all();
     }
   }
 
@@ -554,18 +540,18 @@ class ShardedMpscRing {
   size_t total_capacity() const noexcept { return static_cast<size_t>(shard_cap_) * num_shards_; }
   QueueStats stats() const noexcept { return stats_.snapshot(); }
 
+  void set_notify_hooks(const NotifyHooks* hooks) noexcept { notify_.set(hooks); }
+  const NotifyHooks* notify_hooks() const noexcept { return notify_.get(); }
+
   bool flush(std::chrono::nanoseconds timeout = std::chrono::seconds(1)) noexcept {
     std::atomic_thread_fence(std::memory_order_release);
-    if (waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-    }
+    notify_.notify_data();
     const uint32_t hw = high_water_.load(std::memory_order_acquire);
     uint32_t targets[MaxProducers]{};
     for (uint32_t i = 0u; i < hw; ++i) {
       targets[i] = shard_at(i)->core.load_in_acquire();
     }
-    return waiter_.template wait_for<bool>(
-        cons_notifier_, timeout,
+    return notify_.template wait_space_for<bool>(timeout,
         [&]() noexcept {
           for (uint32_t i = 0u; i < hw; ++i) {
             if (core::IsPosBehind(shard_at(i)->core.load_out_acquire(), targets[i])) {
@@ -577,24 +563,9 @@ class ShardedMpscRing {
         []() noexcept { return false; }, nullptr);
   }
 
-  void notify_consumers() noexcept {
-    if (waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-    }
-  }
-
-  void notify_producers() noexcept {
-    if (waiter_.enable_notify()) {
-      cons_notifier_.notify_all();
-    }
-  }
-
-  void notify() noexcept {
-    if (waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-      cons_notifier_.notify_all();
-    }
-  }
+  void notify_consumers() noexcept { notify_.notify_data(); }
+  void notify_producers() noexcept { notify_.notify_space(); }
+  void notify() noexcept { notify_.notify_all(); }
 
  private:
   friend Reservation;
@@ -609,8 +580,8 @@ class ShardedMpscRing {
     s->reserve_active.store(false, std::memory_order_release);
     s->state.fetch_and(~kBitReserve, std::memory_order_release);
 
-    if (ZERORING_LIKELY(committable > 0u) && ZERORING_UNLIKELY(enable_notify_)) {
-      prod_notifier_.notify_all();
+    if (ZERORING_LIKELY(committable > 0u)) {
+      notify_.notify_data();
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
       stats_.on_commit(committable);
@@ -627,8 +598,8 @@ class ShardedMpscRing {
 
   void on_spsc_batch_release(Shard* s, uint32_t end_index) noexcept {
     s->core.publish_release(end_index);
-    if (ZERORING_UNLIKELY(enable_notify_)) {
-      cons_notifier_.notify_all();
+    if (ZERORING_UNLIKELY(notify_.has_hooks())) {
+      notify_.notify_space();
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
       stats_.spsc_on_release();
@@ -686,7 +657,6 @@ class ShardedMpscRing {
   const uint32_t num_shards_;
   const uint32_t shard_cap_;
   const size_t slice_bytes_;
-  const bool enable_notify_;
   const bool stats_enabled_;
   std::atomic<bool> closed_{false};
   std::atomic<uint32_t> high_water_{0};
@@ -694,10 +664,7 @@ class ShardedMpscRing {
 
   alignas(Shard) std::byte shards_storage_[sizeof(Shard) * MaxProducers];
 
-  ZERORING_CACHELINE_ALIGN LiteNotifier prod_notifier_;
-  ZERORING_CACHELINE_ALIGN LiteNotifier cons_notifier_;
-
-  detail::Waiter waiter_;
+  detail::NotifyHookHelper notify_{};
   detail::AtomicStats stats_;
 };
 

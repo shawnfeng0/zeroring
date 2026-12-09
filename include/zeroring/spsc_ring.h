@@ -18,12 +18,12 @@
 
 #include "core/concepts.h"
 #include "core/math.h"
-#include "core/notifier.h"
+#include "core/notify_hooks.h"
+#include "core/shared_handle.h"
 #include "core/spsc_core.h"
 #include "core/storage.h"
 #include "core/sync.h"
 #include "core/types.h"
-#include "core/waiter.h"
 
 namespace zeroring {
 
@@ -55,7 +55,7 @@ class SpscRing {
   class Producer {
    public:
     explicit Producer(const std::shared_ptr<SpscRing>& ring) noexcept
-        : ring_(ring), raw_(ring.get()), cached_out_(ring ? ring->core_.load_out_acquire() : 0u) {}
+        : raw_(ring.get()), cached_out_(ring ? ring->core_.load_out_acquire() : 0u) {}
 
     explicit Producer(SpscRing& ring) noexcept : raw_(&ring), cached_out_(ring.core_.load_out_acquire()) {}
 
@@ -81,8 +81,8 @@ class SpscRing {
 
       typename detail::SpscCore<T>::ReservePlan plan;
       if (ZERORING_UNLIKELY(!r.core_.plan_reserve(static_cast<uint32_t>(count), cached_out_, plan))) {
-        if (ZERORING_UNLIKELY(r.enable_notify_ && r.notify_watermark_mask_ != 0u)) {
-          r.prod_notifier_.notify_all();
+        if (ZERORING_UNLIKELY(r.notify_watermark_mask_ != 0u)) {
+          r.notify_.notify_data();
         }
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_reserve_fail();
         return {};
@@ -99,8 +99,7 @@ class SpscRing {
                             count > static_cast<size_t>(raw_->core_.capacity()))) {
         return {};
       }
-      return raw_->waiter_.template wait_forever<Reservation>(
-          raw_->cons_notifier_, [&]() noexcept { return try_reserve(count); },
+      return raw_->notify_.template wait_space_forever<Reservation>([&]() noexcept { return try_reserve(count); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -109,8 +108,7 @@ class SpscRing {
                             count > static_cast<size_t>(raw_->core_.capacity()))) {
         return {};
       }
-      return raw_->waiter_.template wait_for<Reservation>(
-          raw_->cons_notifier_, timeout, [&]() noexcept { return try_reserve(count); },
+      return raw_->notify_.template wait_space_for<Reservation>(timeout, [&]() noexcept { return try_reserve(count); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -119,8 +117,7 @@ class SpscRing {
                             count > static_cast<size_t>(raw_->core_.capacity()))) {
         return {};
       }
-      return raw_->waiter_.template wait_until<Reservation>(
-          raw_->cons_notifier_, deadline, [&]() noexcept { return try_reserve(count); },
+      return raw_->notify_.template wait_space_until<Reservation>(deadline, [&]() noexcept { return try_reserve(count); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -179,8 +176,8 @@ class SpscRing {
         const uint32_t need = static_cast<uint32_t>(count);
         typename detail::SpscCore<T>::ReservePlan plan;
         if (ZERORING_UNLIKELY(!r.core_.plan_reserve(need, cached_out_, plan))) {
-          if (ZERORING_UNLIKELY(r.enable_notify_ && r.notify_watermark_mask_ != 0u)) {
-            r.prod_notifier_.notify_all();
+          if (ZERORING_UNLIKELY(r.notify_watermark_mask_ != 0u)) {
+            r.notify_.notify_data();
           }
           if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_reserve_fail();
           return false;
@@ -219,8 +216,8 @@ class SpscRing {
         }
       });
       if (written == 0u) {
-        if (ZERORING_UNLIKELY(r.enable_notify_ && r.notify_watermark_mask_ != 0u)) {
-          r.prod_notifier_.notify_all();
+        if (ZERORING_UNLIKELY(r.notify_watermark_mask_ != 0u)) {
+          r.notify_.notify_data();
         }
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_reserve_fail();
         return 0u;
@@ -254,8 +251,7 @@ class SpscRing {
                             bytes > static_cast<size_t>(raw_->core_.capacity()))) {
         return false;
       }
-      return raw_->waiter_.template wait_for<bool>(
-          raw_->cons_notifier_, timeout, [&]() noexcept { return try_write_bytes(src, bytes); },
+      return raw_->notify_.template wait_space_for<bool>(timeout, [&]() noexcept { return try_write_bytes(src, bytes); },
           [&]() noexcept { return raw_->is_closed(); }, &raw_->stats_);
     }
 
@@ -266,8 +262,7 @@ class SpscRing {
                             bytes > static_cast<size_t>(raw_->core_.capacity()))) {
         return;
       }
-      (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->cons_notifier_, [&]() noexcept { return try_write_bytes(src, bytes); },
+      (void)raw_->notify_.template wait_space_forever<bool>([&]() noexcept { return try_write_bytes(src, bytes); },
           [&]() noexcept { return raw_->is_closed(); }, &raw_->stats_);
     }
 
@@ -295,8 +290,8 @@ class SpscRing {
       }
       const uint32_t prev_in = r.core_.load_in_acquire();
       if (ZERORING_UNLIKELY(!r.core_.try_push_trivial_one(std::forward<U>(value), cached_out_))) {
-        if (ZERORING_UNLIKELY(r.enable_notify_ && r.notify_watermark_mask_ != 0u)) {
-          r.prod_notifier_.notify_all();
+        if (ZERORING_UNLIKELY(r.notify_watermark_mask_ != 0u)) {
+          r.notify_.notify_data();
         }
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_reserve_fail();
         return false;
@@ -309,7 +304,6 @@ class SpscRing {
       return true;
     }
 
-    std::shared_ptr<SpscRing> ring_;
     SpscRing* raw_{nullptr};
     uint32_t cached_out_{0};
     bool reserve_active_{false};
@@ -321,8 +315,7 @@ class SpscRing {
   class Consumer {
    public:
     explicit Consumer(const std::shared_ptr<SpscRing>& ring) noexcept
-        : ring_(ring),
-          raw_(ring.get()),
+        : raw_(ring.get()),
           cached_in_(ring ? ring->core_.load_in_acquire() : 0u),
           cached_last_(ring ? ring->core_.load_last_relaxed() : 0u) {}
 
@@ -357,22 +350,19 @@ class SpscRing {
 
     Batch read() noexcept {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return {};
-      return raw_->waiter_.template wait_forever<Batch>(
-          raw_->prod_notifier_, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_forever<Batch>([&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     Batch read_for(std::chrono::nanoseconds timeout) noexcept {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return {};
-      return raw_->waiter_.template wait_for<Batch>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_for<Batch>(timeout, [&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     Batch read_until(std::chrono::steady_clock::time_point deadline) noexcept {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return {};
-      return raw_->waiter_.template wait_until<Batch>(
-          raw_->prod_notifier_, deadline, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_until<Batch>(deadline, [&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
@@ -380,8 +370,7 @@ class SpscRing {
     Batch pop_batch_for(std::chrono::nanoseconds timeout, WakePred&& wake_pred) noexcept {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return {};
       bool woke_by_pred = false;
-      auto batch = raw_->waiter_.template wait_for<Batch>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_read(); },
+      auto batch = raw_->notify_.template wait_data_for<Batch>(timeout, [&]() noexcept { return try_read(); },
           [&]() noexcept {
             if (is_drained_and_closed()) return true;
             if (static_cast<bool>(wake_pred())) {
@@ -405,8 +394,8 @@ class SpscRing {
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_read_empty();
         return false;
       }
-      if (ZERORING_UNLIKELY(r.enable_notify_)) {
-        r.cons_notifier_.notify_all();
+      if (ZERORING_UNLIKELY(r.notify_.has_hooks())) {
+        r.notify_.notify_space();
       }
       if (ZERORING_UNLIKELY(r.stats_enabled_)) {
         r.stats_.spsc_on_read_ok(1);
@@ -426,8 +415,8 @@ class SpscRing {
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_read_empty();
         return 0;
       }
-      if (ZERORING_UNLIKELY(r.enable_notify_)) {
-        r.cons_notifier_.notify_all();
+      if (ZERORING_UNLIKELY(r.notify_.has_hooks())) {
+        r.notify_.notify_space();
       }
       if (ZERORING_UNLIKELY(r.stats_enabled_)) {
         r.stats_.spsc_on_read_ok(n);
@@ -448,8 +437,8 @@ class SpscRing {
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.spsc_on_read_empty();
         return 0u;
       }
-      if (ZERORING_UNLIKELY(r.enable_notify_)) {
-        r.cons_notifier_.notify_all();
+      if (ZERORING_UNLIKELY(r.notify_.has_hooks())) {
+        r.notify_.notify_space();
       }
       if (ZERORING_UNLIKELY(r.stats_enabled_)) {
         r.stats_.spsc_on_read_ok(n);
@@ -467,17 +456,14 @@ class SpscRing {
     bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept(
         ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return false;
-      return raw_->waiter_.template wait_for<bool>(
-          raw_->prod_notifier_, timeout,
+      return raw_->notify_.template wait_data_for<bool>(timeout,
           [&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     void pop(T& out) {
       if (ZERORING_UNLIKELY(raw_ == nullptr || read_active_)) return;
-      (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->prod_notifier_,
-          [&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
+      (void)raw_->notify_.template wait_data_forever<bool>([&]() noexcept(noexcept(try_pop(out))) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
@@ -487,7 +473,6 @@ class SpscRing {
       return r.closed_.load(std::memory_order_acquire) && r.core_.empty();
     }
 
-    std::shared_ptr<SpscRing> ring_;
     SpscRing* raw_{nullptr};
     uint32_t cached_in_{0};
     uint32_t cached_last_{0};
@@ -507,20 +492,22 @@ class SpscRing {
                                 "zeroring::SpscRing backing allocation exceeds size_t");
   }
 
+  using SharedProducer = SharedHandle<SpscRing, Producer>;
+  using SharedConsumer = SharedHandle<SpscRing, Consumer>;
+
   static std::shared_ptr<SpscRing> Create(const SpscOptions& options = SpscOptions{}) {
     return std::shared_ptr<SpscRing>(new SpscRing(options));
   }
 
   explicit SpscRing(const SpscOptions& options = SpscOptions{})
       : capacity_(NormalizeCapacity(options.capacity)),
-        enable_notify_(options.enable_notify),
         notify_watermark_mask_(NormalizeWatermarkMask(options.notify_watermark_bytes, capacity_)),
         stats_enabled_(options.telemetry != TelemetryLevel::kOff),
         arena_(options.memory,
                core::CheckedSizeMul(sizeof(T), capacity_, "zeroring::SpscRing backing allocation exceeds size_t"),
                alignof(T), options.external_buffer, options.external_bytes),
         core_(capacity_, reinterpret_cast<T*>(arena_.data())),
-        waiter_(options),
+        notify_(options.notify_hooks),
         stats_(options.telemetry) {}
 
   ~SpscRing() noexcept = default;
@@ -530,9 +517,8 @@ class SpscRing {
 
   void close() noexcept {
     const bool was_closed = closed_.exchange(true, std::memory_order_acq_rel);
-    if (!was_closed && waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-      cons_notifier_.notify_all();
+    if (!was_closed) {
+      notify_.notify_all();
     }
   }
 
@@ -542,35 +528,20 @@ class SpscRing {
   size_t capacity() const noexcept { return capacity_; }
   QueueStats stats() const noexcept { return stats_.snapshot(); }
 
+  void set_notify_hooks(const NotifyHooks* hooks) noexcept { notify_.set(hooks); }
+  const NotifyHooks* notify_hooks() const noexcept { return notify_.get(); }
+
   bool flush(std::chrono::nanoseconds timeout = std::chrono::seconds(1)) noexcept {
     std::atomic_thread_fence(std::memory_order_release);
-    if (waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-    }
+    notify_.notify_data();
     const uint32_t target = core_.load_in_acquire();
-    return waiter_.template wait_for<bool>(
-        cons_notifier_, timeout, [&]() noexcept { return !core::IsPosBehind(core_.load_out_acquire(), target); },
+    return notify_.template wait_space_for<bool>(timeout, [&]() noexcept { return !core::IsPosBehind(core_.load_out_acquire(), target); },
         []() noexcept { return false; }, nullptr);
   }
 
-  void notify_consumers() noexcept {
-    if (waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-    }
-  }
-
-  void notify_producers() noexcept {
-    if (waiter_.enable_notify()) {
-      cons_notifier_.notify_all();
-    }
-  }
-
-  void notify() noexcept {
-    if (waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-      cons_notifier_.notify_all();
-    }
-  }
+  void notify_consumers() noexcept { notify_.notify_data(); }
+  void notify_producers() noexcept { notify_.notify_space(); }
+  void notify() noexcept { notify_.notify_all(); }
 
  private:
   ZERORING_TEST_HOOK_FRIEND
@@ -585,8 +556,8 @@ class SpscRing {
     }
     if (ZERORING_LIKELY(committable > 0u)) {
       core_.publish_commit(start_index, committable, wrapped);
-      if (ZERORING_UNLIKELY(enable_notify_)) {
-        prod_notifier_.notify_all();
+      if (ZERORING_UNLIKELY(notify_.has_hooks())) {
+        notify_.notify_data();
       }
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
@@ -605,8 +576,8 @@ class SpscRing {
 
   void on_spsc_batch_release(uint32_t end_index) noexcept {
     core_.publish_release(end_index);
-    if (ZERORING_UNLIKELY(enable_notify_)) {
-      cons_notifier_.notify_all();
+    if (ZERORING_UNLIKELY(notify_.has_hooks())) {
+      notify_.notify_space();
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
       stats_.spsc_on_release();
@@ -632,26 +603,22 @@ class SpscRing {
   }
 
   void maybe_notify_publish(uint32_t prev_pos, uint32_t next_pos) noexcept {
-    if (ZERORING_UNLIKELY(enable_notify_)) {
+    if (ZERORING_UNLIKELY(notify_.has_hooks())) {
       if (ZERORING_LIKELY(notify_watermark_mask_ == 0u) ||
           ((next_pos & notify_watermark_mask_) != (prev_pos & notify_watermark_mask_))) {
-        prod_notifier_.notify_all();
+        notify_.notify_data();
       }
     }
   }
 
   const uint32_t capacity_;
-  const bool enable_notify_;
   const uint32_t notify_watermark_mask_;
   const bool stats_enabled_;
   std::atomic<bool> closed_{false};
   detail::ArenaBuffer arena_;
   detail::SpscCore<T> core_;
 
-  ZERORING_CACHELINE_ALIGN LiteNotifier prod_notifier_;
-  ZERORING_CACHELINE_ALIGN LiteNotifier cons_notifier_;
-
-  detail::Waiter waiter_;
+  detail::NotifyHookHelper notify_{};
   detail::AtomicStats stats_;
 };
 

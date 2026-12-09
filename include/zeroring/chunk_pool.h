@@ -18,11 +18,11 @@
 #include <utility>
 
 #include "core/math.h"
-#include "core/notifier.h"
+#include "core/notify_hooks.h"
+#include "core/shared_handle.h"
 #include "core/storage.h"
 #include "core/sync.h"
 #include "core/types.h"
-#include "core/waiter.h"
 
 namespace zeroring {
 
@@ -551,6 +551,7 @@ struct ZeroCopyBroadcastOptions {
 #endif
   std::chrono::nanoseconds park_duration{std::chrono::microseconds(50)};
   bool enable_notify{true};
+  const NotifyHooks* notify_hooks{nullptr};
   MemoryResource* memory{DefaultMemoryResource()};
   void* external_buffer{nullptr};
   size_t external_bytes{0};
@@ -574,7 +575,7 @@ class ZeroCopyBroadcast {
 
     explicit Subscriber(const std::shared_ptr<ZeroCopyBroadcast>& topic,
                         SubscribeStart start = SubscribeStart::kTail) noexcept
-        : holder_(topic), topic_(topic.get()) {
+        : topic_(topic.get()) {
       init_cursor(start);
     }
 
@@ -583,8 +584,7 @@ class ZeroCopyBroadcast {
     Subscriber& operator=(const Subscriber&) = delete;
 
     Subscriber(Subscriber&& other) noexcept
-        : holder_(std::move(other.holder_)),
-          topic_(other.topic_),
+        : topic_(other.topic_),
           next_seq_(other.next_seq_),
           dropped_(other.dropped_) {
       other.topic_ = nullptr;
@@ -594,7 +594,6 @@ class ZeroCopyBroadcast {
 
     Subscriber& operator=(Subscriber&& other) noexcept {
       if (this != &other) {
-        holder_ = std::move(other.holder_);
         topic_ = other.topic_;
         next_seq_ = other.next_seq_;
         dropped_ = other.dropped_;
@@ -678,8 +677,7 @@ class ZeroCopyBroadcast {
         return SharedChunk{};
       }
       uint64_t total_dropped = 0u;
-      auto res = topic_->waiter_.template wait_for<SharedChunk>(
-          topic_->pub_notifier_, timeout,
+      auto res = topic_->notify_.template wait_data_for<SharedChunk>(timeout,
           [&]() noexcept {
             uint64_t d = 0u;
             auto sc = try_read(&d);
@@ -697,8 +695,7 @@ class ZeroCopyBroadcast {
         return SharedChunk{};
       }
       uint64_t total_dropped = 0u;
-      auto res = topic_->waiter_.template wait_until<SharedChunk>(
-          topic_->pub_notifier_, deadline,
+      auto res = topic_->notify_.template wait_data_until<SharedChunk>(deadline,
           [&]() noexcept {
             uint64_t d = 0u;
             auto sc = try_read(&d);
@@ -716,9 +713,7 @@ class ZeroCopyBroadcast {
         return SharedChunk{};
       }
       uint64_t total_dropped = 0u;
-      auto res = topic_->waiter_.template wait_forever<SharedChunk>(
-          topic_->pub_notifier_,
-          [&]() noexcept {
+      auto res = topic_->notify_.template wait_data_forever<SharedChunk>([&]() noexcept {
             uint64_t d = 0u;
             auto sc = try_read(&d);
             total_dropped += d;
@@ -744,7 +739,6 @@ class ZeroCopyBroadcast {
       }
     }
 
-    std::shared_ptr<ZeroCopyBroadcast> holder_;
     ZeroCopyBroadcast* topic_{nullptr};
     uint64_t next_seq_{0};
     uint64_t dropped_{0};
@@ -763,6 +757,8 @@ class ZeroCopyBroadcast {
   }
 
   static size_t RequiredBufferBytes(const Options& opt = Options{}) { return ComputeLayout(opt).total_bytes; }
+
+  using SharedSubscriber = SharedHandle<ZeroCopyBroadcast, Subscriber>;
 
   static std::shared_ptr<ZeroCopyBroadcast> Create(const Options& opt = Options{}) {
     return std::shared_ptr<ZeroCopyBroadcast>(new ZeroCopyBroadcast(opt));
@@ -832,26 +828,25 @@ class ZeroCopyBroadcast {
     if (ZERORING_UNLIKELY(expected == seq && ((seq ^ next_pub) & 0x80000000u) != 0u)) {
       pub_half_epochs_.fetch_add(1u, std::memory_order_acq_rel);
     }
-    if (ZERORING_LIKELY(enable_notify_)) {
-      pub_notifier_.notify_all();
+    if (ZERORING_UNLIKELY(notify_.has_hooks())) {
+      notify_.notify_data();
     }
     return true;
   }
 
   void close() noexcept {
     const bool was_closed = closed_.exchange(true, std::memory_order_acq_rel);
-    if (!was_closed && enable_notify_) {
-      pub_notifier_.notify_all();
+    if (!was_closed) {
+      notify_.notify_data();
     }
   }
 
   bool is_closed() const noexcept { return closed_.load(std::memory_order_acquire); }
 
-  void notify_subscribers() noexcept {
-    if (enable_notify_) {
-      pub_notifier_.notify_all();
-    }
-  }
+  void set_notify_hooks(const NotifyHooks* hooks) noexcept { notify_.set(hooks); }
+  const NotifyHooks* notify_hooks() const noexcept { return notify_.get(); }
+
+  void notify_subscribers() noexcept { notify_.notify_data(); }
 
   size_t available_chunks() const noexcept { return pool_.available_chunks(); }
   Pool& pool() noexcept { return pool_; }
@@ -931,11 +926,10 @@ class ZeroCopyBroadcast {
   ZeroCopyBroadcast(const Options& opt, const Layout& lay, const ExternalSlices& ext)
       : ring_cap_(lay.ring_cap),
         ring_mask_(lay.ring_cap - 1u),
-        enable_notify_(opt.enable_notify),
         pool_(MakePoolOptions(opt, lay.ring_cap, ext.pool_ptr, ext.pool_bytes)),
         slots_arena_(opt.memory, lay.slots_bytes, alignof(Slot), ext.slots_ptr, ext.slots_bytes),
         slots_(reinterpret_cast<Slot*>(slots_arena_.data())),
-        waiter_(MakeWaiterOptions(opt)) {
+        notify_(opt.notify_hooks) {
     for (uint32_t i = 0; i < ring_cap_; ++i) {
       ::new (static_cast<void*>(slots_ + i)) Slot();
     }
@@ -974,7 +968,6 @@ class ZeroCopyBroadcast {
 
   const uint32_t ring_cap_;
   const uint32_t ring_mask_;
-  const bool enable_notify_;
   std::atomic<bool> closed_{false};
   Pool pool_;
   detail::ArenaBuffer slots_arena_;
@@ -984,8 +977,7 @@ class ZeroCopyBroadcast {
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> pub_seq_{0};
   std::atomic<uint32_t> pub_half_epochs_{0};
 
-  detail::Waiter waiter_;
-  ZERORING_CACHELINE_ALIGN LiteNotifier pub_notifier_;
+  detail::NotifyHookHelper notify_{};
 };
 
 }  // namespace zeroring

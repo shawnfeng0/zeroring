@@ -20,11 +20,11 @@
 #include "core/concepts.h"
 #include "core/frame_common.h"
 #include "core/math.h"
-#include "core/notifier.h"
+#include "core/notify_hooks.h"
+#include "core/shared_handle.h"
 #include "core/storage.h"
 #include "core/sync.h"
 #include "core/types.h"
-#include "core/waiter.h"
 #include "detail/mpmc_tables.h"
 
 namespace zeroring {
@@ -52,7 +52,7 @@ namespace zeroring {
  *    `kDropOldest` (two-watermark active head-eviction with hazard-pin protection).
  *  - **Strictly 32-bit lock-free atomics**: zero `__atomic_*_8` symbols on ARM Cortex-M3/M4.
  */
-template <typename T = std::byte, size_t InlineGroups = 16>
+template <typename T = std::byte, size_t InlineGroups = 1>
 class MpmcRing {
  public:
   static_assert(std::is_destructible_v<T>, "zeroring::MpmcRing<T> requires destructible T");
@@ -86,6 +86,7 @@ class MpmcRing {
   using GroupSlot = typename GroupTable::GroupSlot;
   using PinTable = detail::HazardPinTable;
   using PinSlot = typename PinTable::PinSlot;
+
 
  public:
   using Reservation = detail::FrameReservation<MpmcRing, T>;
@@ -184,8 +185,8 @@ class MpmcRing {
       std::atomic_thread_fence(std::memory_order_seq_cst);
       p->owner.fetch_and(~PinSlot::kBitBatch, std::memory_order_acq_rel);
       r->try_advance_release(/*from_reader=*/true);
-      if (ZERORING_UNLIKELY(!r->allow_dynamic_chunks_ && r->enable_notify_)) {
-        r->prod_notifier_.notify_all();
+      if (ZERORING_UNLIKELY(!r->allow_dynamic_chunks_)) {
+        r->notify_data();
       }
       if (ZERORING_UNLIKELY(r->stats_enabled_)) {
         r->stats_.on_release();
@@ -209,12 +210,99 @@ class MpmcRing {
   using Batch = BasicBatch<false>;
   using SubBatch = BasicBatch<true>;
 
+ private:
+  // Compact 24B (16B on 32-bit MCU) single-frame pending cursor for `try_pop()`
+  // (replaces 72B PendingBatchCursor while keeping 100% identical try_pop/try_read semantics).
+  struct CompactPendingFrame {
+    PinSlot* pin{nullptr};
+    uint32_t data_off{0u};
+    uint32_t idx{0u};
+    uint32_t count{0u};
+
+    explicit operator bool() const noexcept { return pin != nullptr; }
+
+    void release(MpmcRing* r) noexcept {
+      if (pin == nullptr) return;
+      PinSlot* s = pin;
+      pin = nullptr;
+      idx = 0u;
+      count = 0u;
+      s->pin.store(0u, std::memory_order_release);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      s->owner.fetch_and(~PinSlot::kBitBatch, std::memory_order_acq_rel);
+      if (r != nullptr) {
+        r->try_advance_release(/*from_reader=*/true);
+        if (ZERORING_UNLIKELY(!r->allow_dynamic_chunks_)) {
+          r->notify_data();
+        }
+        if (ZERORING_UNLIKELY(r->stats_enabled_)) {
+          r->stats_.on_release();
+        }
+      }
+    }
+
+    template <bool ReadOnly>
+    BasicBatch<ReadOnly> take_as_batch(MpmcRing* r) noexcept {
+      using ChunkT = typename BasicBatch<ReadOnly>::ChunkType;
+      PinSlot* s = pin;
+      const uint32_t rem = count - idx;
+      auto* ptr = r->payload_at(data_off) + idx;
+      pin = nullptr;
+      idx = 0u;
+      count = 0u;
+      BasicBatch<ReadOnly> b(r, s, 0u, 0u, rem);
+      b.pending_head_ = ChunkT{ptr, rem};
+      return b;
+    }
+
+    template <bool ReadOnly, typename AssignFn>
+    bool consume_first_or_stash(MpmcRing* r, BasicBatch<ReadOnly>& b, T& out, AssignFn&& assign_fn) noexcept(
+        ZERORING_HAS_EXCEPTIONS == 0 || noexcept(assign_fn(out, std::declval<typename BasicBatch<ReadOnly>::ChunkType&>().data[0]))) {
+      auto ch = b.next();
+      if (!ch) {
+        b.release();
+        return false;
+      }
+      assign_fn(out, ch.data[0]);
+      if (ch.size == 1u) {
+        b.release();
+        return true;
+      }
+      const uint32_t fb = r->frame_bytes(static_cast<uint32_t>(ch.size));
+      pin = b.pin_slot_;
+      data_off = (b.cursor_pos_ - fb) & r->mask_;
+      idx = 1u;
+      count = static_cast<uint32_t>(ch.size);
+      b.ring_ = nullptr;
+      b.pin_slot_ = nullptr;
+      b.cursor_pos_ = 0u;
+      b.end_pos_ = 0u;
+      b.total_items_ = 0u;
+      return true;
+    }
+
+    template <typename AssignFn>
+    bool try_consume(MpmcRing* r, T& out, AssignFn&& assign_fn) noexcept(
+        ZERORING_HAS_EXCEPTIONS == 0 || noexcept(assign_fn(out, *r->payload_at(0u)))) {
+      if (pin == nullptr || r == nullptr) return false;
+      T* elems = r->payload_at(data_off);
+      assign_fn(out, elems[idx]);
+      ++idx;
+      if (idx == count) {
+        release(r);
+      }
+      return true;
+    }
+  };
+
+ public:
+
   // ---------------------------------------------------------------------------
   // Producer (also aliased as Publisher)
   // ---------------------------------------------------------------------------
   class Producer {
    public:
-    explicit Producer(const std::shared_ptr<MpmcRing>& ring) noexcept : ring_(ring), raw_(ring.get()) {}
+    explicit Producer(const std::shared_ptr<MpmcRing>& ring) noexcept : raw_(ring.get()) {}
 
     explicit Producer(MpmcRing& ring) noexcept : raw_(&ring) {}
 
@@ -250,8 +338,7 @@ class MpmcRing {
       if (ZERORING_UNLIKELY(raw_ == nullptr || count == 0 || count > raw_->max_frame_elements_)) {
         return {};
       }
-      return raw_->waiter_.template wait_forever<Reservation>(
-          raw_->cons_notifier_, [&]() noexcept { return try_reserve(count); },
+      return raw_->notify_.template wait_space_forever<Reservation>( [&]() noexcept { return try_reserve(count); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -259,8 +346,7 @@ class MpmcRing {
       if (ZERORING_UNLIKELY(raw_ == nullptr || count == 0 || count > raw_->max_frame_elements_)) {
         return {};
       }
-      return raw_->waiter_.template wait_for<Reservation>(
-          raw_->cons_notifier_, timeout, [&]() noexcept { return try_reserve(count); },
+      return raw_->notify_.template wait_space_for<Reservation>( timeout, [&]() noexcept { return try_reserve(count); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -268,8 +354,7 @@ class MpmcRing {
       if (ZERORING_UNLIKELY(raw_ == nullptr || count == 0 || count > raw_->max_frame_elements_)) {
         return {};
       }
-      return raw_->waiter_.template wait_until<Reservation>(
-          raw_->cons_notifier_, deadline, [&]() noexcept { return try_reserve(count); },
+      return raw_->notify_.template wait_space_until<Reservation>( deadline, [&]() noexcept { return try_reserve(count); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -374,8 +459,7 @@ class MpmcRing {
       if (ZERORING_UNLIKELY(raw_ == nullptr || src == nullptr || bytes == 0 || bytes > raw_->max_frame_elements_)) {
         return false;
       }
-      return raw_->waiter_.template wait_for<bool>(
-          raw_->cons_notifier_, timeout, [&]() noexcept { return try_write_bytes(src, bytes); },
+      return raw_->notify_.template wait_space_for<bool>( timeout, [&]() noexcept { return try_write_bytes(src, bytes); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -384,8 +468,7 @@ class MpmcRing {
       if (ZERORING_UNLIKELY(raw_ == nullptr || src == nullptr || bytes == 0 || bytes > raw_->max_frame_elements_)) {
         return;
       }
-      (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->cons_notifier_, [&]() noexcept { return try_write_bytes(src, bytes); },
+      (void)raw_->notify_.template wait_space_forever<bool>( [&]() noexcept { return try_write_bytes(src, bytes); },
           [&]() noexcept { return raw_->closed_.load(std::memory_order_acquire); }, &raw_->stats_);
     }
 
@@ -430,7 +513,6 @@ class MpmcRing {
       return true;
     }
 
-    std::shared_ptr<MpmcRing> ring_;
     MpmcRing* raw_{nullptr};
   };
 
@@ -450,14 +532,14 @@ class MpmcRing {
         : Consumer(ring, ConsumerOptions{group_id, start, DeliveryMode::kAuto, ConsumePolicy::kSequential}) {}
 
     explicit Consumer(const std::shared_ptr<MpmcRing>& ring, const ConsumerOptions& opts) noexcept
-        : ring_(ring), raw_(ring.get()) {
+        : raw_(ring.get()) {
       init_attach(opts);
     }
 
     explicit Consumer(MpmcRing& ring, const ConsumerOptions& opts) noexcept : raw_(&ring) { init_attach(opts); }
 
     ~Consumer() noexcept {
-      pending_.release();
+      pending_.release(raw_);
       if (raw_ != nullptr) {
         if (primary_pin_ != nullptr) {
           PinTable::release_primary(primary_pin_);
@@ -507,22 +589,19 @@ class MpmcRing {
       if (ZERORING_UNLIKELY(static_cast<bool>(pending_))) {
         return take_pending_batch();
       }
-      return raw_->waiter_.template wait_forever<Batch>(
-          raw_->prod_notifier_, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_forever<Batch>( [&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     Batch read_for(std::chrono::nanoseconds timeout) noexcept {
       if (raw_ == nullptr || group_ == nullptr) return {};
-      return raw_->waiter_.template wait_for<Batch>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_for<Batch>( timeout, [&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     Batch read_until(std::chrono::steady_clock::time_point deadline) noexcept {
       if (raw_ == nullptr || group_ == nullptr) return {};
-      return raw_->waiter_.template wait_until<Batch>(
-          raw_->prod_notifier_, deadline, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_until<Batch>( deadline, [&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
@@ -530,8 +609,7 @@ class MpmcRing {
     Batch pop_batch_for(std::chrono::nanoseconds timeout, WakePred&& wake_pred) noexcept {
       if (raw_ == nullptr || group_ == nullptr) return {};
       bool woke_by_pred = false;
-      auto batch = raw_->waiter_.template wait_for<Batch>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_read(); },
+      auto batch = raw_->notify_.template wait_data_for<Batch>( timeout, [&]() noexcept { return try_read(); },
           [&]() noexcept {
             if (is_drained_and_closed()) return true;
             if (static_cast<bool>(wake_pred())) {
@@ -584,16 +662,14 @@ class MpmcRing {
     bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept(kNothrowPop) {
       if (try_consume_pending(out)) return true;
       if (raw_ == nullptr || group_ == nullptr || move_only_blocked()) return false;
-      return raw_->waiter_.template wait_for<bool>(
-          raw_->prod_notifier_, timeout, [&]() noexcept(kNothrowPop) { return try_pop(out); },
+      return raw_->notify_.template wait_data_for<bool>( timeout, [&]() noexcept(kNothrowPop) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed() || move_only_blocked(); }, &raw_->stats_);
     }
 
     void pop(T& out) {
       if (try_consume_pending(out)) return;
       if (raw_ == nullptr || group_ == nullptr || move_only_blocked()) return;
-      (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->prod_notifier_, [&]() noexcept(kNothrowPop) { return try_pop(out); },
+      (void)raw_->notify_.template wait_data_forever<bool>( [&]() noexcept(kNothrowPop) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed() || move_only_blocked(); }, &raw_->stats_);
     }
 
@@ -804,28 +880,7 @@ class MpmcRing {
     }
 
     Batch take_pending_batch() noexcept {
-      const auto ch = pending_.chunk();
-      const size_t idx = pending_.index();
-      const size_t head_rem = ch.size - idx;
-      Batch b = std::move(pending_.batch());
-      pending_.reset_fields_without_release();
-      b.pending_head_ = Chunk{ch.data + idx, head_rem};
-      b.total_items_ = head_rem;
-      uint32_t scan = b.cursor_pos_;
-      while (scan != b.end_pos_) {
-        const uint32_t hdr = raw_->load_header(scan & raw_->mask_, std::memory_order_relaxed);
-        const uint32_t kind = hdr & kKindMask;
-        if (detail::IsFrameDataKind(kind)) {
-          const uint32_t cnt = hdr & kPayloadMask;
-          b.total_items_ += cnt;
-          scan += raw_->frame_bytes(cnt);
-        } else if (kind == kKindSkip) {
-          scan += (hdr & kPayloadMask);
-        } else {
-          break;
-        }
-      }
-      return b;
+      return pending_.template take_as_batch<false>(raw_);
     }
 
     Batch claim_batch(uint32_t max_committed_frames) noexcept {
@@ -862,7 +917,7 @@ class MpmcRing {
       }
       pending_allow_move_ = allow_move;
       return pending_.consume_first_or_stash(
-          batch, out, [allow_move](T& dst, T& src) noexcept(kNothrowPop) { assign_item_out(dst, src, allow_move); });
+          raw_, batch, out, [allow_move](T& dst, T& src) noexcept(kNothrowPop) { assign_item_out(dst, src, allow_move); });
     }
 
     bool try_pop_direct(T& out, bool allow_move) noexcept(kNothrowPop) {
@@ -912,9 +967,10 @@ class MpmcRing {
         r.stats_.on_read_ok(span.first_data_count);
       }
       pending_allow_move_ = allow_move;
-      auto b = Batch(raw_, slot, span.start_pos, span.end_pos, span.first_data_count);
-      const auto ch = b.next();
-      pending_.stash(std::move(b), ch, 1u);
+      pending_.pin = slot;
+      pending_.data_off = span.first_data_off;
+      pending_.idx = 1u;
+      pending_.count = span.first_data_count;
       return true;
     }
 
@@ -937,7 +993,7 @@ class MpmcRing {
     bool try_consume_pending(T& out) noexcept(kNothrowPop) {
       const bool allow_move = pending_allow_move_;
       return pending_.try_consume(
-          out, [allow_move](T& dst, T& src) noexcept(kNothrowPop) { assign_item_out(dst, src, allow_move); });
+          raw_, out, [allow_move](T& dst, T& src) noexcept(kNothrowPop) { assign_item_out(dst, src, allow_move); });
     }
 
     bool is_drained_and_closed() const noexcept {
@@ -947,7 +1003,6 @@ class MpmcRing {
              group_->cons_pos.load(std::memory_order_acquire) == r.write_pos_.load(std::memory_order_acquire);
     }
 
-    std::shared_ptr<MpmcRing> ring_;
     MpmcRing* raw_{nullptr};
     uint32_t group_id_{kDefaultGroupId};
     DeliveryMode delivery_mode_{DeliveryMode::kAuto};
@@ -956,7 +1011,7 @@ class MpmcRing {
     bool pending_allow_move_{false};
     GroupSlot* group_{nullptr};
     PinSlot* primary_pin_{nullptr};
-    detail::PendingBatchCursor<Batch, Chunk> pending_{};
+    CompactPendingFrame pending_{};
   };
 
   // ---------------------------------------------------------------------------
@@ -971,14 +1026,14 @@ class MpmcRing {
         : Subscriber(ring, SubscriberOptions{start, DeliveryMode::kAuto, ConsumePolicy::kSequential}) {}
 
     explicit Subscriber(const std::shared_ptr<MpmcRing>& ring, const SubscriberOptions& opts) noexcept
-        : ring_(ring), raw_(ring.get()) {
+        : raw_(ring.get()) {
       init_attach(opts);
     }
 
     explicit Subscriber(MpmcRing& ring, const SubscriberOptions& opts) noexcept : raw_(&ring) { init_attach(opts); }
 
     ~Subscriber() noexcept {
-      pending_.release();
+      pending_.release(raw_);
       if (raw_ != nullptr) {
         if (primary_pin_ != nullptr) {
           PinTable::release_primary(primary_pin_);
@@ -1027,22 +1082,19 @@ class MpmcRing {
     // Blocking zero-copy batch read (returns empty batch only when closed and drained or invalid).
     SubBatch read() noexcept {
       if (raw_ == nullptr || group_ == nullptr) return {};
-      return raw_->waiter_.template wait_forever<SubBatch>(
-          raw_->prod_notifier_, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_forever<SubBatch>( [&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     SubBatch read_for(std::chrono::nanoseconds timeout) noexcept {
       if (raw_ == nullptr || group_ == nullptr) return {};
-      return raw_->waiter_.template wait_for<SubBatch>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_for<SubBatch>( timeout, [&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     SubBatch read_until(std::chrono::steady_clock::time_point deadline) noexcept {
       if (raw_ == nullptr || group_ == nullptr) return {};
-      return raw_->waiter_.template wait_until<SubBatch>(
-          raw_->prod_notifier_, deadline, [&]() noexcept { return try_read(); },
+      return raw_->notify_.template wait_data_until<SubBatch>( deadline, [&]() noexcept { return try_read(); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
@@ -1050,8 +1102,7 @@ class MpmcRing {
     SubBatch pop_batch_for(std::chrono::nanoseconds timeout, WakePred&& wake_pred) noexcept {
       if (raw_ == nullptr || group_ == nullptr) return {};
       bool woke_by_pred = false;
-      auto batch = raw_->waiter_.template wait_for<SubBatch>(
-          raw_->prod_notifier_, timeout, [&]() noexcept { return try_read(); },
+      auto batch = raw_->notify_.template wait_data_for<SubBatch>( timeout, [&]() noexcept { return try_read(); },
           [&]() noexcept {
             if (is_drained_and_closed()) return true;
             if (static_cast<bool>(wake_pred())) {
@@ -1080,16 +1131,14 @@ class MpmcRing {
       if (ZERORING_UNLIKELY(raw_ == nullptr || group_ == nullptr)) return res;
 
       if (ZERORING_UNLIKELY(pending_)) {
-        const auto ch = pending_.chunk();
-        const size_t idx = pending_.index();
-        const size_t avail = ch.size - idx;
+        const size_t avail = pending_.count - pending_.idx;
         res.required = avail;
         if (ZERORING_UNLIKELY(dst == nullptr || max_count < avail)) {
           res.dropped_bytes = peek_dropped_bytes_delta();
           res.truncated = true;
           return res;
         }
-        const T* src = ch.data + idx;
+        const T* src = raw_->payload_at(pending_.data_off) + pending_.idx;
         if constexpr (std::is_trivially_copyable_v<T>) {
           std::memcpy(dst, src, avail * sizeof(T));
         } else {
@@ -1099,7 +1148,7 @@ class MpmcRing {
         }
         res.count = avail;
         res.dropped_bytes = consume_dropped_bytes_delta();
-        pending_.advance_chunk_or_release();
+        pending_.release(raw_);
         return res;
       }
 
@@ -1232,8 +1281,7 @@ class MpmcRing {
       if (raw_ == nullptr || group_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
-      auto out = raw_->waiter_.template wait_forever<ReadResult>(
-          raw_->prod_notifier_,
+      auto out = raw_->notify_.template wait_data_forever<ReadResult>(
           [&]() noexcept(kNothrowCopyOut) -> ReadResult {
             auto res = try_read(dst, max_count);
             if (res.truncated) {
@@ -1250,8 +1298,7 @@ class MpmcRing {
       if (raw_ == nullptr || group_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
-      auto out = raw_->waiter_.template wait_for<ReadResult>(
-          raw_->prod_notifier_, timeout,
+      auto out = raw_->notify_.template wait_data_for<ReadResult>( timeout,
           [&]() noexcept(kNothrowCopyOut) -> ReadResult {
             auto res = try_read(dst, max_count);
             if (res.truncated) {
@@ -1269,8 +1316,7 @@ class MpmcRing {
       if (raw_ == nullptr || group_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
-      auto out = raw_->waiter_.template wait_until<ReadResult>(
-          raw_->prod_notifier_, deadline,
+      auto out = raw_->notify_.template wait_data_until<ReadResult>( deadline,
           [&]() noexcept(kNothrowCopyOut) -> ReadResult {
             auto res = try_read(dst, max_count);
             if (res.truncated) {
@@ -1294,22 +1340,20 @@ class MpmcRing {
         return false;
       }
       return pending_.consume_first_or_stash(
-          batch, out, [](T& dst, const T& src) noexcept(kNothrowCopyOut) { dst = src; });
+          raw_, batch, out, [](T& dst, const T& src) noexcept(kNothrowCopyOut) { dst = src; });
     }
 
     bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept(kNothrowCopyOut) {
       if (try_consume_pending(out)) return true;
       if (raw_ == nullptr || group_ == nullptr) return false;
-      return raw_->waiter_.template wait_for<bool>(
-          raw_->prod_notifier_, timeout, [&]() noexcept(kNothrowCopyOut) { return try_pop(out); },
+      return raw_->notify_.template wait_data_for<bool>( timeout, [&]() noexcept(kNothrowCopyOut) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
     void pop(T& out) {
       if (try_consume_pending(out)) return;
       if (raw_ == nullptr || group_ == nullptr) return;
-      (void)raw_->waiter_.template wait_forever<bool>(
-          raw_->prod_notifier_, [&]() noexcept(kNothrowCopyOut) { return try_pop(out); },
+      (void)raw_->notify_.template wait_data_forever<bool>( [&]() noexcept(kNothrowCopyOut) { return try_pop(out); },
           [&]() noexcept { return is_drained_and_closed(); }, &raw_->stats_);
     }
 
@@ -1326,7 +1370,7 @@ class MpmcRing {
       if (primary_pin_ == nullptr) {
         return;
       }
-      group_ = raw_->attach_subscriber_group(opts.start, is_strict_, primary_pin_);
+      group_ = raw_->attach_subscriber_group(&embedded_group_, opts.start, is_strict_, primary_pin_);
       if (group_ == nullptr) {
         PinTable::release_primary(primary_pin_);
         primary_pin_ = nullptr;
@@ -1382,28 +1426,7 @@ class MpmcRing {
     }
 
     SubBatch take_pending_sub_batch() noexcept {
-      const auto ch = pending_.chunk();
-      const size_t idx = pending_.index();
-      const size_t head_rem = ch.size - idx;
-      SubBatch b = std::move(pending_.batch());
-      pending_.reset_fields_without_release();
-      b.pending_head_ = ConstChunk{ch.data + idx, head_rem};
-      b.total_items_ = head_rem;
-      uint32_t scan = b.cursor_pos_;
-      while (scan != b.end_pos_) {
-        const uint32_t hdr = raw_->load_header(scan & raw_->mask_, std::memory_order_relaxed);
-        const uint32_t kind = hdr & kKindMask;
-        if (detail::IsFrameDataKind(kind)) {
-          const uint32_t cnt = hdr & kPayloadMask;
-          b.total_items_ += cnt;
-          scan += raw_->frame_bytes(cnt);
-        } else if (kind == kKindSkip) {
-          scan += (hdr & kPayloadMask);
-        } else {
-          break;
-        }
-      }
-      return b;
+      return pending_.template take_as_batch<true>(raw_);
     }
 
     void unpin_and_finish_empty(PinSlot* slot, bool is_primary) noexcept {
@@ -1521,7 +1544,7 @@ class MpmcRing {
     }
 
     bool try_consume_pending(T& out) noexcept(kNothrowCopyOut) {
-      return pending_.try_consume(out, [](T& dst, const T& src) noexcept(kNothrowCopyOut) { dst = src; });
+      return pending_.try_consume(raw_, out, [](T& dst, const T& src) noexcept(kNothrowCopyOut) { dst = src; });
     }
 
     bool is_drained_and_closed() const noexcept {
@@ -1531,15 +1554,15 @@ class MpmcRing {
              group_->cons_pos.load(std::memory_order_acquire) == r.write_pos_.load(std::memory_order_acquire);
     }
 
-    std::shared_ptr<MpmcRing> ring_;
     MpmcRing* raw_{nullptr};
     DeliveryMode delivery_mode_{DeliveryMode::kAuto};
     ConsumePolicy consume_policy_{ConsumePolicy::kSequential};
     bool is_strict_{true};
     uint32_t last_reported_dropped_bytes_{0u};
+    GroupSlot embedded_group_{};
     GroupSlot* group_{nullptr};
     PinSlot* primary_pin_{nullptr};
-    detail::PendingBatchCursor<SubBatch, ConstChunk> pending_{};
+    CompactPendingFrame pending_{};
   };
 
   // ---------------------------------------------------------------------------
@@ -1558,6 +1581,10 @@ class MpmcRing {
     return NormalizeCapacityBytes(options);
   }
 
+  using SharedProducer = SharedHandle<MpmcRing, Producer>;
+  using SharedConsumer = SharedHandle<MpmcRing, Consumer>;
+  using SharedSubscriber = SharedHandle<MpmcRing, Subscriber>;
+
   static std::shared_ptr<MpmcRing> Create(const MpmcOptions& options = MpmcOptions{}) {
     return std::shared_ptr<MpmcRing>(new MpmcRing(options));
   }
@@ -1571,12 +1598,11 @@ class MpmcRing {
         retention_policy_(options.retention_policy),
         drop_when_no_readers_(options.drop_when_no_readers),
         allow_dynamic_chunks_(options.external_buffer == nullptr),
-        enable_notify_(options.enable_notify),
         notify_watermark_mask_(NormalizeWatermarkMask(options.notify_watermark_bytes, capacity_bytes_)),
         stats_enabled_(options.telemetry != TelemetryLevel::kOff),
         memory_(options.memory != nullptr ? options.memory : DefaultMemoryResource()),
+        notify_(options.notify_hooks),
         arena_(memory_, capacity_bytes_, options.external_buffer, options.external_bytes),
-        waiter_(options),
         stats_(options.telemetry) {}
 
   ~MpmcRing() noexcept {
@@ -1591,11 +1617,14 @@ class MpmcRing {
 
   void close() noexcept {
     const bool was_closed = closed_.exchange(true, std::memory_order_acq_rel);
-    if (!was_closed && waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-      cons_notifier_.notify_all();
+    if (!was_closed) {
+      notify_data();
+      notify_space();
     }
   }
+
+  void set_notify_hooks(const NotifyHooks* hooks) noexcept { notify_.set(hooks); }
+  const NotifyHooks* notify_hooks() const noexcept { return notify_.get(); }
 
   bool is_closed() const noexcept { return closed_.load(std::memory_order_acquire); }
 
@@ -1626,12 +1655,10 @@ class MpmcRing {
 
   bool flush(std::chrono::nanoseconds timeout = std::chrono::seconds(1)) noexcept {
     std::atomic_thread_fence(std::memory_order_release);
-    if (waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-    }
+    notify_data();
     uint32_t target = write_pos_.load(std::memory_order_acquire);
-    return waiter_.template wait_for<bool>(
-        cons_notifier_, timeout,
+    return notify_.template wait_space_for<bool>(
+        timeout,
         [&]() noexcept {
           const uint32_t wp = write_pos_.load(std::memory_order_acquire);
           if (ZERORING_UNLIKELY(core::IsPosBehind(wp, target))) {
@@ -1642,23 +1669,11 @@ class MpmcRing {
         []() noexcept { return false; }, nullptr);
   }
 
-  void notify_consumers() noexcept {
-    if (waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-    }
-  }
-
-  void notify_producers() noexcept {
-    if (waiter_.enable_notify()) {
-      cons_notifier_.notify_all();
-    }
-  }
-
+  void notify_consumers() noexcept { notify_data(); }
+  void notify_producers() noexcept { notify_space(); }
   void notify() noexcept {
-    if (waiter_.enable_notify()) {
-      prod_notifier_.notify_all();
-      cons_notifier_.notify_all();
-    }
+    notify_data();
+    notify_space();
   }
 
  private:
@@ -1687,9 +1702,7 @@ class MpmcRing {
     const uint32_t shrunk_end = frame_pos + used_bytes;
     if (write_pos_.compare_exchange_strong(expected, shrunk_end, std::memory_order_acq_rel,
                                            std::memory_order_relaxed)) {
-      if (ZERORING_UNLIKELY(enable_notify_)) {
-        cons_notifier_.notify_all();
-      }
+      notify_space();
       return true;
     }
     return false;
@@ -1849,11 +1862,14 @@ class MpmcRing {
     }
   }
 
+  void notify_data() const noexcept { notify_.notify_data(); }
+  void notify_space() const noexcept { notify_.notify_space(); }
+
   void notify_after_publish() noexcept {
-    if (ZERORING_UNLIKELY(enable_notify_)) {
-      prod_notifier_.notify_all();
+    if (ZERORING_UNLIKELY(notify_.has_hooks())) {
+      notify_.notify_data();
       if (ZERORING_UNLIKELY(can_evict() || (drop_when_no_readers_ && groups_.active_groups() == 0u))) {
-        cons_notifier_.notify_all();
+        notify_.notify_space();
       }
     }
   }
@@ -1866,8 +1882,8 @@ class MpmcRing {
           return resolve_attach_pos(mode, pin, min_floor, use_floor);
         });
     if constexpr (!std::is_trivially_copyable_v<T> && !std::is_copy_assignable_v<T>) {
-      if (g != nullptr && groups_.extra_groups_ever_used() && ZERORING_UNLIKELY(enable_notify_)) {
-        prod_notifier_.notify_all();
+      if (g != nullptr && groups_.extra_groups_ever_used()) {
+        notify_data();
       }
     }
     if (g != nullptr &&
@@ -1877,16 +1893,17 @@ class MpmcRing {
     return g;
   }
 
-  GroupSlot* attach_subscriber_group(SubscribeStart start, bool is_strict, PinSlot* attach_pin) noexcept {
+  GroupSlot* attach_subscriber_group(GroupSlot* intrusive_slot, SubscribeStart start, bool is_strict,
+                                     PinSlot* attach_pin) noexcept {
     GroupSlot* g = groups_.attach_subscriber(
-        start, is_strict, max_subscribers_, !std::is_trivially_copyable_v<T>, evict_pos_, memory_,
+        intrusive_slot, start, is_strict, max_subscribers_, !std::is_trivially_copyable_v<T>, evict_pos_, memory_,
         allow_dynamic_chunks_, attach_pin,
         [this](SubscribeStart mode, PinSlot* pin, uint32_t min_floor, bool use_floor) noexcept {
           return resolve_attach_pos(mode, pin, min_floor, use_floor);
         });
     if constexpr (!std::is_trivially_copyable_v<T> && !std::is_copy_assignable_v<T>) {
-      if (g != nullptr && groups_.extra_groups_ever_used() && ZERORING_UNLIKELY(enable_notify_)) {
-        prod_notifier_.notify_all();
+      if (g != nullptr && groups_.extra_groups_ever_used()) {
+        notify_data();
       }
     }
     if (g != nullptr &&
@@ -1900,9 +1917,8 @@ class MpmcRing {
     const bool was_strict = (g->is_strict.load(std::memory_order_relaxed) != 0u);
     if (groups_.detach(g, is_subscriber)) {
       try_advance_release(/*from_reader=*/true);
-      if ((was_strict || (drop_when_no_readers_ && groups_.active_groups() == 0u)) &&
-          ZERORING_UNLIKELY(enable_notify_)) {
-        cons_notifier_.notify_all();
+      if (was_strict || (drop_when_no_readers_ && groups_.active_groups() == 0u)) {
+        notify_space();
       }
     }
   }
@@ -2224,9 +2240,9 @@ class MpmcRing {
       }
       return advanced;
     });
-    if (ZERORING_UNLIKELY(enable_notify_) &&
-        (any_advanced || (from_reader && (evictable || retention_policy_ == RetentionPolicy::kAtLeastOneConsumed)))) {
-      cons_notifier_.notify_all();
+    if (any_advanced ||
+        (from_reader && (evictable || retention_policy_ == RetentionPolicy::kAtLeastOneConsumed))) {
+      notify_space();
     }
   }
 
@@ -2311,8 +2327,8 @@ class MpmcRing {
             wp = write_pos_.load(std::memory_order_relaxed);
             continue;
           }
-          if (ZERORING_UNLIKELY(enable_notify_ && notify_watermark_mask_ != 0u)) {
-            prod_notifier_.notify_all();
+          if (ZERORING_UNLIKELY(notify_watermark_mask_ != 0u)) {
+            notify_data();
           }
           return false;
         }
@@ -2377,8 +2393,8 @@ class MpmcRing {
         wp = write_pos_.load(std::memory_order_relaxed);
         continue;
       }
-      if (ZERORING_UNLIKELY(enable_notify_ && notify_watermark_mask_ != 0u)) {
-        prod_notifier_.notify_all();
+      if (ZERORING_UNLIKELY(notify_watermark_mask_ != 0u)) {
+        notify_data();
       }
       return false;
     }
@@ -2396,7 +2412,7 @@ class MpmcRing {
   }
 
   void maybe_notify_after_publish(uint32_t prev_pos, uint32_t next_pos) noexcept {
-    if (ZERORING_UNLIKELY(enable_notify_)) {
+    if (ZERORING_UNLIKELY(notify_.has_hooks())) {
       if (ZERORING_LIKELY(notify_watermark_mask_ == 0u) ||
           ((next_pos & notify_watermark_mask_) != (prev_pos & notify_watermark_mask_))) {
         notify_after_publish();
@@ -2413,10 +2429,10 @@ class MpmcRing {
   const RetentionPolicy retention_policy_;
   const bool drop_when_no_readers_;
   const bool allow_dynamic_chunks_;
-  const bool enable_notify_;
   const uint32_t notify_watermark_mask_;
   const bool stats_enabled_;
   MemoryResource* const memory_;
+  detail::NotifyHookHelper notify_{};
   std::atomic<bool> closed_{false};
 
   detail::FrameArena<T> arena_;
@@ -2435,10 +2451,6 @@ class MpmcRing {
   GroupTable groups_{};
   PinTable pins_{};
 
-  ZERORING_CACHELINE_ALIGN LiteNotifier prod_notifier_;
-  ZERORING_CACHELINE_ALIGN LiteNotifier cons_notifier_;
-
-  detail::Waiter waiter_;
   detail::AtomicStats stats_;
 };
 

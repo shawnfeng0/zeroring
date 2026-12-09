@@ -19,11 +19,11 @@
 
 #include "core/frame_common.h"
 #include "core/math.h"
-#include "core/notifier.h"
+#include "core/notify_hooks.h"
+#include "core/shared_handle.h"
 #include "core/storage.h"
 #include "core/sync.h"
 #include "core/types.h"
-#include "core/waiter.h"
 
 namespace zeroring {
 
@@ -98,7 +98,7 @@ class PubSubRing {
   class Publisher {
    public:
     explicit Publisher(const std::shared_ptr<PubSubRing>& ring) noexcept
-        : ring_(ring), raw_(ring.get()), wslot_(ring ? ring->attach_writer(wslot_idx_) : nullptr) {}
+        : raw_(ring.get()), wslot_(ring ? ring->attach_writer(wslot_idx_) : nullptr) {}
 
     explicit Publisher(PubSubRing& ring) noexcept : raw_(&ring), wslot_(ring.attach_writer(wslot_idx_)) {}
 
@@ -215,8 +215,8 @@ class PubSubRing {
 
       wslot_->writing.store(0u, std::memory_order_release);
 
-      if (ZERORING_UNLIKELY(r.enable_notify_)) {
-        r.pub_notifier_.notify_all();
+      if (ZERORING_UNLIKELY(r.notify_.has_hooks())) {
+        r.notify_.notify_data();
       }
       if (ZERORING_UNLIKELY(r.stats_enabled_)) {
         r.stats_.on_reserve_ok();
@@ -243,14 +243,13 @@ class PubSubRing {
 
     bool flush_for(std::chrono::nanoseconds /*timeout*/) noexcept {
       std::atomic_thread_fence(std::memory_order_release);
-      if (raw_ != nullptr && raw_->waiter_.enable_notify()) {
-        raw_->pub_notifier_.notify_all();
+      if (raw_ != nullptr) {
+        raw_->notify_.notify_data();
       }
       return raw_ != nullptr;
     }
 
    private:
-    std::shared_ptr<PubSubRing> ring_;
     PubSubRing* raw_{nullptr};
     uint32_t wslot_idx_{0};
     WriterSlot* wslot_{nullptr};
@@ -262,7 +261,7 @@ class PubSubRing {
   class Subscriber {
    public:
     explicit Subscriber(const std::shared_ptr<PubSubRing>& ring, SubscribeStart start = SubscribeStart::kTail) noexcept
-        : ring_(ring), raw_(ring.get()) {
+        : raw_(ring.get()) {
       init_cursor(start);
     }
 
@@ -275,8 +274,7 @@ class PubSubRing {
     Subscriber& operator=(const Subscriber&) = delete;
 
     Subscriber(Subscriber&& other) noexcept
-        : ring_(std::move(other.ring_)),
-          raw_(other.raw_),
+        : raw_(other.raw_),
           cursor_units_(other.cursor_units_),
           pending_dropped_bytes_(other.pending_dropped_bytes_),
           total_dropped_bytes_(other.total_dropped_bytes_) {
@@ -288,7 +286,6 @@ class PubSubRing {
 
     Subscriber& operator=(Subscriber&& other) noexcept {
       if (this != &other) {
-        ring_ = std::move(other.ring_);
         raw_ = other.raw_;
         cursor_units_ = other.cursor_units_;
         pending_dropped_bytes_ = other.pending_dropped_bytes_;
@@ -443,9 +440,7 @@ class PubSubRing {
       if (raw_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
-      auto out = raw_->waiter_.template wait_forever<ReadResult>(
-          raw_->pub_notifier_,
-          [&]() noexcept -> ReadResult {
+      auto out = raw_->notify_.template wait_data_forever<ReadResult>([&]() noexcept -> ReadResult {
             auto res = try_read(dst, max_count);
             if (res.truncated) {
               truncated_flag = true;
@@ -461,8 +456,7 @@ class PubSubRing {
       if (raw_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
-      auto out = raw_->waiter_.template wait_for<ReadResult>(
-          raw_->pub_notifier_, timeout,
+      auto out = raw_->notify_.template wait_data_for<ReadResult>(timeout,
           [&]() noexcept -> ReadResult {
             auto res = try_read(dst, max_count);
             if (res.truncated) {
@@ -479,8 +473,7 @@ class PubSubRing {
       if (raw_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
-      auto out = raw_->waiter_.template wait_until<ReadResult>(
-          raw_->pub_notifier_, deadline,
+      auto out = raw_->notify_.template wait_data_until<ReadResult>(deadline,
           [&]() noexcept -> ReadResult {
             auto res = try_read(dst, max_count);
             if (res.truncated) {
@@ -512,8 +505,7 @@ class PubSubRing {
       if (raw_ == nullptr) return false;
       uint64_t dropped = 0;
       bool truncated_flag = false;
-      const bool ok = raw_->waiter_.template wait_for<bool>(
-          raw_->pub_notifier_, timeout,
+      const bool ok = raw_->notify_.template wait_data_for<bool>(timeout,
           [&]() noexcept {
             const auto res = try_read(&out, 1u);
             if (res.truncated) {
@@ -535,9 +527,7 @@ class PubSubRing {
       if (raw_ == nullptr) return false;
       uint64_t dropped = 0;
       bool truncated_flag = false;
-      const bool ok = raw_->waiter_.template wait_forever<bool>(
-          raw_->pub_notifier_,
-          [&]() noexcept {
+      const bool ok = raw_->notify_.template wait_data_forever<bool>([&]() noexcept {
             const auto res = try_read(&out, 1u);
             if (res.truncated) {
               truncated_flag = true;
@@ -666,7 +656,6 @@ class PubSubRing {
       return raw_->closed_.load(std::memory_order_acquire) && cursor_units_ >= raw_->load_claim_units_64();
     }
 
-    std::shared_ptr<PubSubRing> ring_;
     PubSubRing* raw_{nullptr};
     uint64_t cursor_units_{0};
     uint64_t pending_dropped_bytes_{0};
@@ -697,6 +686,9 @@ class PubSubRing {
     return lay.total_bytes;
   }
 
+  using SharedPublisher = SharedHandle<PubSubRing, Publisher>;
+  using SharedSubscriber = SharedHandle<PubSubRing, Subscriber>;
+
   static std::shared_ptr<PubSubRing> Create(const PubSubOptions& options = PubSubOptions{}) {
     return std::shared_ptr<PubSubRing>(new PubSubRing(options));
   }
@@ -714,8 +706,8 @@ class PubSubRing {
 
   void close() noexcept {
     const bool was_closed = closed_.exchange(true, std::memory_order_acq_rel);
-    if (!was_closed && waiter_.enable_notify()) {
-      pub_notifier_.notify_all();
+    if (!was_closed) {
+      notify_.notify_data();
     }
   }
 
@@ -724,11 +716,10 @@ class PubSubRing {
   size_t max_frame_elements() const noexcept { return max_frame_elements_; }
   QueueStats stats() const noexcept { return stats_.snapshot(); }
 
-  void notify_subscribers() noexcept {
-    if (waiter_.enable_notify()) {
-      pub_notifier_.notify_all();
-    }
-  }
+  void set_notify_hooks(const NotifyHooks* hooks) noexcept { notify_.set(hooks); }
+  const NotifyHooks* notify_hooks() const noexcept { return notify_.get(); }
+
+  void notify_subscribers() noexcept { notify_.notify_data(); }
 
   void notify_consumers() noexcept { notify_subscribers(); }
 
@@ -765,7 +756,6 @@ class PubSubRing {
         seg_unit_shift_(lay.capacity_units >= kNumAnchors ? core::Log2Pow2(lay.capacity_units / kNumAnchors) : 0u),
         tag_word_count_(lay.tag_word_count),
         max_frame_elements_(Geo::ComputeMaxFrameElements(lay.capacity_bytes, kPayloadMask)),
-        enable_notify_(options.enable_notify),
         stats_enabled_(options.telemetry != TelemetryLevel::kOff),
         arena_(options.memory, lay.total_bytes, std::max<size_t>(kFrameAlign, alignof(std::atomic<uint32_t>)),
                options.external_buffer, options.external_bytes),
@@ -773,7 +763,7 @@ class PubSubRing {
         headers_(buf_, lay.capacity_bytes),
         tag_words_(reinterpret_cast<std::atomic<uint32_t>*>(
             buf_ + core::CheckedAlignUp(lay.capacity_bytes, alignof(std::atomic<uint32_t>), "tag align"))),
-        waiter_(options),
+        notify_(options.notify_hooks),
         stats_(options.telemetry) {
     for (uint32_t i = 0; i < tag_word_count_; ++i) {
       ::new (static_cast<void*>(tag_words_ + i)) std::atomic<uint32_t>(0u);
@@ -899,7 +889,6 @@ class PubSubRing {
   const uint32_t seg_unit_shift_;
   const uint32_t tag_word_count_;
   const size_t max_frame_elements_;
-  const bool enable_notify_;
   const bool stats_enabled_;
   std::atomic<bool> closed_{false};
 
@@ -918,9 +907,7 @@ class PubSubRing {
   std::atomic<uint32_t> writer_high_water_{0};
   WriterSlot writers_[kMaxConcurrentWriters];
 
-  ZERORING_CACHELINE_ALIGN LiteNotifier pub_notifier_;
-
-  detail::Waiter waiter_;
+  detail::NotifyHookHelper notify_{};
   detail::AtomicStats stats_;
 };
 

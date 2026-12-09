@@ -220,7 +220,7 @@ class StaticMpscRing
   }
 };
 
-template <typename T, size_t CapacityBytes, size_t InlineGroups = 16>
+template <typename T, size_t CapacityBytes, size_t InlineGroups = 1>
 class StaticMpmcRing
     : public detail::ExactStaticRingBase<MpmcRing<T, InlineGroups>, MpmcOptions,
                                          MpmcRing<T, InlineGroups>::StaticRequiredBytes(CapacityBytes)> {

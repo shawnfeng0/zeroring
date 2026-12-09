@@ -415,6 +415,7 @@ TYPED_TEST(V1NativeContractTest, pmr_memory_resource_and_telemetry_counters) {
     }
 
     const auto st = q->stats();
+#if ZERORING_ENABLE_TELEMETRY
     ASSERT_EQ(st.reserve_ok, 2u);
     ASSERT_EQ(st.commit_count, 1u);
     ASSERT_EQ(st.commit_items, 2u);
@@ -423,6 +424,10 @@ TYPED_TEST(V1NativeContractTest, pmr_memory_resource_and_telemetry_counters) {
     ASSERT_EQ(st.read_empty, 1u);
     ASSERT_EQ(st.read_items, 2u);
     ASSERT_EQ(st.release_count, 1u);
+#else
+    ASSERT_EQ(st.reserve_ok, 0u);
+    ASSERT_EQ(st.commit_count, 0u);
+#endif
   }
   ASSERT_EQ(mr.bytes_in_use.load(), 0u);
   ASSERT_EQ(mr.alloc_calls.load(), mr.dealloc_calls.load());

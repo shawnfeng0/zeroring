@@ -13,6 +13,7 @@
 #include "core/config.h"
 #include "core/math.h"
 #include "core/notifier.h"
+#include "core/shared_handle.h"
 #include "core/sync.h"
 #include "core/types.h"
 #include "dma_ring.h"
