@@ -78,23 +78,34 @@ Every engine follows one uniform blocking taxonomy:
 
 ---
 
-## 4. Shared-Memory Trust Model & Defensive Hardening
+## 4. Phase Policy: In-Process Focus & Deferred Multi-Process SHM
 
-### 4.1 Design Scope: Trusted Cooperative Peers + Defensive Hardening
-All 6 SHM engines target **trusted cooperative peers** (e.g., processes in the same robotics/automotive/embedded system or heterogeneous MCU cores sharing SRAM) while enforcing low-overhead defensive guards against corruption, attach races, and abnormal peer termination (`SIGKILL`):
-- **TOCTOU-Free `AttachExisting()`**: Every SHM engine reads the ready control header once into a stack-local `ShmHeaderSnapshot`, recomputes layout, alignment (`max(LineBytes, kMetaAlign, payload_align)`), and 32-bit overflow bounds from that snapshot, and caches validated geometry locally.
-- **Reader/Writer Bounds & ABA Protection**: `ShmMpmcVarRing` propagates locally validated `(off, len)` directly into `View`, caches `Reservation` metadata (`gen16_`, `claimed_granules_`, `write_end_gran_`) locally, initializes `lease_state` solely on slot claim, and uses sequence-checked `ClearLeaseRingBitForSeq` to eliminate slot-recycle ABA.
-- **Bounded Loops & Crash Recovery**: All reader retry loops and `ShmTableLockGuard` spin loops enforce strict upper bounds; `reclaim_owner()` / `reclaim_stale_owners()` recover crashed writers, leased views, and consumer table entries without losing unrelated competing group members.
-- **Read-Only Isolation**: `ShmPubSubRing` and `ShmLatestSlot` support `AttachReadOnly` on `PROT_READ` mappings so untrusted or crash-prone subscribers can never mutate shared memory.
+### 4.1 Archive & Current Scope
+- **Git Archive Tag**: `archive/v0.1.2-shm` preserves the complete v0.1.2 6-engine single-block SHM IPC layer (`ShmSpscRing`, `ShmPubSubRing`, `ShmLatestSlot`, `ShmFramePool`, `ShmMpmcSlotRing`, `ShmMpmcVarRing`), `posix_shm.h`, `tools/cross_abi_shm_verify.cpp`, `fuzz/shm_corruption_fuzzer.cpp`, and SHM Relacy/regression suites.
+- **Current Focus**: Multi-process SHM code is temporarily removed from the active tree so development focuses exclusively on extreme Flash/RAM/latency optimization of **in-process & RTOS engines** (`SpscRing`, `MpscRing`, `ShardedMpscRing`, `PubSubRing`, `MpmcRing`, `ChunkPool`/`ZeroCopyBroadcast`, `LatestBuffer`, `Static*Ring`, `DmaSpscRing`).
 
-### 4.2 Deferred Scope (Tracked in `TODO.md` Item #3 / D3)
-- **Adversarial / Malicious RW Peers**: Full Byzantine isolation against an actively malicious peer holding `PROT_READ | PROT_WRITE` privileges on the same SHM region (e.g., forging `owner_id`s, holding cross-process locks indefinitely, or mutating arbitrary payload/header bytes mid-read) is outside v0.1.0 scope.
-- **Per-Endpoint Competing-Group Crash Recovery & Table-Lock Heartbeat Takeover**: Extending `ShmConsumerTable` with per-endpoint `owner_id` slots (for exact recovery when multiple competing readers in the same group reside in one process and die simultaneously) and cross-process table-lock heartbeat timeout takeover are deferred to post-v0.1.0 (`TODO.md` Item #3).
+### 4.2 Future SHM Extensibility Interface Constraints
+All in-process API optimizations must preserve the following invariants so cross-process / heterogeneous-core SHM engines can be re-introduced cleanly without breaking callers:
+1. **32-bit Lock-Free Atomic Baseline**: Keep all hot-path atomics strictly 32-bit (`std::atomic<uint32_t>`, 0 `__atomic_*_8` symbols on Cortex-M3/M4/M7/M55) so algorithms remain portable to 32/64-bit shared memory.
+2. **Contiguous External Arena Contract**: Retain `RequiredBufferBytes(...)` / `StaticRequiredBytes(...)` + `external_buffer` / `external_bytes` on engine options so any ring/pool can be backed by static SRAM, PMR, or future `mmap` SHM regions.
+3. **Unified Policy & Blocking Taxonomy**: Keep `try_*` (strictly non-blocking, ISR-safe), bare verbs (blocking), `*_for`/`*_until` (timed), and policy enums (`OverflowPolicy`, `SubscribeStart`, `DeliveryMode`, `RetentionPolicy`, `ConsumePolicy`) consistent with cross-process semantics.
+4. **Value-Type RAII Handles**: Keep `Reservation` / `Batch` / `ChunkLease` / `SharedChunk` / `ReadGuard` as move-only/RAII value handles without exposing raw internal control-block pointers.
 
 ---
 
-## 5. Verification & Gate Criteria
+## 5. Embedded C++ Template & Footprint Iron Rules (Thin Typed Shell + Type-Erased Core)
 
-1. **Full-Matrix Behavior, Preemption, Lost-Wakeup, Intermittent-Pause, DMA D-Cache & Fuzz Contracts**: 231 GTest cases covering all 13 engines + `DmaSpscRing` (32 B Write-Back D-Cache dirty-eviction & speculative-prefetch simulator + single-in-flight double-lease guard), POSIX blocking vs. non-blocking contracts, `[[nodiscard]]` handle safety, C++20 `std::span`/range-for/`Batch::consume_all` ergonomics, read-only SHM `inspect()` snapshots, deterministic preemption & Dekker missed-broadcast / premature-broadcast sync-point injection (`ZERORING_TEST_SYNC_POINT`), intermittent writer/reader pause & silence duty-cycle tests, out-of-order MPMC commit competing-consumer wakeup tests, symmetric SHM `wait_for_space` / `wait_for_data` Linux futex helpers, non-default-constructible & move-only lifetimes, concurrent exception safety, concurrent 32-bit/64-bit/SHM bitfield wraparound, dynamic attach/detach/epoch churn, pathological geometry & over-aligned (`alignas(128)`) types, structured SHM corruption fuzzing & `SIGKILL` recovery, and Linux futex doorbells.
-2. **Sanitizers, Fuzzing & Formal Model Checking**: Clean under GCC C++20 Release, Clang-18 ASan+LSan+UBSan, Clang-18 TSan, GCC C++17 `ZERORING_USE_PTHREAD=1`, Clang LibFuzzer coverage-guided fuzzers (`fuzz/shm_corruption_fuzzer.cpp` & `fuzz/var_ring_ops_fuzzer.cpp`), and Relacy `--mode=strict` (28 models × 10,000 = 280,000 schedules).
-3. **Embedded, Cross-ABI & Packaging Gates**: `arm-none-eabi-g++ -mcpu=cortex-m3` & `-mcpu=cortex-m7` cross-compile across all engines + `StaticDmaSpscRing` with 0 `__atomic_*_8` & 0 heap symbols (plus 0 `ldrex`/`strex` for 0-CAS SHM engines), real 64-bit ↔ 32-bit cross-ABI SHM IPC verification (`tools/cross_abi_shm_verify.cpp`), `cmake --install` + `find_package(zeroring)` + `pkg-config` (`zeroring.pc`), and single-header amalgamation (`scripts/make_single_header.py`).
+To achieve C-level Flash and RAM footprint on Cortex-M / RTOS targets while keeping C++ compile-time type safety, all new and refactored components must follow these 5 rules:
+1. **Hoist Type-Independent Logic Out of Templates**: Keep ring mechanics, synchronization, hazard/group tables, waiters, and notification logic in non-template bases or type-erased helpers (as done in `detail::HazardPinTable`); typed template shells should contain only `static_assert` checks and thin `inline` forwarding.
+2. **Keep Non-Type Size Parameters Out of Core Algorithms**: Parameters such as `Capacity` / `CapacityBytes` / `InlineGroups` should size static storage (`Static*Ring`) without duplicating core algorithm machine code per size instantiation.
+3. **Zero Virtual Calls & Zero Closure/SBO Bloat on Embedded Hot Paths**: Avoid per-subscription capturing lambdas or SBO wrappers on MCU paths; prefer function pointer + `void* ctx` (or captureless lambdas decaying to function pointers).
+4. **Zero `.rodata` Leakage & Symbol Gates**: Evaluate type traits and constants at compile time (`constexpr` / `static_assert`) and enforce Cortex-M symbol gates: **0 `__atomic_*_8`**, **0 heap symbols** under `ZERORING_NO_HEAP=1`, and **0 `__cxa_guard_*`**.
+5. **Mandatory Embedded Build Flags**: Validate MCU footprint with `-Os -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -ffunction-sections -fdata-sections -Wl,--gc-sections`.
+
+---
+
+## 6. Verification & Gate Criteria
+
+1. **Full-Matrix Behavior, Preemption, Lost-Wakeup, Intermittent-Pause, DMA D-Cache & Fuzz Contracts**: GTest suites covering all in-process engines + `DmaSpscRing` (32 B Write-Back D-Cache dirty-eviction & speculative-prefetch simulator + single-in-flight double-lease guard), POSIX blocking vs. non-blocking contracts, `[[nodiscard]]` handle safety, C++20 `std::span`/range-for/`Batch::consume_all` ergonomics, deterministic preemption & Dekker sync-point injection (`ZERORING_TEST_SYNC_POINT`), intermittent writer/reader pause & silence duty-cycle tests, out-of-order MPMC commit competing-consumer wakeup tests, non-default-constructible & move-only lifetimes, concurrent exception safety, concurrent 32-bit/64-bit wraparound, dynamic attach/detach churn, pathological geometry & over-aligned (`alignas(128)`) types.
+2. **Sanitizers, Fuzzing & Formal Model Checking**: Clean under GCC C++20 Release, Clang-18 ASan+LSan+UBSan, Clang-18 TSan, GCC C++17 `ZERORING_USE_PTHREAD=1`, Clang LibFuzzer (`fuzz/var_ring_ops_fuzzer.cpp`), and Relacy `--mode=strict`.
+3. **Embedded & Packaging Gates**: `arm-none-eabi-g++ -mcpu=cortex-m3` & `-mcpu=cortex-m7` cross-compile across all in-process engines + `StaticDmaSpscRing` with 0 `__atomic_*_8` & 0 heap symbols, `cmake --install` + `find_package(zeroring)` + `pkg-config` (`zeroring.pc`), and single-header amalgamation (`scripts/make_single_header.py`).
