@@ -599,7 +599,7 @@ TEST(Uint32WraparoundTest, ConcurrentPubSubDropOldestAndMpmcFrameRolloverStress)
   for (const auto& tc : kPsCases) {
     zeroring::PubSubOptions opt;
     opt.capacity_bytes = 512;
-    using Ring = zeroring::PubSubRing<uint64_t>;
+    using Ring = zeroring::MultiPubSubRing<uint64_t>;
     auto ring = Ring::Create(opt);
     Hook::seed_pubsub_drop(*ring, tc.base_u, tc.half_epochs);
 

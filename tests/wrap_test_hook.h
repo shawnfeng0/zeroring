@@ -73,14 +73,14 @@ struct WrapTestHook {
     return r.core_.write_pos_.load(std::memory_order_acquire);
   }
 
-  template <typename T>
-  static void seed_pubsub_drop(PubSubRing<T>& r, uint32_t base_units, uint32_t half_epochs) noexcept {
+  template <typename T, bool MP>
+  static void seed_pubsub_drop(PubSubRing<T, MP>& r, uint32_t base_units, uint32_t half_epochs) noexcept {
     r.core_.claim_units_.store(base_units, std::memory_order_relaxed);
     r.core_.half_epochs_.store(half_epochs, std::memory_order_relaxed);
   }
 
-  template <typename T>
-  static uint64_t pubsub_drop_claim64(const PubSubRing<T>& r) noexcept {
+  template <typename T, bool MP>
+  static uint64_t pubsub_drop_claim64(const PubSubRing<T, MP>& r) noexcept {
     return r.core_.load_claim_units_64();
   }
 

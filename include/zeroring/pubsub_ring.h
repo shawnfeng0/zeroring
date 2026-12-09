@@ -135,9 +135,6 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
     const uint32_t fb = frame_bytes(elem_count);
     const uint32_t fb_units = fb >> unit_shift_;
 
-    // Acquire 4B writer serializer (unlimited publishers, zero lap-horizon overlap, readers remain 100% lock-free).
-    acquire_write_lock();
-
     const uint32_t old_u = claim_units_.load(std::memory_order_relaxed);
     const uint32_t off_u = old_u & unit_mask_;
     const uint32_t to_end_u = capacity_units_ - off_u;
@@ -194,8 +191,6 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
     store_header(frame_off_bytes, (lap8 << kLapShift) | elem_count, std::memory_order_release);
     set_granule_tag(frame_off_u, lap_tag, std::memory_order_release);
     record_anchor(frame_u, frame_off_u);
-
-    release_write_lock();
 
     if (ZERORING_UNLIKELY(notify_.has_hooks())) {
       notify_.notify_data();
@@ -334,20 +329,6 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
     }
   }
 
-  void acquire_write_lock() noexcept {
-    uint32_t spins = 0u;
-    for (;;) {
-      uint32_t expected = 0u;
-      if (ZERORING_LIKELY(
-              write_lock_.compare_exchange_weak(expected, 1u, std::memory_order_acquire, std::memory_order_relaxed))) {
-        return;
-      }
-      detail::SpinBackoffStep(spins);
-    }
-  }
-
-  void release_write_lock() noexcept { write_lock_.store(0u, std::memory_order_release); }
-
   const uint32_t elem_size_;
   const uint32_t frame_align_;
   const uint32_t payload_offset_;
@@ -366,8 +347,7 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
   std::byte* const buf_;
   std::atomic<uint32_t>* const tag_words_;
 
-  ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> write_lock_{0};
-  std::atomic<uint32_t> claim_units_{0};
+  ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> claim_units_{0};
   std::atomic<uint32_t> half_epochs_{0};
   std::atomic<uint32_t> wrap_skip_from_{0};
   std::atomic<uint32_t> wrap_skip_to_{0};
@@ -772,15 +752,35 @@ class PubSubSubscriberCore {
   uint64_t total_dropped_bytes_{0};
 };
 
+template <bool MultiProducer>
+struct PubSubWriteLock {
+  struct Guard {};
+  static Guard lock_writer() noexcept { return {}; }
+};
+
+template <>
+struct PubSubWriteLock<true> {
+  UniqueLock<DefaultMutex> lock_writer() noexcept { return UniqueLock<DefaultMutex>(mu_); }
+
+ private:
+  DefaultMutex mu_{};
+};
+
 }  // namespace detail
 
 /**
  * @brief Lock-free variable-length Pub/Sub broadcast ring (`kDropOldest`).
  *
+ * - Default (`MultiProducer == false`): **zero-lock SPMC** (single publisher, unlimited
+ *   lock-free readers, 0 B lock overhead, zero spinlocks, ISR-safe publish).
+ * - Multi-publisher (`MultiProducer == true` / `MultiPubSubRing<T>`): serializes concurrent
+ *   publishers via `DefaultMutex` (OS sleeping mutex with RTOS priority inheritance, zero
+ *   busy-spin), while readers remain 100% lock-free.
+ *
  * Thin typed shell over `detail::PubSubRingCore` (zero per-type Flash bloat).
  */
-template <typename T = std::byte>
-class PubSubRing {
+template <typename T = std::byte, bool MultiProducer = false>
+class PubSubRing : private detail::PubSubWriteLock<MultiProducer> {
  public:
   static_assert(std::is_trivially_copyable_v<T>,
                 "zeroring::PubSubRing<T> (Seqlock drop-oldest broadcast) requires trivially copyable T "
@@ -792,6 +792,7 @@ class PubSubRing {
 
   using Geo = detail::FrameGeometry<T, 8u>;
 
+  static constexpr bool kMultiProducer = MultiProducer;
   static constexpr OverflowPolicy kPolicy = OverflowPolicy::kDropOldest;
   static constexpr size_t kHeaderBytes = Geo::kHeaderBytes;
   static constexpr size_t kFrameAlign = Geo::kFrameAlign;
@@ -801,14 +802,13 @@ class PubSubRing {
   static constexpr size_t kNumAnchors = detail::PubSubRingCore::kNumAnchors;
 
   // ---------------------------------------------------------------------------
-  // Publisher (Unlimited publishers, never blocks on slow subscribers, 8B handle)
+  // Publisher (Default SPMC zero-lock; MultiProducer=true uses DefaultMutex; 8B handle)
   // ---------------------------------------------------------------------------
   class Publisher {
    public:
-    explicit Publisher(const std::shared_ptr<PubSubRing>& ring) noexcept
-        : raw_(ring ? &ring->core_ : nullptr) {}
+    explicit Publisher(const std::shared_ptr<PubSubRing>& ring) noexcept : ring_(ring.get()) {}
 
-    explicit Publisher(PubSubRing& ring) noexcept : raw_(&ring.core_) {}
+    explicit Publisher(PubSubRing& ring) noexcept : ring_(&ring) {}
 
     ~Publisher() noexcept = default;
     Publisher(const Publisher&) = delete;
@@ -816,7 +816,7 @@ class PubSubRing {
     Publisher(Publisher&&) = delete;
     Publisher& operator=(Publisher&&) = delete;
 
-    bool valid() const noexcept { return raw_ != nullptr; }
+    bool valid() const noexcept { return ring_ != nullptr; }
     explicit operator bool() const noexcept { return valid(); }
 
     ZERORING_NODISCARD bool try_publish(const T& value) noexcept { return try_publish_batch(&value, 1u); }
@@ -825,13 +825,19 @@ class PubSubRing {
     void push(const T& value) noexcept { (void)try_publish_batch(&value, 1u); }
 
     ZERORING_NODISCARD bool try_publish_batch(const T* values, size_t count) noexcept {
-      return raw_ != nullptr && raw_->try_publish_batch_raw(values, count);
+      if (ZERORING_UNLIKELY(ring_ == nullptr)) return false;
+      auto guard = ring_->lock_writer();
+      (void)guard;
+      return ring_->core_.try_publish_batch_raw(values, count);
     }
 
     ZERORING_NODISCARD bool try_write_bytes(const void* src, size_t bytes) noexcept {
       static_assert(sizeof(T) == 1 && std::is_trivially_copyable_v<T>,
                     "try_write_bytes requires byte-like element type (std::byte, uint8_t, char)");
-      return raw_ != nullptr && raw_->try_publish_batch_raw(src, bytes);
+      if (ZERORING_UNLIKELY(ring_ == nullptr)) return false;
+      auto guard = ring_->lock_writer();
+      (void)guard;
+      return ring_->core_.try_publish_batch_raw(src, bytes);
     }
 
     bool write_bytes(const void* src, size_t bytes) noexcept { return try_write_bytes(src, bytes); }
@@ -845,11 +851,11 @@ class PubSubRing {
     bool flush(std::chrono::nanoseconds timeout = std::chrono::seconds(1)) noexcept { return flush_for(timeout); }
 
     bool flush_for(std::chrono::nanoseconds timeout) noexcept {
-      return raw_ != nullptr && raw_->flush_for_raw(timeout);
+      return ring_ != nullptr && ring_->core_.flush_for_raw(timeout);
     }
 
    private:
-    detail::PubSubRingCore* raw_{nullptr};
+    PubSubRing* ring_{nullptr};
   };
 
   // ---------------------------------------------------------------------------
@@ -959,6 +965,11 @@ class PubSubRing {
   detail::PubSubRingCore core_;
 };
 
-using BytePubSubRing = PubSubRing<std::byte>;
+using BytePubSubRing = PubSubRing<std::byte, false>;
+
+template <typename T = std::byte>
+using MultiPubSubRing = PubSubRing<T, true>;
+
+using ByteMultiPubSubRing = PubSubRing<std::byte, true>;
 
 }  // namespace zeroring

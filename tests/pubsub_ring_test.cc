@@ -124,7 +124,7 @@ TEST(PubSubDropOldestTest, ConcurrentMultiWriterAndSixSubscribersSeqlockIntegrit
   opt.capacity_bytes = 2048;
   opt.enable_notify = false;
 
-  auto ring = zeroring::BytePubSubRing::Create(opt);
+  auto ring = zeroring::ByteMultiPubSubRing::Create(opt);
 
   struct PacketHeader {
     uint32_t writer_id;
@@ -143,7 +143,7 @@ TEST(PubSubDropOldestTest, ConcurrentMultiWriterAndSixSubscribersSeqlockIntegrit
 
   for (size_t s = 0; s < kSubscribers; ++s) {
     sub_threads.emplace_back([&, s] {
-      zeroring::BytePubSubRing::Subscriber sub(ring, zeroring::SubscribeStart::kTail);
+      zeroring::ByteMultiPubSubRing::Subscriber sub(ring, zeroring::SubscribeStart::kTail);
       std::array<uint8_t, 256> buf{};
       std::array<int64_t, kWriters> last_seq{{-1, -1}};
       size_t local_ok = 0;
@@ -189,7 +189,7 @@ TEST(PubSubDropOldestTest, ConcurrentMultiWriterAndSixSubscribersSeqlockIntegrit
   std::vector<std::thread> writer_threads;
   for (size_t w = 0; w < kWriters; ++w) {
     writer_threads.emplace_back([&, w] {
-      zeroring::BytePubSubRing::Publisher pub(ring);
+      zeroring::ByteMultiPubSubRing::Publisher pub(ring);
       std::array<uint8_t, 192> pkt{};
       for (uint32_t seq = 0; seq < kMsgsPerWriter; ++seq) {
         const uint32_t plen = 4u + ((w * 29u + seq * 17u) % 120u);

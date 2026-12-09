@@ -266,11 +266,12 @@ class StaticShardedMpscRing : public detail::ExactStaticRingBase<ShardedMpscRing
   }
 };
 
-template <typename T, size_t CapacityBytes>
-class StaticPubSubRing : public detail::ExactStaticRingBase<PubSubRing<T>, PubSubOptions,
-                                                            PubSubRing<T>::StaticRequiredBytes(CapacityBytes)> {
+template <typename T, size_t CapacityBytes, bool MultiProducer = false>
+class StaticPubSubRing
+    : public detail::ExactStaticRingBase<PubSubRing<T, MultiProducer>, PubSubOptions,
+                                         PubSubRing<T, MultiProducer>::StaticRequiredBytes(CapacityBytes)> {
   static_assert(CapacityBytes > 0u, "zeroring::StaticPubSubRing requires CapacityBytes > 0");
-  using RingT = PubSubRing<T>;
+  using RingT = PubSubRing<T, MultiProducer>;
   using Base = detail::ExactStaticRingBase<RingT, PubSubOptions, RingT::StaticRequiredBytes(CapacityBytes)>;
 
  public:

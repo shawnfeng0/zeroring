@@ -467,11 +467,12 @@ TEST(DynamicParticipantChurnTest, MpmcRingSlowStrictDetachUnblocksWritersAndAtLe
 // 7. PubSubRing & ShmPubSubRing: Dynamic Multi-Publisher & Multi-Subscriber Churn
 // -----------------------------------------------------------------------------
 TEST(DynamicParticipantChurnTest, PubSubRingAndShmPubSubRingDynamicMultiPubMultiSubChurn) {
-  // (A) In-process PubSubRing<uint32_t>
+  // (A) In-process MultiPubSubRing<uint32_t>
   {
     PubSubOptions opt{};
     opt.capacity_bytes = 2048u;
-    auto ring = PubSubRing<uint32_t>::Create(opt);
+    using RingT = zeroring::MultiPubSubRing<uint32_t>;
+    auto ring = RingT::Create(opt);
     ASSERT_NE(ring, nullptr);
 
     std::atomic<bool> done{false};
@@ -492,7 +493,7 @@ TEST(DynamicParticipantChurnTest, PubSubRingAndShmPubSubRingDynamicMultiPubMulti
 
     // Resident fast subscriber.
     std::thread resident_t([&]() {
-      PubSubRing<uint32_t>::Subscriber sub(ring, SubscribeStart::kOldestAvailable);
+      RingT::Subscriber sub(ring, SubscribeStart::kOldestAvailable);
       std::vector<uint32_t> out(320u, 0u);
       while (!done.load(std::memory_order_acquire) || sub.has_data()) {
         auto rr = sub.try_read(out.data(), out.size());
@@ -515,7 +516,7 @@ TEST(DynamicParticipantChurnTest, PubSubRingAndShmPubSubRingDynamicMultiPubMulti
         std::vector<uint32_t> out(320u, 0u);
         uint32_t iter = 0u;
         while (!done.load(std::memory_order_acquire)) {
-          PubSubRing<uint32_t>::Subscriber sub(ring, starts[(c + iter) % 3u]);
+          RingT::Subscriber sub(ring, starts[(c + iter) % 3u]);
           auto rr = ((iter & 7u) == 0u) ? sub.read_for(out.data(), out.size(), 2ms)
                                         : sub.try_read(out.data(), out.size());
           ASSERT_FALSE(rr.truncated);
@@ -535,7 +536,7 @@ TEST(DynamicParticipantChurnTest, PubSubRingAndShmPubSubRingDynamicMultiPubMulti
         uint32_t seq = 1u;
         std::vector<uint32_t> frame;
         for (uint32_t wave = 0u; wave < 10u; ++wave) {
-          PubSubRing<uint32_t>::Publisher pub(ring);
+          RingT::Publisher pub(ring);
           for (uint32_t m = 0u; m < 40u; ++m) {
             const size_t n = ((m % 15u) == 0u) ? 280u : (4u + ((wid * 7u + m * 5u) % 24u));
             frame.resize(n);

@@ -42,7 +42,7 @@ include/zeroring/
 ├── spsc_ring.h                 // zeroring::SpscRing<T>             (lock-free BipBuffer, fixed + variable + 2-pass stream)
 ├── mpsc_ring.h                 // zeroring::MpscRing<T>             (4B inline header, 0 SlotMeta[], wait-free consumer)
 ├── sharded_mpsc_ring.h         // zeroring::ShardedMpscRing<T, K>   (K SpscRing shards, wait-free 0-CAS producer)
-├── pubsub_ring.h               // zeroring::PubSubRing<T>           (0-RMW Seqlock kDropOldest broadcast, 8-slice anchor)
+├── pubsub_ring.h               // zeroring::PubSubRing<T, MP=false> (default 0-lock SPMC Seqlock; MultiPubSubRing<T> uses DefaultMutex)
 ├── mpmc_ring.h                 // zeroring::MpmcRing<T>             (Kafka multi-group + broadcast, WaitAll & DropOldest)
 ├── chunk_pool.h                // zeroring::ChunkPool<T> & ZeroCopyBroadcast<T> (32-bit ABA pool, skips pinned readers)
 ├── latest_buffer.h             // zeroring::LatestBuffer<T, R>      (wait-free R+2 N-Buffer keep_last(1))
@@ -95,12 +95,14 @@ All in-process API optimizations must preserve the following invariants so cross
 
 ## 5. Embedded C++ Template & Footprint Iron Rules (Thin Typed Shell + Type-Erased Core)
 
-To achieve C-level Flash and RAM footprint on Cortex-M / RTOS targets while keeping C++ compile-time type safety, all new and refactored components must follow these 5 rules:
+To achieve C-level Flash and RAM footprint on Cortex-M / RTOS targets while keeping C++ compile-time type safety, all new and refactored components must follow these 7 rules:
 1. **Hoist Type-Independent Logic Out of Templates**: Keep ring mechanics, synchronization, hazard/group tables, waiters, and notification logic in non-template bases or type-erased helpers (as done in `detail::HazardPinTable`); typed template shells should contain only `static_assert` checks and thin `inline` forwarding.
 2. **Keep Non-Type Size Parameters Out of Core Algorithms**: Parameters such as `Capacity` / `CapacityBytes` / `InlineGroups` should size static storage (`Static*Ring`) without duplicating core algorithm machine code per size instantiation.
 3. **Zero Virtual Calls & Zero Closure/SBO Bloat on Embedded Hot Paths**: Avoid per-subscription capturing lambdas or SBO wrappers on MCU paths; prefer function pointer + `void* ctx` (or captureless lambdas decaying to function pointers).
 4. **Zero `.rodata` Leakage & Symbol Gates**: Evaluate type traits and constants at compile time (`constexpr` / `static_assert`) and enforce Cortex-M symbol gates: **0 `__atomic_*_8`**, **0 heap symbols** under `ZERORING_NO_HEAP=1`, and **0 `__cxa_guard_*`**.
 5. **Mandatory Embedded Build Flags**: Validate MCU footprint with `-Os -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -ffunction-sections -fdata-sections -Wl,--gc-sections`.
+6. **No Busy-Wait Spinlocks (Zero CPU-Wasting Mutexes)**: Never use atomic busy-wait spinlocks for mutual exclusion (risk of CPU waste and RTOS priority-inversion starvation). Prefer true lock-free algorithms / flat-combining (`TicketSerializer`), single-writer zero-lock defaults (`PubSubRing<T, false>`), or OS sleeping mutexes (`DefaultMutex`, which supports RTOS priority inheritance) when serialization is required (`ConsumerGroupTable::mgmt_mutex_`, `MultiPubSubRing<T>`).
+7. **C++17 Minimum Compatibility**: Use C++17-standard Empty Base Optimization (EBO) instead of C++20-only `[[no_unique_address]]` so `-std=c++17 -Wall -Wextra -Wattributes` compiles with 0 warnings and 0 empty-member overhead.
 
 ---
 

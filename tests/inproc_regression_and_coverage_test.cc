@@ -235,13 +235,13 @@ TEST(InprocRegressionTest, PubSubAndZcbSubscriberMoveNoUafHugeWrapAndManyWriters
     ASSERT_FALSE(moved_sub.has_data());
   }
 
-  // (B) PubSubRing > kMaxConcurrentWriters (12 writers concurrently hammering small arena).
+  // (B) zeroring::MultiPubSubRing (12 writers concurrently hammering small arena via DefaultMutex).
   {
     PubSubOptions opt{};
     opt.capacity_bytes = 1024u;
-    auto ring = PubSubRing<uint32_t>::Create(opt);
+    auto ring = zeroring::MultiPubSubRing<uint32_t>::Create(opt);
     ASSERT_NE(ring, nullptr);
-    PubSubRing<uint32_t>::Subscriber sub(ring, SubscribeStart::kOldestAvailable);
+    zeroring::MultiPubSubRing<uint32_t>::Subscriber sub(ring, SubscribeStart::kOldestAvailable);
 
     constexpr int kWriters = 12;
     constexpr uint32_t kPerWriter = 500u;
@@ -250,7 +250,7 @@ TEST(InprocRegressionTest, PubSubAndZcbSubscriberMoveNoUafHugeWrapAndManyWriters
     writers.reserve(kWriters);
     for (int w = 0; w < kWriters; ++w) {
       writers.emplace_back([&, w]() {
-        PubSubRing<uint32_t>::Publisher p(ring);
+        zeroring::MultiPubSubRing<uint32_t>::Publisher p(ring);
         for (uint32_t i = 0u; i < kPerWriter; ++i) {
           uint32_t payload[2] = {static_cast<uint32_t>(w), i};
           ASSERT_TRUE(p.try_publish_batch(payload, 2u));
