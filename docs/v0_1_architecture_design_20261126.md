@@ -43,6 +43,7 @@ include/zeroring/
 ├── mpsc_ring.h                 // zeroring::MpscRing<T>             (4B inline header, 0 SlotMeta[], wait-free consumer)
 ├── sharded_mpsc_ring.h         // zeroring::ShardedMpscRing<T, K>   (K SpscRing shards, wait-free 0-CAS producer)
 ├── pubsub_ring.h               // zeroring::PubSubRing<T, MP=false> (default 0-lock SPMC Seqlock; MultiPubSubRing<T> uses DefaultMutex)
+├── slot_pubsub_ring.h          // zeroring::SlotPubSubRing<T, VL=false> (0-lock 0-spin 5-state ver[N]+data[N*G] Seqlock, ByteSlotPubSubRing)
 ├── mpmc_ring.h                 // zeroring::MpmcRing<T>             (Kafka multi-group + broadcast, WaitAll & DropOldest)
 ├── chunk_pool.h                // zeroring::ChunkPool<T> & ZeroCopyBroadcast<T> (32-bit ABA pool, skips pinned readers)
 ├── latest_buffer.h             // zeroring::LatestBuffer<T, R>      (wait-free R+2 N-Buffer keep_last(1))

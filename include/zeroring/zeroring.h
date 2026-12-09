@@ -22,5 +22,6 @@
 #include "mpsc_ring.h"
 #include "pubsub_ring.h"
 #include "sharded_mpsc_ring.h"
+#include "slot_pubsub_ring.h"
 #include "spsc_ring.h"
 #include "static_storage.h"

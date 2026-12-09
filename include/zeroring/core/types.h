@@ -357,6 +357,13 @@ struct PubSubOptions : CommonOptions {
   size_t capacity{0};
 };
 
+// Options for zeroring::SlotPubSubRing<T> and zeroring::ByteSlotPubSubRing
+// (zero-lock, zero-spin, unlimited multi-producer & zero-registration multi-subscriber).
+struct SlotPubSubOptions : CommonOptions {
+  size_t capacity{8};        // Slot count (rounded up to power of 2, minimum 2)
+  size_t granule_bytes{32};  // Per-slot granule bytes for ByteSlotPubSubRing (rounded up to multiple of 4, min 8)
+};
+
 // Options for zeroring::MpmcRing<T, InlineGroups>.
 // Single contiguous byte arena with 4B inline headers (zero separate SlotMeta[] array).
 // Supports Kafka-style multiple competing Consumer Groups (`Consumer(ring, group_id)`),

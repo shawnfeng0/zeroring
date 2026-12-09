@@ -16,6 +16,7 @@
 #include "zeroring/mpsc_ring.h"
 #include "zeroring/pubsub_ring.h"
 #include "zeroring/sharded_mpsc_ring.h"
+#include "zeroring/slot_pubsub_ring.h"
 #include "zeroring/spsc_ring.h"
 
 namespace zeroring {
@@ -82,6 +83,29 @@ struct WrapTestHook {
   template <typename T, bool MP>
   static uint64_t pubsub_drop_claim64(const PubSubRing<T, MP>& r) noexcept {
     return r.core_.load_claim_units_64();
+  }
+
+  template <typename T, bool VL>
+  static void seed_slot_pubsub(SlotPubSubRing<T, VL>& r, uint32_t base_seq) noexcept {
+    const uint32_t n = r.core_.slot_count();
+    const uint32_t mask = n - 1u;
+    r.core_.write_seq_.store(base_seq, std::memory_order_relaxed);
+    for (uint32_t i = 0u; i < n; ++i) {
+      const uint32_t s = (base_seq - n + i) & detail::SlotPubSubRingCore::kSeqMask;
+      r.core_.ver_words()[s & mask].store(
+          detail::SlotPubSubRingCore::MakeVer(s, detail::SlotPubSubRingCore::kStateFree), std::memory_order_relaxed);
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+  }
+
+  template <typename T, bool VL>
+  static std::atomic<uint32_t>& slot_pubsub_ver_at(SlotPubSubRing<T, VL>& r, uint32_t idx) noexcept {
+    return r.core_.ver_words()[idx & r.core_.slot_mask()];
+  }
+
+  template <typename T, bool VL>
+  static uint32_t slot_pubsub_write_seq(const SlotPubSubRing<T, VL>& r) noexcept {
+    return r.core_.write_seq_.load(std::memory_order_acquire);
   }
 
   template <typename T>

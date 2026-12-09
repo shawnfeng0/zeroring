@@ -19,6 +19,7 @@
 #include "mpsc_ring.h"
 #include "pubsub_ring.h"
 #include "sharded_mpsc_ring.h"
+#include "slot_pubsub_ring.h"
 #include "spsc_ring.h"
 
 namespace zeroring {
@@ -284,6 +285,54 @@ class StaticPubSubRing
   static PubSubOptions NormalizeOpt(PubSubOptions opt) noexcept {
     opt.capacity_bytes = CapacityBytes;
     opt.capacity = 0u;
+    return opt;
+  }
+};
+
+template <typename T, size_t Capacity>
+class StaticSlotPubSubRing
+    : public detail::ExactStaticRingBase<
+          SlotPubSubRing<T, false>, SlotPubSubOptions, SlotPubSubRing<T, false>::StaticRequiredBytes(Capacity),
+          detail::StaticMaxAlign(detail::kStaticRingDefaultAlign<SlotPubSubRing<T, false>>, alignof(T))> {
+  static_assert(Capacity > 0u, "zeroring::StaticSlotPubSubRing requires Capacity > 0");
+  using RingT = SlotPubSubRing<T, false>;
+  using Base =
+      detail::ExactStaticRingBase<RingT, SlotPubSubOptions, RingT::StaticRequiredBytes(Capacity),
+                                  detail::StaticMaxAlign(detail::kStaticRingDefaultAlign<RingT>, alignof(T))>;
+
+ public:
+  using Publisher = typename RingT::Publisher;
+  using Subscriber = typename RingT::Subscriber;
+
+  explicit StaticSlotPubSubRing(SlotPubSubOptions opt = SlotPubSubOptions{}) : Base(NormalizeOpt(opt)) {}
+
+ private:
+  static SlotPubSubOptions NormalizeOpt(SlotPubSubOptions opt) noexcept {
+    opt.capacity = Capacity;
+    return opt;
+  }
+};
+
+template <size_t SlotCount, size_t GranuleBytes = 32u>
+class StaticByteSlotPubSubRing
+    : public detail::ExactStaticRingBase<ByteSlotPubSubRing, SlotPubSubOptions,
+                                         ByteSlotPubSubRing::StaticRequiredBytes(SlotCount, GranuleBytes)> {
+  static_assert(SlotCount > 0u, "zeroring::StaticByteSlotPubSubRing requires SlotCount > 0");
+  static_assert(GranuleBytes >= 8u, "zeroring::StaticByteSlotPubSubRing requires GranuleBytes >= 8");
+  using RingT = ByteSlotPubSubRing;
+  using Base =
+      detail::ExactStaticRingBase<RingT, SlotPubSubOptions, RingT::StaticRequiredBytes(SlotCount, GranuleBytes)>;
+
+ public:
+  using Publisher = typename RingT::Publisher;
+  using Subscriber = typename RingT::Subscriber;
+
+  explicit StaticByteSlotPubSubRing(SlotPubSubOptions opt = SlotPubSubOptions{}) : Base(NormalizeOpt(opt)) {}
+
+ private:
+  static SlotPubSubOptions NormalizeOpt(SlotPubSubOptions opt) noexcept {
+    opt.capacity = SlotCount;
+    opt.granule_bytes = GranuleBytes;
     return opt;
   }
 };
