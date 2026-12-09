@@ -56,11 +56,3 @@ target_include_directories(mpsc_logging_bench SYSTEM PRIVATE ${moodycamel_concur
 add_executable(scenario_selection_bench scenario_selection_bench.cpp)
 target_link_libraries(scenario_selection_bench PRIVATE zeroring)
 
-if(UNIX)
-  add_executable(shm_ipc_bench shm_ipc_bench.cpp)
-  target_link_libraries(shm_ipc_bench PRIVATE zeroring)
-  if(NOT APPLE)
-    target_link_libraries(shm_ipc_bench PRIVATE rt)
-  endif()
-endif()
-

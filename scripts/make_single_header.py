@@ -62,18 +62,11 @@ def amalgamate(entry_files: list[pathlib.Path], include_root: pathlib.Path) -> s
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate single-header zeroring amalgamation")
     parser.add_argument("-o", "--output", required=True, help="Output header path")
-    parser.add_argument(
-        "--with-posix-shm",
-        action="store_true",
-        help="Also bundle POSIX/Linux <zeroring/posix_shm.h> helpers (host Unix/Linux only)",
-    )
     args = parser.parse_args()
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     include_root = repo_root / "include"
     entries = [include_root / "zeroring" / "zeroring.h"]
-    if args.with_posix_shm:
-        entries.append(include_root / "zeroring" / "posix_shm.h")
 
     content = amalgamate(entries, include_root)
     out_path = pathlib.Path(args.output)

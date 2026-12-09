@@ -17,5 +17,4 @@ function(zeroring_add_fuzzer target_name source_file)
     )
 endfunction()
 
-zeroring_add_fuzzer(shm_corruption_fuzzer shm_corruption_fuzzer.cpp)
 zeroring_add_fuzzer(var_ring_ops_fuzzer var_ring_ops_fuzzer.cpp)

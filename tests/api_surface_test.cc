@@ -13,7 +13,6 @@
 #include "zeroring/mpsc_ring.h"
 #include "zeroring/pubsub_ring.h"
 #include "zeroring/sharded_mpsc_ring.h"
-#include "zeroring/shm_ring.h"
 #include "zeroring/spsc_ring.h"
 
 namespace {
@@ -49,13 +48,7 @@ TEST(V3ApiSurfaceTest, native_options_have_expected_defaults) {
   static_assert(std::is_same_v<zeroring::ZeroCopyBroadcast<int>::Options, zeroring::ZeroCopyBroadcastOptions>);
   ASSERT_EQ(zcb_opt.ring_capacity, 16u);
 
-  const auto standalone = zeroring::ShmMpmcReaderOptions::Standalone();
-  ASSERT_EQ(standalone.group_id, zeroring::kShmStandaloneGroup);
-  ASSERT_EQ(standalone.start, zeroring::SubscribeStart::kTail);
 
-  const auto grouped = zeroring::ShmMpmcReaderOptions::Group(7u);
-  ASSERT_EQ(grouped.group_id, 7u);
-  ASSERT_EQ(grouped.start, zeroring::SubscribeStart::kOldestAvailable);
 }
 
 TEST(V3ApiSurfaceTest, producer_and_consumer_signatures_are_present) {
@@ -69,9 +62,6 @@ TEST(V3ApiSurfaceTest, producer_and_consumer_signatures_are_present) {
   static_assert(std::is_same_v<zeroring::ByteSpscRing, zeroring::SpscRing<std::byte>>);
   static_assert(std::is_same_v<zeroring::ByteMpscRing, zeroring::MpscRing<std::byte>>);
   static_assert(std::is_same_v<zeroring::ByteMpmcRing, zeroring::MpmcRing<std::byte>>);
-  static_assert(std::is_same_v<zeroring::ShmFramePool<>::TakeStatus, zeroring::ShmTakeStatus>);
-  static_assert(std::is_same_v<zeroring::ShmMpmcSlotRing<>::TakeStatus, zeroring::ShmTakeStatus>);
-  static_assert(std::is_same_v<zeroring::ShmMpmcVarRing<>::TakeStatus, zeroring::ShmTakeStatus>);
 
   static_assert(std::is_same<decltype(&Ring::Create), std::shared_ptr<Ring> (*)(const zeroring::MpmcOptions&)>::value,
                 "MpmcRing::Create signature changed unexpectedly");
@@ -172,29 +162,6 @@ TEST(V3ApiSurfaceTest, producer_and_consumer_signatures_are_present) {
                              uint64_t (zeroring::PubSubRing<int>::Subscriber::*)() const noexcept>::value);
   static_assert(std::is_same<decltype(&zeroring::ZeroCopyBroadcast<int>::Subscriber::dropped_frames),
                              uint64_t (zeroring::ZeroCopyBroadcast<int>::Subscriber::*)() const noexcept>::value);
-  static_assert(std::is_same<decltype(&zeroring::ShmPubSubRing<int>::Subscriber::dropped_bytes),
-                             uint64_t (zeroring::ShmPubSubRing<int>::Subscriber::*)() const noexcept>::value);
-  static_assert(std::is_same<decltype(&zeroring::ShmFramePool<>::Reader::dropped_frames),
-                             uint64_t (zeroring::ShmFramePool<>::Reader::*)() const noexcept>::value);
-  static_assert(std::is_same<decltype(&zeroring::ShmMpmcSlotRing<>::Reader::dropped_frames),
-                             uint64_t (zeroring::ShmMpmcSlotRing<>::Reader::*)() const noexcept>::value);
-  static_assert(std::is_same<decltype(&zeroring::ShmMpmcVarRing<>::Reader::dropped_frames),
-                             uint64_t (zeroring::ShmMpmcVarRing<>::Reader::*)() const noexcept>::value);
-  static_assert(std::is_same<decltype(&zeroring::ShmSpscRing<int>::Producer::try_reserve),
-                             zeroring::ShmSpscRing<int>::Reservation (zeroring::ShmSpscRing<int>::Producer::*)(
-                                 size_t) noexcept>::value);
-  static_assert(
-      std::is_same<decltype(&zeroring::ShmSpscRing<int>::Consumer::try_read),
-                   zeroring::ShmSpscRing<int>::Batch (zeroring::ShmSpscRing<int>::Consumer::*)() noexcept>::value);
-  static_assert(
-      std::is_same<decltype(&zeroring::ShmFramePool<>::Writer::try_reserve),
-                   zeroring::ShmFramePool<>::Reservation (zeroring::ShmFramePool<>::Writer::*)() noexcept>::value);
-  static_assert(std::is_same<decltype(&zeroring::ShmMpmcSlotRing<>::Writer::try_reserve),
-                             zeroring::ShmMpmcSlotRing<>::Reservation (
-                                 zeroring::ShmMpmcSlotRing<>::Writer::*)() noexcept>::value);
-  static_assert(std::is_same<decltype(&zeroring::ShmMpmcVarRing<>::Writer::try_reserve),
-                             zeroring::ShmMpmcVarRing<>::Reservation (zeroring::ShmMpmcVarRing<>::Writer::*)(
-                                 uint32_t) noexcept>::value);
 
   // Unified 0/1 feature macros on host.
   static_assert(ZERORING_ENABLE_TELEMETRY == 1 || ZERORING_ENABLE_TELEMETRY == 0);
@@ -221,16 +188,6 @@ TEST(V3ApiSurfaceTest, producer_and_consumer_signatures_are_present) {
   assert_handle_bool(static_cast<zeroring::PubSubRing<int>::Publisher*>(nullptr));
   assert_handle_bool(static_cast<zeroring::PubSubRing<int>::Subscriber*>(nullptr));
   assert_handle_bool(static_cast<zeroring::ZeroCopyBroadcast<int>::Subscriber*>(nullptr));
-  assert_handle_bool(static_cast<zeroring::ShmSpscRing<int>::Producer*>(nullptr));
-  assert_handle_bool(static_cast<zeroring::ShmSpscRing<int>::Consumer*>(nullptr));
-  assert_handle_bool(static_cast<zeroring::ShmPubSubRing<int>::Publisher*>(nullptr));
-  assert_handle_bool(static_cast<zeroring::ShmPubSubRing<int>::Subscriber*>(nullptr));
-  assert_handle_bool(static_cast<zeroring::ShmFramePool<>::Writer*>(nullptr));
-  assert_handle_bool(static_cast<zeroring::ShmFramePool<>::Reader*>(nullptr));
-  assert_handle_bool(static_cast<zeroring::ShmMpmcSlotRing<>::Writer*>(nullptr));
-  assert_handle_bool(static_cast<zeroring::ShmMpmcSlotRing<>::Reader*>(nullptr));
-  assert_handle_bool(static_cast<zeroring::ShmMpmcVarRing<>::Writer*>(nullptr));
-  assert_handle_bool(static_cast<zeroring::ShmMpmcVarRing<>::Reader*>(nullptr));
 }
 
 TEST(V3ApiSurfaceTest, spsc_byte_helpers_and_pubsub_parity) {
@@ -342,147 +299,6 @@ TEST(V3ApiSurfaceTest, spsc_byte_helpers_and_pubsub_parity) {
   ASSERT_FALSE(sub.pop(v2));
 }
 
-TEST(V3ApiSurfaceTest, shm_default_on_waiter_doorbell_and_reservation_write_bytes) {
-  auto bell_cb = [](void* ctx) noexcept { ++(*static_cast<uint32_t*>(ctx)); };
-
-  // 1. ShmSpscRing default kOnWaiter.
-  {
-    using Ring = zeroring::ShmSpscRing<uint32_t, 64>;
-    const size_t bytes = Ring::RequiredBufferBytes(16u);
-    alignas(64) std::vector<std::byte> storage(bytes + 64u);
-    void* mem = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(storage.data()) + 63u) & ~uintptr_t{63u});
-    auto ring = Ring::CreateInPlace(mem, bytes, 16u);
-    ASSERT_TRUE(ring);
-    uint32_t rings = 0u;
-    Ring::Producer prod(ring, zeroring::ShmDoorbell{bell_cb, &rings});
-    Ring::Consumer cons(ring);
-    ASSERT_TRUE(prod.valid() && static_cast<bool>(prod));
-    ASSERT_TRUE(cons.valid() && static_cast<bool>(cons));
-    ASSERT_TRUE(prod.try_push(42u));
-    ASSERT_EQ(rings, 0u);
-  }
-
-  // 2. ShmPubSubRing default kOnWaiter + Subscriber valid()/operator bool().
-  {
-    using Ring = zeroring::ShmPubSubRing<uint32_t, 64>;
-    const size_t bytes = Ring::RequiredBufferBytes(512u);
-    alignas(64) std::vector<std::byte> storage(bytes + 64u);
-    void* mem = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(storage.data()) + 63u) & ~uintptr_t{63u});
-    auto ring = Ring::CreateInPlace(mem, bytes, 512u);
-    ASSERT_TRUE(ring);
-    uint32_t rings = 0u;
-    Ring::Publisher pub(ring, zeroring::ShmDoorbell{bell_cb, &rings});
-    Ring::Subscriber sub(ring, zeroring::SubscribeStart::kOldestAvailable);
-    ASSERT_TRUE(pub.valid() && static_cast<bool>(pub));
-    ASSERT_TRUE(sub.valid() && static_cast<bool>(sub));
-    ASSERT_TRUE(pub.publish(123u));
-    ASSERT_EQ(rings, 0u);
-  }
-
-  // 3. ShmLatestSlot default kOnWaiter.
-  {
-    using Slot = zeroring::ShmLatestSlot<uint32_t, 64>;
-    alignas(64) std::array<std::byte, Slot::RequiredBufferBytes()> mem{};
-    auto slot = Slot::CreateInPlace(mem.data(), mem.size());
-    ASSERT_TRUE(slot);
-    uint32_t rings = 0u;
-    slot.write(55u, zeroring::ShmDoorbell{bell_cb, &rings});
-    ASSERT_EQ(rings, 0u);
-  }
-
-  // 4. ShmFramePool bind() + Reservation::write_bytes() + default kOnWaiter.
-  {
-    using Pool = zeroring::ShmFramePool<uint32_t, 64>;
-    zeroring::ShmFramePoolOptions opt{};
-    opt.frame_bytes = 64u;
-    opt.slot_count = 4u;
-    const size_t bytes = Pool::RequiredBufferBytes(opt);
-    alignas(64) std::vector<std::byte> storage(bytes + 64u);
-    void* mem = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(storage.data()) + 63u) & ~uintptr_t{63u});
-    auto pool = Pool::CreateInPlace(mem, bytes, opt);
-    ASSERT_TRUE(pool);
-
-    uint32_t rings = 0u;
-    Pool::Writer w;
-    Pool::Reader r;
-    ASSERT_FALSE(w.valid());
-    ASSERT_FALSE(r.valid());
-    ASSERT_TRUE(w.bind(pool, 1u, zeroring::ShmDoorbell{bell_cb, &rings}));
-    ASSERT_TRUE(r.bind(pool, zeroring::SubscribeStart::kOldestAvailable, zeroring::ConsumePolicy::kSequential, 2u));
-    ASSERT_TRUE(w.valid() && r.valid());
-
-    auto res = w.try_reserve();
-    ASSERT_TRUE(res);
-    const std::array<uint32_t, 2> data{0x11223344u, 0x55667788u};
-    ASSERT_TRUE(res.write_bytes(nullptr, 0u));
-    ASSERT_TRUE(res.write_bytes(data.data(), static_cast<uint32_t>(sizeof(data))));
-    ASSERT_FALSE(res.write_bytes(data.data(), res.capacity() + 1u));
-    ASSERT_TRUE(res.commit(static_cast<uint32_t>(sizeof(data)), 9u));
-    ASSERT_EQ(rings, 0u);
-
-    auto view = r.try_take();
-    ASSERT_TRUE(view);
-    ASSERT_EQ(view.size(), sizeof(data));
-    ASSERT_EQ(view.meta(), 9u);
-    std::array<uint32_t, 2> out{};
-    std::memcpy(out.data(), view.data(), sizeof(out));
-    ASSERT_EQ(out, data);
-  }
-
-  // 5. ShmMpmcSlotRing Reservation::write_bytes(nullptr, 0) + default kOnWaiter.
-  {
-    using Ring = zeroring::ShmMpmcSlotRing<uint32_t, 64>;
-    zeroring::ShmMpmcSlotOptions opt{};
-    opt.payload_size = 32u;
-    opt.queue_depth = 4u;
-    const size_t bytes = Ring::RequiredBufferBytes(opt);
-    alignas(64) std::vector<std::byte> storage(bytes + 64u);
-    void* mem = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(storage.data()) + 63u) & ~uintptr_t{63u});
-    auto ring = Ring::CreateInPlace(mem, bytes, opt);
-    ASSERT_TRUE(ring);
-    uint32_t rings = 0u;
-    Ring::Writer w(ring, 1u, zeroring::ShmDoorbell{bell_cb, &rings});
-    auto res = w.try_reserve();
-    ASSERT_TRUE(res);
-    ASSERT_TRUE(res.write_bytes(nullptr, 0u));
-    const uint32_t val = 0xCAFEBABEu;
-    ASSERT_TRUE(res.write_bytes(&val, sizeof(val)));
-    ASSERT_TRUE(res.commit(7u));
-    ASSERT_EQ(rings, 0u);
-  }
-
-  // 6. ShmMpmcVarRing Reservation::write_bytes() + default kOnWaiter.
-  {
-    using Ring = zeroring::ShmMpmcVarRing<uint32_t, 64>;
-    zeroring::ShmMpmcVarOptions opt{};
-    opt.arena_bytes = 512u;
-    opt.queue_depth = 4u;
-    const size_t bytes = Ring::RequiredBufferBytes(opt);
-    alignas(64) std::vector<std::byte> storage(bytes + 64u);
-    void* mem = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(storage.data()) + 63u) & ~uintptr_t{63u});
-    auto ring = Ring::CreateInPlace(mem, bytes, opt);
-    ASSERT_TRUE(ring);
-    uint32_t rings = 0u;
-    Ring::Writer w(ring, 1u, zeroring::ShmDoorbell{bell_cb, &rings});
-    Ring::Reader r(ring, zeroring::ShmMpmcReaderOptions::Standalone(zeroring::SubscribeStart::kOldestAvailable));
-    auto res = w.try_reserve(64u);
-    ASSERT_TRUE(res);
-    const std::array<uint32_t, 2> data{0xAAAABBBBu, 0xCCCCDDDDu};
-    ASSERT_TRUE(res.write_bytes(nullptr, 0u));
-    ASSERT_TRUE(res.write_bytes(data.data(), static_cast<uint32_t>(sizeof(data))));
-    ASSERT_FALSE(res.write_bytes(data.data(), res.capacity() + 1u));
-    ASSERT_TRUE(res.commit(static_cast<uint32_t>(sizeof(data)), 42u));
-    ASSERT_EQ(rings, 0u);
-
-    auto view = r.try_take();
-    ASSERT_TRUE(view);
-    ASSERT_EQ(view.size(), sizeof(data));
-    ASSERT_EQ(view.meta(), 42u);
-    std::array<uint32_t, 2> out{};
-    std::memcpy(out.data(), view.data(), sizeof(out));
-    ASSERT_EQ(out, data);
-  }
-}
 
 TEST(V3ApiSurfaceTest, posix_blocking_reserve_read_and_batch2_invariants) {
   // 1. SpscRing / MpscRing / ShardedMpscRing / MpmcRing blocking reserve() + read() + impossible request pre-check.
@@ -780,171 +596,7 @@ TEST(V3ApiSurfaceTest, ModernCppRangeForSpanAndBatchForEachConsumeAll) {
 #endif
   }
 
-  // 4. ShmSpscRing: Reservation range-for/span() + Batch::consume_all()
-  {
-    const size_t bytes = zeroring::ShmSpscRing<uint32_t>::RequiredBufferBytes(8u);
-    std::vector<std::byte> storage(bytes + 128u, std::byte{0});
-    void* ptr = storage.data();
-    size_t sp = storage.size();
-    ptr = std::align(128u, bytes, ptr, sp);
-    ASSERT_NE(ptr, nullptr);
-    auto ring = zeroring::ShmSpscRing<uint32_t>::CreateInPlace(ptr, bytes, 8u);
-    ASSERT_TRUE(ring.valid());
-    zeroring::ShmSpscRing<uint32_t>::Producer prod(ring);
-    zeroring::ShmSpscRing<uint32_t>::Consumer cons(ring);
-    auto res = prod.try_reserve(3u);
-    ASSERT_TRUE(static_cast<bool>(res));
-    uint32_t k = 1u;
-    for (uint32_t& slot : res) slot = k++;
-#if ZERORING_HAS_SPAN
-    ASSERT_EQ(res.span().size(), 3u);
-#endif
-    ASSERT_TRUE(res.commit(3u));
-    uint32_t sum = 0u;
-    auto b = cons.try_read();
-    ASSERT_TRUE(static_cast<bool>(b));
-    b.consume_all([&](uint32_t v) { sum += v; });
-    ASSERT_EQ(sum, 6u);
-  }
 }
 
-TEST(V3ApiSurfaceTest, ShmReadOnlyInspectSnapshotsAcrossAllSixEngines) {
-  auto alloc_aligned = [](size_t bytes) {
-    auto storage = std::make_unique<std::vector<std::byte>>(bytes + 128u, std::byte{0});
-    void* ptr = storage->data();
-    size_t sp = storage->size();
-    ptr = std::align(128u, bytes, ptr, sp);
-    return std::pair<std::unique_ptr<std::vector<std::byte>>, void*>(std::move(storage), ptr);
-  };
-
-  // 1. ShmSpscRing::inspect()
-  {
-    const size_t bytes = zeroring::ShmSpscRing<uint32_t>::RequiredBufferBytes(8u);
-    auto [buf, mem] = alloc_aligned(bytes);
-    auto ring = zeroring::ShmSpscRing<uint32_t>::CreateInPlace(mem, bytes, 8u);
-    zeroring::ShmSpscRing<uint32_t>::Producer p(ring);
-    ASSERT_TRUE(p.try_push(1u));
-    ASSERT_TRUE(p.try_push(2u));
-    auto snap = ring.inspect();
-    ASSERT_TRUE(snap.valid);
-    ASSERT_FALSE(snap.closed);
-    ASSERT_EQ(snap.capacity, 8u);
-    ASSERT_EQ(snap.readable, 2u);
-    ASSERT_EQ(snap.free_approx, 6u);
-  }
-
-  // 2. ShmPubSubRing::inspect() (including AttachReadOnly)
-  {
-    const size_t bytes = zeroring::ShmPubSubRing<uint32_t>::RequiredBufferBytes(256u);
-    auto [buf, mem] = alloc_aligned(bytes);
-    auto rw = zeroring::ShmPubSubRing<uint32_t>::CreateInPlace(mem, bytes, 256u);
-    auto ro = zeroring::ShmPubSubRing<uint32_t>::AttachReadOnly(mem, bytes);
-    zeroring::ShmPubSubRing<uint32_t>::Publisher pub(rw);
-    ASSERT_TRUE(pub.publish(42u));
-    auto snap = ro.inspect();
-    ASSERT_TRUE(snap.valid);
-    ASSERT_TRUE(snap.read_only);
-    ASSERT_GT(snap.claim_units, 0u);
-    ASSERT_EQ(snap.capacity_bytes, 256u);
-  }
-
-  // 3. ShmLatestSlot::inspect() (including AttachReadOnly)
-  {
-    const size_t bytes = zeroring::ShmLatestSlot<uint32_t>::RequiredBufferBytes();
-    auto [buf, mem] = alloc_aligned(bytes);
-    auto rw = zeroring::ShmLatestSlot<uint32_t>::CreateInPlace(mem, bytes);
-    auto ro = zeroring::ShmLatestSlot<uint32_t>::AttachReadOnly(mem, bytes);
-    ASSERT_FALSE(ro.inspect().has_value);
-    rw.write(99u);
-    auto snap = ro.inspect();
-    ASSERT_TRUE(snap.valid);
-    ASSERT_TRUE(snap.read_only);
-    ASSERT_TRUE(snap.has_value);
-    ASSERT_EQ(snap.published_seq, 1u);
-  }
-
-  // 4. ShmFramePool::inspect() + byte_span()
-  {
-    zeroring::ShmFramePoolOptions opt{64u, 4u, 64u, 2u};
-    const size_t bytes = zeroring::ShmFramePool<uint32_t>::RequiredBufferBytes(opt);
-    auto [buf, mem] = alloc_aligned(bytes);
-    auto pool = zeroring::ShmFramePool<uint32_t>::CreateInPlace(mem, bytes, opt);
-    zeroring::ShmFramePool<uint32_t>::Writer w(pool, 1u);
-    zeroring::ShmFramePool<uint32_t>::Reader r(pool, zeroring::SubscribeStart::kOldestAvailable);
-    auto res = w.try_reserve();
-    ASSERT_TRUE(res.valid());
-#if ZERORING_HAS_SPAN
-    ASSERT_EQ(res.byte_span().size(), 64u);
-#endif
-    ASSERT_EQ(pool.inspect().writing_slots, 1u);
-    ASSERT_TRUE(res.commit(4u, 7u));
-    auto view = r.try_take();
-    ASSERT_TRUE(view.valid());
-#if ZERORING_HAS_SPAN
-    ASSERT_EQ(view.byte_span().size(), 4u);
-#endif
-    auto snap = pool.inspect();
-    ASSERT_EQ(snap.published_count, 1u);
-    ASSERT_EQ(snap.pinned_slots, 1u);
-    ASSERT_EQ(snap.writing_slots, 0u);
-    ASSERT_EQ(snap.active_writers, 1u);
-    ASSERT_EQ(snap.active_readers, 1u);
-  }
-
-  // 5. ShmMpmcSlotRing::inspect() + byte_span()
-  {
-    zeroring::ShmMpmcSlotOptions opt{};
-    opt.payload_size = 16u;
-    opt.queue_depth = 4u;
-    opt.overflow_policy = zeroring::OverflowPolicy::kWaitAllReaders;
-    const size_t bytes = zeroring::ShmMpmcSlotRing<uint32_t>::RequiredBufferBytes(opt);
-    auto [buf, mem] = alloc_aligned(bytes);
-    auto ring = zeroring::ShmMpmcSlotRing<uint32_t>::CreateInPlace(mem, bytes, opt);
-    zeroring::ShmMpmcSlotRing<uint32_t>::Writer w(ring, 1u);
-    zeroring::ShmMpmcSlotRing<uint32_t>::Reader r(
-        ring, zeroring::ShmMpmcReaderOptions::Standalone(zeroring::SubscribeStart::kOldestAvailable,
-                                                         zeroring::DeliveryMode::kStrict));
-    auto res = w.try_reserve();
-    ASSERT_TRUE(res.valid());
-#if ZERORING_HAS_SPAN
-    ASSERT_EQ(res.byte_span().size(), 16u);
-#endif
-    ASSERT_EQ(ring.inspect().writing_slots, 1u);
-    ASSERT_EQ(ring.inspect().strict_consumer_groups, 1u);
-    ASSERT_TRUE(res.commit(12u));
-    ASSERT_EQ(ring.inspect().published_count, 1u);
-  }
-
-  // 6. ShmMpmcVarRing::inspect() + byte_span()
-  {
-    zeroring::ShmMpmcVarOptions opt{};
-    opt.arena_bytes = 256u;
-    opt.max_payload_bytes = 64u;
-    opt.queue_depth = 4u;
-    const size_t bytes = zeroring::ShmMpmcVarRing<uint32_t>::RequiredBufferBytes(opt);
-    auto [buf, mem] = alloc_aligned(bytes);
-    auto ring = zeroring::ShmMpmcVarRing<uint32_t>::CreateInPlace(mem, bytes, opt);
-    zeroring::ShmMpmcVarRing<uint32_t>::Writer w(ring, 1u);
-    zeroring::ShmMpmcVarRing<uint32_t>::Reader r(
-        ring, zeroring::ShmMpmcReaderOptions::Standalone(zeroring::SubscribeStart::kOldestAvailable));
-    auto res = w.try_reserve(32u);
-    ASSERT_TRUE(res.valid());
-#if ZERORING_HAS_SPAN
-    ASSERT_GE(res.byte_span().size(), 32u);
-#endif
-    ASSERT_EQ(ring.inspect().writing_slots, 1u);
-    ASSERT_TRUE(res.commit(8u, 55u));
-    auto v = r.try_take();
-    ASSERT_TRUE(v.valid());
-#if ZERORING_HAS_SPAN
-    ASSERT_EQ(v.byte_span().size(), 8u);
-#endif
-    auto snap = ring.inspect();
-    ASSERT_EQ(snap.published_count, 1u);
-    ASSERT_EQ(snap.pinned_slots, 1u);
-    ASSERT_GT(snap.used_granules, 0u);
-    ASSERT_EQ(snap.writing_slots, 0u);
-  }
-}
 
 }  // namespace
