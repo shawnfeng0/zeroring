@@ -51,7 +51,7 @@ inline void DestroyDynamicChunkList(MemoryResource* memory, ChunkT* head) noexce
  */
 class HazardPinTable {
  public:
-  static constexpr uint32_t kInlinePinSlots = 4u;
+  static constexpr uint32_t kInlinePinSlots = 3u;
 #if ZERORING_SINGLE_CORE
   static constexpr uint32_t kPinChunkSize = 8u;
 #elif defined(ZERORING_RELACY_MODE)
@@ -231,19 +231,18 @@ class ConsumerGroupTable {
   static constexpr uint32_t kDynamicChunkSize = 4u;
 
   struct GroupSlot {
-    static constexpr uint32_t kFree = 0u;
-    static constexpr uint32_t kAttaching = 1u;
-    static constexpr uint32_t kActive = 2u;
+    static constexpr uint8_t kFree = 0u;
+    static constexpr uint8_t kAttaching = 1u;
+    static constexpr uint8_t kActive = 2u;
 
-    std::atomic<uint32_t> state{kFree};
     std::atomic<uint32_t> cons_pos{0u};
-    std::atomic<uint32_t> members{0u};
-    std::atomic<uint32_t> is_strict{1u};  // 1 = kStrict (backpressure), 0 = kBestEffort (evictable)
     std::atomic<uint32_t> dropped_frames{0u};
     std::atomic<uint32_t> dropped_bytes{0u};
-    uint32_t group_tag{0u};  // Guarded by `mgmt_mutex_` while `state != kFree`
+    uint32_t group_tag{0u};  // Guarded by `mgmt_lock_` while `state != kFree`
+    std::atomic<uint8_t> state{kFree};
+    std::atomic<uint8_t> is_strict{1u};  // 1 = kStrict (backpressure), 0 = kBestEffort (evictable)
+    std::atomic<uint16_t> members{0u};
     bool is_intrusive{false};
-    GroupSlot* intrusive_prev{nullptr};
     GroupSlot* intrusive_next{nullptr};
   };
 
@@ -253,7 +252,7 @@ class ConsumerGroupTable {
   };
 
   ConsumerGroupTable(GroupSlot* inline_slots, uint32_t inline_count) noexcept
-      : inline_slots_(inline_slots), inline_count_(inline_count) {
+      : inline_count_(static_cast<uint16_t>(inline_count)), inline_slots_(inline_slots) {
     inline_slots_[0].group_tag = kDefaultGroupId;
   }
 
@@ -279,7 +278,7 @@ class ConsumerGroupTable {
 
   ZERORING_NOINLINE size_t group_members(uint32_t group_id) const noexcept {
     const uint32_t tag = group_id & kGroupIdMask;
-    UniqueLock<DefaultMutex> lock(mgmt_mutex_);
+    MgmtLockGuard lock(mgmt_lock_);
     for (uint32_t i = 0; i < inline_count_; ++i) {
       const auto& g = inline_slots_[i];
       if (g.state.load(std::memory_order_acquire) == GroupSlot::kActive && g.group_tag == tag) {
@@ -345,12 +344,12 @@ class ConsumerGroupTable {
       return nullptr;
     }
     const uint32_t tag = group_id & kGroupIdMask;
-    UniqueLock<DefaultMutex> lock(mgmt_mutex_);
+    MgmtLockGuard lock(mgmt_lock_);
 
     // Fast path for pre-reserved default Group 0 (`inline_slots_[0]`).
     if (tag == kDefaultGroupId) {
       auto& g = inline_slots_[0];
-      const uint32_t cur_m = g.members.load(std::memory_order_relaxed);
+      const uint16_t cur_m = g.members.load(std::memory_order_relaxed);
       if (cur_m > 0u) {
         if ((g.is_strict.load(std::memory_order_relaxed) != 0u) != is_strict) {
           return nullptr;
@@ -393,7 +392,7 @@ class ConsumerGroupTable {
     GroupSlot* free_slot = nullptr;
     for (uint32_t i = 1u; i < inline_count_; ++i) {
       auto& g = inline_slots_[i];
-      const uint32_t st = g.state.load(std::memory_order_acquire);
+      const uint8_t st = g.state.load(std::memory_order_acquire);
       if (st == GroupSlot::kActive && g.group_tag == tag) {
         if ((g.is_strict.load(std::memory_order_relaxed) != 0u) != is_strict) {
           return nullptr;
@@ -413,7 +412,7 @@ class ConsumerGroupTable {
       tail = c;
       for (uint32_t i = 0u; i < kDynamicChunkSize; ++i) {
         auto& g = c->slots[i];
-        const uint32_t st = g.state.load(std::memory_order_acquire);
+        const uint8_t st = g.state.load(std::memory_order_acquire);
         if (st == GroupSlot::kActive && g.group_tag == tag) {
           if ((g.is_strict.load(std::memory_order_relaxed) != 0u) != is_strict) {
             return nullptr;
@@ -443,7 +442,7 @@ class ConsumerGroupTable {
                                bool clamp_nontrivial_to_g0, const std::atomic<uint32_t>& evict_pos,
                                MemoryResource* memory, bool allow_dynamic, HazardPinTable::PinSlot* attach_pin,
                                ResolveAttachFn&& resolve_attach) noexcept {
-    UniqueLock<DefaultMutex> lock(mgmt_mutex_);
+    MgmtLockGuard lock(mgmt_lock_);
 
     if (max_subscribers > 0u && active_subscribers_.load(std::memory_order_acquire) >= max_subscribers) {
       return nullptr;
@@ -487,14 +486,14 @@ class ConsumerGroupTable {
   }
 
   // Returns true if detaching emptied the group (caller should trigger reclamation).
-  bool detach(GroupSlot* g, bool is_subscriber) noexcept {
-    UniqueLock<DefaultMutex> lock(mgmt_mutex_);
+  ZERORING_NOINLINE bool detach(GroupSlot* g, bool is_subscriber) noexcept {
+    MgmtLockGuard lock(mgmt_lock_);
     if (is_subscriber) {
       active_subscribers_.fetch_sub(1u, std::memory_order_seq_cst);
     } else {
       active_consumers_.fetch_sub(1u, std::memory_order_seq_cst);
     }
-    const uint32_t prev_m = g->members.fetch_sub(1u, std::memory_order_acq_rel);
+    const uint16_t prev_m = g->members.fetch_sub(1u, std::memory_order_acq_rel);
     if (prev_m == 1u) {
       const bool was_strict = (g->is_strict.load(std::memory_order_relaxed) != 0u);
       g->state.store(GroupSlot::kFree, std::memory_order_seq_cst);
@@ -514,6 +513,22 @@ class ConsumerGroupTable {
   }
 
  private:
+  struct MgmtLockGuard {
+    std::atomic<uint32_t>& lock;
+    explicit MgmtLockGuard(std::atomic<uint32_t>& l) noexcept : lock(l) {
+      uint32_t spins = 0u;
+      for (;;) {
+        uint32_t expected = 0u;
+        if (ZERORING_LIKELY(lock.compare_exchange_weak(expected, 1u, std::memory_order_acquire,
+                                                       std::memory_order_relaxed))) {
+          return;
+        }
+        SpinBackoffStep(spins);
+      }
+    }
+    ~MgmtLockGuard() noexcept { lock.store(0u, std::memory_order_release); }
+  };
+
   static constexpr uint32_t kScanWriterBit = 0x80000000u;
 
   void enter_scan_shared() noexcept {
@@ -545,26 +560,21 @@ class ConsumerGroupTable {
 
   void link_intrusive_locked(GroupSlot* g) noexcept {
     enter_scan_exclusive();
-    g->intrusive_prev = nullptr;
     g->intrusive_next = intrusive_head_;
-    if (intrusive_head_ != nullptr) {
-      intrusive_head_->intrusive_prev = g;
-    }
     intrusive_head_ = g;
     leave_scan_exclusive();
   }
 
   void unlink_intrusive_locked(GroupSlot* g) noexcept {
     enter_scan_exclusive();
-    if (g->intrusive_prev != nullptr) {
-      g->intrusive_prev->intrusive_next = g->intrusive_next;
-    } else if (intrusive_head_ == g) {
-      intrusive_head_ = g->intrusive_next;
+    GroupSlot** pp = &intrusive_head_;
+    while (*pp != nullptr) {
+      if (*pp == g) {
+        *pp = g->intrusive_next;
+        break;
+      }
+      pp = &((*pp)->intrusive_next);
     }
-    if (g->intrusive_next != nullptr) {
-      g->intrusive_next->intrusive_prev = g->intrusive_prev;
-    }
-    g->intrusive_prev = nullptr;
     g->intrusive_next = nullptr;
     leave_scan_exclusive();
   }
@@ -592,9 +602,6 @@ class ConsumerGroupTable {
     g.dropped_bytes.store(0u, std::memory_order_relaxed);
     g.members.store(1u, std::memory_order_relaxed);
 
-    // Dekker-order `extra_groups_ever_used_ = 1` BEFORE waiting for any in-flight Group 0
-    // move-pop to finish and recording `nontrivial_move_floor_`, so NO extra group (1st or Nth)
-    // can ever read a non-trivial frame that Group 0 already moved out of.
     const bool first_extra = (extra_groups_ever_used_.load(std::memory_order_relaxed) == 0u);
     extra_groups_ever_used_.store(1u, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -643,23 +650,23 @@ class ConsumerGroupTable {
     return &g;
   }
 
-  std::atomic<uint32_t> active_groups_{0};
-  std::atomic<uint32_t> active_consumers_{0};
-  std::atomic<uint32_t> active_subscribers_{0};
-  std::atomic<uint32_t> strict_groups_{0};
-  std::atomic<uint32_t> best_effort_groups_{0};
-  std::atomic<uint32_t> extra_groups_ever_used_{0};
-  std::atomic<uint32_t> g0_move_inflight_{0};
-  std::atomic<uint32_t> scan_rw_{0};
+  std::atomic<uint16_t> active_groups_{0};
+  std::atomic<uint16_t> active_consumers_{0};
+  std::atomic<uint16_t> active_subscribers_{0};
+  std::atomic<uint16_t> strict_groups_{0};
+  std::atomic<uint16_t> best_effort_groups_{0};
+  std::atomic<uint16_t> g0_move_inflight_{0};
+  std::atomic<uint8_t> extra_groups_ever_used_{0};
+  bool has_nontrivial_move_floor_{false};  // Protected by `mgmt_lock_`
+  const uint16_t inline_count_;
 
-  mutable DefaultMutex mgmt_mutex_;
-  uint32_t next_sub_tag_{0};               // Protected by `mgmt_mutex_`
-  uint32_t nontrivial_move_floor_{0};      // Protected by `mgmt_mutex_`
-  bool has_nontrivial_move_floor_{false};  // Protected by `mgmt_mutex_`
+  std::atomic<uint32_t> scan_rw_{0};
+  mutable std::atomic<uint32_t> mgmt_lock_{0};
+  uint32_t next_sub_tag_{0};           // Protected by `mgmt_lock_`
+  uint32_t nontrivial_move_floor_{0};  // Protected by `mgmt_lock_`
   std::atomic<GroupChunk*> dynamic_head_{nullptr};
-  GroupSlot* intrusive_head_{nullptr};  // Protected by `mgmt_mutex_` + `scan_rw_`
+  GroupSlot* intrusive_head_{nullptr};  // Protected by `mgmt_lock_` + `scan_rw_`
   GroupSlot* const inline_slots_;
-  const uint32_t inline_count_;
 };
 
 }  // namespace detail

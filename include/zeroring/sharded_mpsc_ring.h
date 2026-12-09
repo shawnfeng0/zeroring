@@ -348,7 +348,7 @@ class ShardedMpscRingCore {
   ArenaBuffer arena_;
   Shard* const shards_;
   NotifyHookHelper notify_{};
-  AtomicStats stats_;
+  [[no_unique_address]] AtomicStats stats_;
 };
 
 }  // namespace detail

@@ -121,7 +121,7 @@ class ArenaBuffer {
               size_t external_bytes = 0)
       : mr_(mr != nullptr ? mr : DefaultMemoryResource()),
         bytes_(bytes),
-        alignment_(alignment < alignof(max_align_t) ? alignof(max_align_t) : alignment) {
+        alignment_(static_cast<uint32_t>(alignment < alignof(max_align_t) ? alignof(max_align_t) : alignment)) {
     if (bytes_ == 0) {
       return;
     }
@@ -192,7 +192,7 @@ class ArenaBuffer {
   MemoryResource* mr_{nullptr};
   std::byte* ptr_{nullptr};
   size_t bytes_{0};
-  size_t alignment_{alignof(max_align_t)};
+  uint32_t alignment_{static_cast<uint32_t>(alignof(max_align_t))};
   bool owns_memory_{false};
 };
 

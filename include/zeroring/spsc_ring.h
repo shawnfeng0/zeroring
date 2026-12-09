@@ -324,7 +324,7 @@ class SpscRingCore {
   ArenaBuffer arena_;
   SpscCoreBase core_;
   NotifyHookHelper notify_{};
-  AtomicStats stats_;
+  [[no_unique_address]] AtomicStats stats_;
 };
 
 }  // namespace detail

@@ -484,19 +484,19 @@ class MpscRingCore {
 
   const uint32_t capacity_bytes_;
   const uint32_t mask_;
-  const size_t max_frame_elements_;
-  const bool enable_shrink_on_commit_;
+  const uint32_t max_frame_elements_;
   const uint32_t notify_watermark_mask_;
+  const bool enable_shrink_on_commit_;
   const bool stats_enabled_;
-  const TypeErasedDestroyRangeFn destroy_fn_;
   std::atomic<bool> closed_{false};
+  const TypeErasedDestroyRangeFn destroy_fn_;
   RawFrameArena arena_;
 
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> write_pos_{0};
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> read_pos_{0};
 
   NotifyHookHelper notify_{};
-  AtomicStats stats_;
+  [[no_unique_address]] AtomicStats stats_;
 };
 
 }  // namespace detail

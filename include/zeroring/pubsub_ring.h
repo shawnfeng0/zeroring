@@ -340,21 +340,21 @@ class PubSubRingCore {
   const uint32_t elem_size_;
   const uint32_t frame_align_;
   const uint32_t payload_offset_;
-  const uint8_t unit_shift_;
-  const uint8_t cap_unit_shift_;
-  const uint8_t seg_unit_shift_;
-  const bool stats_enabled_;
   const uint32_t capacity_bytes_;
   const uint32_t capacity_units_;
   const uint32_t unit_mask_;
   const uint32_t tag_word_count_;
-  const size_t max_frame_elements_;
+  const uint32_t max_frame_elements_;
+  const uint8_t unit_shift_;
+  const uint8_t cap_unit_shift_;
+  const uint8_t seg_unit_shift_;
+  const bool stats_enabled_;
   std::atomic<bool> closed_{false};
 
   detail::ArenaBuffer arena_;
   std::byte* const buf_;
-  detail::InlineHeaderTable<4u> headers_;
   std::atomic<uint32_t>* const tag_words_;
+  [[no_unique_address]] detail::InlineHeaderTable<4u> headers_;
 
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> write_lock_{0};
   std::atomic<uint32_t> claim_units_{0};
@@ -366,7 +366,7 @@ class PubSubRingCore {
   std::atomic<uint32_t> anchors_[kNumAnchors]{};
 
   detail::NotifyHookHelper notify_;
-  detail::AtomicStats stats_;
+  [[no_unique_address]] detail::AtomicStats stats_;
 };
 
 class PubSubSubscriberCore {

@@ -254,17 +254,17 @@ class RawFrameArena {
  public:
   RawFrameArena(MemoryResource* mr, uint32_t capacity_bytes, uint32_t elem_size, uint32_t frame_align,
                 uint32_t payload_offset, void* external_buf = nullptr, size_t external_bytes = 0)
-      : elem_size_(elem_size),
-        frame_align_(frame_align),
-        payload_offset_(payload_offset),
-        arena_(mr, capacity_bytes, frame_align, external_buf, external_bytes),
-        buf_(arena_.data()),
-        headers_(buf_, capacity_bytes) {}
+      : arena_(mr, capacity_bytes, frame_align, external_buf, external_bytes),
+        elem_size_(elem_size),
+        frame_align_(static_cast<uint16_t>(frame_align)),
+        payload_offset_(static_cast<uint16_t>(payload_offset)),
+        headers_(arena_.data(), capacity_bytes) {}
 
   RawFrameArena(const RawFrameArena&) = delete;
   RawFrameArena& operator=(const RawFrameArena&) = delete;
 
-  std::byte* data() const noexcept { return buf_; }
+  std::byte* data() const noexcept { return const_cast<std::byte*>(arena_.data()); }
+  MemoryResource* resource() const noexcept { return arena_.resource(); }
   uint32_t elem_size() const noexcept { return elem_size_; }
   uint32_t frame_align() const noexcept { return frame_align_; }
   uint32_t payload_offset() const noexcept { return payload_offset_; }
@@ -280,31 +280,33 @@ class RawFrameArena {
     return 0u;
   }
 
-  void* payload_ptr(uint32_t frame_offset) const noexcept { return buf_ + frame_offset + payload_offset_; }
+  void* payload_ptr(uint32_t frame_offset) const noexcept { return data() + frame_offset + payload_offset_; }
 
   uint32_t load_header(uint32_t byte_offset, std::memory_order order) const noexcept {
-    return headers_.load(buf_, byte_offset, order);
+    return headers_.load(arena_.data(), byte_offset, order);
   }
 
   void store_header(uint32_t byte_offset, uint32_t value, std::memory_order order) noexcept {
-    headers_.store(buf_, byte_offset, value, order);
+    headers_.store(arena_.data(), byte_offset, value, order);
   }
 
   bool compare_exchange_header_weak(uint32_t byte_offset, uint32_t& expected, uint32_t desired,
                                     std::memory_order success, std::memory_order failure) noexcept {
-    return headers_.compare_exchange_weak(buf_, byte_offset, expected, desired, success, failure);
+    return headers_.compare_exchange_weak(arena_.data(), byte_offset, expected, desired, success, failure);
   }
 
-  void zero_bytes(uint32_t byte_offset, uint32_t byte_len) noexcept { headers_.zero_bytes(buf_, byte_offset, byte_len); }
+  void zero_bytes(uint32_t byte_offset, uint32_t byte_len) noexcept {
+    headers_.zero_bytes(arena_.data(), byte_offset, byte_len);
+  }
 
   ZERORING_NOINLINE void zero_wrapped_range(uint32_t start_pos, uint32_t len, uint32_t capacity_bytes,
                                             uint32_t mask) noexcept {
     if (len == 0u) return;
     const uint32_t off = start_pos & mask;
     const uint32_t first = std::min(len, capacity_bytes - off);
-    headers_.zero_bytes(buf_, off, first);
+    headers_.zero_bytes(arena_.data(), off, first);
     if (len > first) {
-      headers_.zero_bytes(buf_, 0u, len - first);
+      headers_.zero_bytes(arena_.data(), 0u, len - first);
     }
   }
 
@@ -353,19 +355,19 @@ class RawFrameArena {
       const uint32_t kind = hdr & kFrameKindMask;
       if (ZERORING_LIKELY(IsFrameDataKind(kind))) {
         const uint32_t count = hdr & kFramePayloadMask;
-        auto* data = static_cast<uint8_t*>(payload_ptr(off));
+        auto* payload = static_cast<uint8_t*>(payload_ptr(off));
         cursor_pos += frame_bytes(count);
         if (first_skip_elems != nullptr) {
           const uint32_t skip = *first_skip_elems;
           *first_skip_elems = 0u;
           if (ZERORING_LIKELY(count > skip)) {
-            out_ptr = data + static_cast<size_t>(skip) * elem_size_;
+            out_ptr = payload + static_cast<size_t>(skip) * elem_size_;
             out_count = static_cast<size_t>(count - skip);
             return true;
           }
           continue;
         }
-        out_ptr = data;
+        out_ptr = payload;
         out_count = count;
         return true;
       }
@@ -377,12 +379,11 @@ class RawFrameArena {
   }
 
  private:
-  const uint32_t elem_size_;
-  const uint32_t frame_align_;
-  const uint32_t payload_offset_;
   ArenaBuffer arena_;
-  std::byte* const buf_;
-  InlineHeaderTable<4u> headers_;
+  const uint32_t elem_size_;
+  const uint16_t frame_align_;
+  const uint16_t payload_offset_;
+  [[no_unique_address]] InlineHeaderTable<4u> headers_;
 };
 
 // -----------------------------------------------------------------------------
