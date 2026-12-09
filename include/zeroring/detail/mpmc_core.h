@@ -47,7 +47,7 @@ struct MpmcCompactPendingFrame {
  * instantiation shares a single compiled Flash implementation (~90 KB saved
  * across 10 message types).
  */
-class MpmcRingCore {
+class MpmcRingCore : private AtomicStats {
  public:
   using GroupTable = ConsumerGroupTable;
   using GroupSlot = GroupTable::GroupSlot;
@@ -89,7 +89,8 @@ class MpmcRingCore {
   ZERORING_NOINLINE MpmcRingCore(const MpmcOptions& options, uint32_t elem_size, uint32_t frame_align,
                                  uint32_t payload_offset, bool is_trivially_copyable, bool is_copy_assignable,
                                  TypeErasedDestroyRangeFn destroy_fn, GroupSlot* inline_slots, uint32_t inline_count)
-      : capacity_bytes_(NormalizeCapacityBytes(options, elem_size, frame_align, payload_offset)),
+      : AtomicStats(options.telemetry),
+        capacity_bytes_(NormalizeCapacityBytes(options, elem_size, frame_align, payload_offset)),
         max_frame_elements_(static_cast<uint32_t>(ComputeMaxFrameElementsRuntime(capacity_bytes_, elem_size, payload_offset))),
         max_subscribers_(static_cast<uint32_t>(options.max_subscribers)),
         notify_watermark_mask_(NormalizeWatermarkMask(options.notify_watermark_bytes, capacity_bytes_)),
@@ -104,8 +105,7 @@ class MpmcRingCore {
         notify_(options.notify_hooks),
         arena_(options.memory != nullptr ? options.memory : DefaultMemoryResource(), capacity_bytes_, elem_size,
                frame_align, payload_offset, options.external_buffer, options.external_bytes),
-        groups_(inline_slots, inline_count),
-        stats_(options.telemetry) {}
+        groups_(inline_slots, inline_count) {}
 
   ZERORING_NOINLINE ~MpmcRingCore() noexcept {
     arena_.destroy_frames_in_span(release_pos_.load(std::memory_order_relaxed),
@@ -153,7 +153,7 @@ class MpmcRingCore {
   RetentionPolicy retention_policy() const noexcept { return static_cast<RetentionPolicy>(retention_policy_); }
   size_t evicted_frames() const noexcept { return evicted_frames_.load(std::memory_order_acquire); }
   size_t evicted_bytes() const noexcept { return evicted_bytes_.load(std::memory_order_acquire); }
-  QueueStats stats() const noexcept { return stats_.snapshot(); }
+  QueueStats stats() const noexcept { return AtomicStats::snapshot(); }
   size_t group_members(uint32_t group_id) const noexcept { return groups_.group_members(group_id); }
   bool stats_enabled() const noexcept { return stats_enabled_; }
 
@@ -163,7 +163,7 @@ class MpmcRingCore {
   const GroupTable& groups() const noexcept { return groups_; }
   PinTable& pins() noexcept { return pins_; }
   NotifyHookHelper& notify_helper() noexcept { return notify_; }
-  AtomicStats& stats_ref() noexcept { return stats_; }
+  AtomicStats& stats_ref() noexcept { return *this; }
 
   uint32_t frame_bytes(uint32_t elem_count) const noexcept { return arena_.frame_bytes(elem_count); }
   uint32_t header_step(uint32_t hdr) const noexcept { return arena_.header_step(hdr); }
@@ -239,14 +239,14 @@ class MpmcRingCore {
   ZERORING_NOINLINE void on_frame_committed(uint32_t committable) noexcept {
     notify_after_publish();
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_commit(committable);
+      stats_ref().on_commit(committable);
     }
   }
 
   ZERORING_NOINLINE void on_frame_cancelled() noexcept {
     notify_after_publish();
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_cancel();
+      stats_ref().on_cancel();
     }
   }
 
@@ -274,30 +274,30 @@ class MpmcRingCore {
   ZERORING_NOINLINE bool try_reserve_raw(size_t count, uint32_t& out_frame_pos, uint32_t& out_fb) noexcept {
     if (ZERORING_UNLIKELY(count == 0u)) return false;
     if (ZERORING_UNLIKELY(count > max_frame_elements_ || closed_.load(std::memory_order_relaxed))) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     const uint32_t fb = arena_.frame_bytes(static_cast<uint32_t>(count));
     if (!claim_frame(fb, out_frame_pos)) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     out_fb = fb;
-    if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_ok();
+    if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_ok();
     return true;
   }
 
   ZERORING_NOINLINE bool try_push_bytes_batch(const void* values, size_t count) noexcept {
     if (ZERORING_UNLIKELY(values == nullptr || count == 0u)) return false;
     if (ZERORING_UNLIKELY(count > max_frame_elements_ || closed_.load(std::memory_order_relaxed))) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     const uint32_t elem_count = static_cast<uint32_t>(count);
     const uint32_t fb = arena_.frame_bytes(elem_count);
     uint32_t frame_pos = 0u;
     if (!claim_frame(fb, frame_pos)) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     const uint32_t frame_off = frame_pos & mask();
@@ -305,8 +305,8 @@ class MpmcRingCore {
     arena_.store_header(frame_off, kKindData | elem_count, std::memory_order_release);
     maybe_notify_after_publish(frame_pos, frame_pos + fb);
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_reserve_ok();
-      stats_.on_commit(elem_count);
+      stats_ref().on_reserve_ok();
+      stats_ref().on_commit(elem_count);
     }
     return true;
   }
@@ -425,7 +425,7 @@ class MpmcRingCore {
       notify_data();
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_release();
+      stats_ref().on_release();
     }
   }
 
@@ -559,7 +559,7 @@ class MpmcRingCore {
     while (true) {
       uint32_t wp = write_pos_.load(std::memory_order_acquire);
       if (wp == cp) {
-        if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_read_empty();
+        if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_read_empty();
         return false;
       }
       if (ZERORING_UNLIKELY(static_cast<uint32_t>(wp - cp) > capacity_bytes_)) {
@@ -582,7 +582,7 @@ class MpmcRingCore {
       const uint32_t avail_bytes = wp - pinned_cp;
       if (avail_bytes == 0u) {
         unpin_aborted(slot, g, pinned_cp);
-        if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_read_empty();
+        if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_read_empty();
         return false;
       }
       if (ZERORING_UNLIKELY(avail_bytes > capacity_bytes_)) {
@@ -674,7 +674,7 @@ class MpmcRingCore {
       }
       if (scan == pinned_cp) {
         unpin_aborted(slot, g, pinned_cp);
-        if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_read_empty();
+        if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_read_empty();
         return false;
       }
 
@@ -726,7 +726,7 @@ class MpmcRingCore {
       slot->owner.fetch_or(PinSlot::kBitBatch, std::memory_order_release);
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_read_ok(out.total_items);
+      stats_ref().on_read_ok(out.total_items);
     }
     return slot;
   }
@@ -758,13 +758,13 @@ class MpmcRingCore {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         try_advance_release(/*from_reader=*/true);
         if (ZERORING_UNLIKELY(stats_enabled_)) {
-          stats_.on_read_ok(1u);
-          stats_.on_release();
+          stats_ref().on_read_ok(1u);
+          stats_ref().on_release();
         }
         return true;
       }
       primary_pin->owner.fetch_or(PinSlot::kBitBatch, std::memory_order_release);
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_read_ok(span.first_data_count);
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_read_ok(span.first_data_count);
       pend.pin = primary_pin;
       pend.data_off = span.first_data_off;
       pend.idx = 1u;
@@ -846,7 +846,7 @@ class MpmcRingCore {
       uint32_t dist_rp = 0u;
       if (!pin_exclusive_cursor(g, slot, rp, dist_rp)) {
         PinTable::release_unused(slot, is_primary);
-        if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_read_empty();
+        if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_read_empty();
         return nullptr;
       }
 
@@ -894,7 +894,7 @@ class MpmcRingCore {
 
       if (scan == rp) {
         unpin_and_finish_empty(slot, is_primary);
-        if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_read_empty();
+        if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_read_empty();
         return nullptr;
       }
 
@@ -921,7 +921,7 @@ class MpmcRingCore {
           std::atomic_thread_fence(std::memory_order_seq_cst);
           try_advance_release(/*from_reader=*/true);
         }
-        if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_read_ok(last_data_count);
+        if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_read_ok(last_data_count);
         out = MpmcClaimedSpan{last_data_pos, last_data_end, last_data_count, last_data_off, last_data_count};
         return slot;
       }
@@ -931,7 +931,7 @@ class MpmcRingCore {
       if (is_primary) {
         slot->owner.fetch_or(PinSlot::kBitBatch, std::memory_order_release);
       }
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_read_ok(total_items);
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_read_ok(total_items);
       out = MpmcClaimedSpan{rp, scan, total_items, first_off, first_count};
       return slot;
     }
@@ -1058,8 +1058,8 @@ class MpmcRingCore {
       PinTable::release_unused(slot, is_primary);
       try_advance_release(/*from_reader=*/true);
       if (ZERORING_UNLIKELY(stats_enabled_)) {
-        stats_.on_read_ok(data_count);
-        stats_.on_release();
+        stats_ref().on_read_ok(data_count);
+        stats_ref().on_release();
       }
       return res;
     }
@@ -1593,8 +1593,6 @@ class MpmcRingCore {
 
   GroupTable groups_;
   PinTable pins_{};
-
-  [[no_unique_address]] AtomicStats stats_;
 };
 
 }  // namespace detail

@@ -50,7 +50,7 @@ struct ZERORING_CACHELINE_ALIGN ShardedMpscShard {
 /**
  * @brief Non-template type-erased ShardedMpscRing engine (shared across all T & MaxProducers).
  */
-class ShardedMpscRingCore {
+class ShardedMpscRingCore : private AtomicStats {
  public:
   using Shard = ShardedMpscShard;
 
@@ -76,7 +76,8 @@ class ShardedMpscRingCore {
 
   ZERORING_NOINLINE ShardedMpscRingCore(const ShardedMpscOptions& options, size_t max_producers, size_t elem_size,
                                         size_t slice_align, Shard* shards)
-      : num_shards_(NormalizeShardCount(options.num_shards, max_producers)),
+      : AtomicStats(options.telemetry),
+        num_shards_(NormalizeShardCount(options.num_shards, max_producers)),
         shard_cap_(NormalizeShardCapacity(options.shard_capacity)),
         elem_size_(elem_size),
         slice_bytes_(ComputeShardSliceBytes(options.shard_capacity, elem_size, slice_align)),
@@ -86,8 +87,7 @@ class ShardedMpscRingCore {
                                     "zeroring::ShardedMpscRing backing allocation exceeds size_t"),
                slice_align, options.external_buffer, options.external_bytes),
         shards_(shards),
-        notify_(options.notify_hooks),
-        stats_(options.telemetry) {
+        notify_(options.notify_hooks) {
     for (uint32_t i = 0u; i < num_shards_; ++i) {
       void* slice_ptr = arena_.data() + static_cast<size_t>(i) * slice_bytes_;
       ::new (static_cast<void*>(shards_ + i)) Shard(shard_cap_, slice_ptr);
@@ -112,7 +112,7 @@ class ShardedMpscRingCore {
   bool is_closed() const noexcept { return closed_.load(std::memory_order_acquire); }
   bool is_closed_relaxed() const noexcept { return closed_.load(std::memory_order_relaxed); }
   bool stats_enabled() const noexcept { return stats_enabled_; }
-  QueueStats stats() const noexcept { return stats_.snapshot(); }
+  QueueStats stats() const noexcept { return AtomicStats::snapshot(); }
   uint32_t high_water() const noexcept { return high_water_.load(std::memory_order_acquire); }
 
   Shard* shard_at(uint32_t idx) noexcept { return shards_ + idx; }
@@ -124,7 +124,7 @@ class ShardedMpscRingCore {
   void notify_producers() noexcept { notify_.notify_space(); }
   void notify() noexcept { notify_.notify_all(); }
   NotifyHookHelper& notify_helper() noexcept { return notify_; }
-  AtomicStats& stats_ref() noexcept { return stats_; }
+  AtomicStats& stats_ref() noexcept { return *this; }
 
   ZERORING_NOINLINE void close() noexcept {
     const bool was_closed = closed_.exchange(true, std::memory_order_acq_rel);
@@ -171,40 +171,40 @@ class ShardedMpscRingCore {
 
   ZERORING_NOINLINE bool try_reserve_raw(Shard* shard, size_t count, SpscCoreBase::ReservePlan& plan) noexcept {
     if (ZERORING_UNLIKELY(shard == nullptr || count == 0u || shard->reserve_active.load(std::memory_order_acquire))) {
-      if (count > 0u && stats_enabled_) stats_.on_reserve_fail();
+      if (count > 0u && stats_enabled_) stats_ref().on_reserve_fail();
       return false;
     }
     if (ZERORING_UNLIKELY(closed_.load(std::memory_order_relaxed) ||
                           count > static_cast<size_t>(shard->core.capacity()))) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     if (ZERORING_UNLIKELY(!shard->core.plan_reserve(static_cast<uint32_t>(count), shard->cached_out, plan))) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     shard->reserve_active.store(true, std::memory_order_release);
     shard->state.fetch_or(Shard::kBitReserve, std::memory_order_relaxed);
-    if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_ok();
+    if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_ok();
     return true;
   }
 
   ZERORING_NOINLINE bool try_push_bytes_one_shard(Shard* shard, const void* src) noexcept {
     if (ZERORING_UNLIKELY(shard == nullptr || shard->reserve_active.load(std::memory_order_acquire))) return false;
     if (ZERORING_UNLIKELY(closed_.load(std::memory_order_relaxed))) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     if (ZERORING_UNLIKELY(!shard->core.try_push_bytes_one(shard->storage, elem_size_, src, shard->cached_out))) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     if (ZERORING_UNLIKELY(notify_.has_hooks())) {
       notify_.notify_data();
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_reserve_ok();
-      stats_.on_commit(1u);
+      stats_ref().on_reserve_ok();
+      stats_ref().on_commit(1u);
     }
     return true;
   }
@@ -216,13 +216,13 @@ class ShardedMpscRingCore {
     }
     if (ZERORING_UNLIKELY(closed_.load(std::memory_order_relaxed) ||
                           count > static_cast<size_t>(shard->core.capacity()))) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     const uint32_t need = static_cast<uint32_t>(count);
     SpscCoreBase::ReservePlan plan;
     if (ZERORING_UNLIKELY(!shard->core.plan_reserve(need, shard->cached_out, plan))) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     auto* base = static_cast<uint8_t*>(shard->storage);
@@ -232,8 +232,8 @@ class ShardedMpscRingCore {
       notify_.notify_data();
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_reserve_ok();
-      stats_.on_commit(count);
+      stats_ref().on_reserve_ok();
+      stats_ref().on_commit(count);
     }
     return true;
   }
@@ -243,7 +243,7 @@ class ShardedMpscRingCore {
     if (ZERORING_UNLIKELY(read_active)) return nullptr;
     const uint32_t hw = high_water_.load(std::memory_order_acquire);
     if (ZERORING_UNLIKELY(hw == 0u)) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.spsc_on_read_empty();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().spsc_on_read_empty();
       return nullptr;
     }
     uint32_t idx = rr_cursor < hw ? rr_cursor : 0u;
@@ -254,12 +254,12 @@ class ShardedMpscRingCore {
         rr_cursor = idx;
         read_active = true;
         if (ZERORING_UNLIKELY(stats_enabled_)) {
-          stats_.spsc_on_read_ok(static_cast<uint64_t>(plan.c0_size) + plan.c1_size);
+          stats_ref().spsc_on_read_ok(static_cast<uint64_t>(plan.c0_size) + plan.c1_size);
         }
         return s;
       }
     }
-    if (ZERORING_UNLIKELY(stats_enabled_)) stats_.spsc_on_read_empty();
+    if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().spsc_on_read_empty();
     return nullptr;
   }
 
@@ -267,7 +267,7 @@ class ShardedMpscRingCore {
     if (ZERORING_UNLIKELY(read_active)) return false;
     const uint32_t hw = high_water_.load(std::memory_order_acquire);
     if (ZERORING_UNLIKELY(hw == 0u)) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.spsc_on_read_empty();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().spsc_on_read_empty();
       return false;
     }
     uint32_t idx = rr_cursor < hw ? rr_cursor : 0u;
@@ -280,13 +280,13 @@ class ShardedMpscRingCore {
           notify_.notify_space();
         }
         if (ZERORING_UNLIKELY(stats_enabled_)) {
-          stats_.spsc_on_read_ok(1u);
-          stats_.spsc_on_release();
+          stats_ref().spsc_on_read_ok(1u);
+          stats_ref().spsc_on_release();
         }
         return true;
       }
     }
-    if (ZERORING_UNLIKELY(stats_enabled_)) stats_.spsc_on_read_empty();
+    if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().spsc_on_read_empty();
     return false;
   }
 
@@ -313,7 +313,7 @@ class ShardedMpscRingCore {
       notify_.notify_data();
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_commit(committable);
+      stats_ref().on_commit(committable);
     }
   }
 
@@ -321,7 +321,7 @@ class ShardedMpscRingCore {
     s->reserve_active.store(false, std::memory_order_release);
     s->state.fetch_and(~Shard::kBitReserve, std::memory_order_release);
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_cancel();
+      stats_ref().on_cancel();
     }
   }
 
@@ -331,7 +331,7 @@ class ShardedMpscRingCore {
       notify_.notify_space();
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.spsc_on_release();
+      stats_ref().spsc_on_release();
     }
   }
 
@@ -348,7 +348,6 @@ class ShardedMpscRingCore {
   ArenaBuffer arena_;
   Shard* const shards_;
   NotifyHookHelper notify_{};
-  [[no_unique_address]] AtomicStats stats_;
 };
 
 }  // namespace detail

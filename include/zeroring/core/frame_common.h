@@ -250,15 +250,24 @@ ZERORING_NOINLINE inline uint32_t NormalizeFrameCapacityBytesRuntime(
 /**
  * @brief Non-template byte-level frame arena shared by `MpscRingCore` and `MpmcRingCore`.
  */
-class RawFrameArena {
+class RawFrameArena : private InlineHeaderTable<4u> {
  public:
   RawFrameArena(MemoryResource* mr, uint32_t capacity_bytes, uint32_t elem_size, uint32_t frame_align,
                 uint32_t payload_offset, void* external_buf = nullptr, size_t external_bytes = 0)
-      : arena_(mr, capacity_bytes, frame_align, external_buf, external_bytes),
+      : InlineHeaderTable<4u>(nullptr, 0u),
+        arena_(mr, capacity_bytes, frame_align, external_buf, external_bytes),
         elem_size_(elem_size),
         frame_align_(static_cast<uint16_t>(frame_align)),
-        payload_offset_(static_cast<uint16_t>(payload_offset)),
-        headers_(arena_.data(), capacity_bytes) {}
+        payload_offset_(static_cast<uint16_t>(payload_offset)) {
+#ifdef ZERORING_RELACY_MODE
+    InlineHeaderTable<4u>::~InlineHeaderTable();
+    ::new (static_cast<InlineHeaderTable<4u>*>(this)) InlineHeaderTable<4u>(arena_.data(), capacity_bytes);
+#else
+    if (arena_.data() != nullptr && capacity_bytes > 0u) {
+      std::memset(arena_.data(), 0, capacity_bytes);
+    }
+#endif
+  }
 
   RawFrameArena(const RawFrameArena&) = delete;
   RawFrameArena& operator=(const RawFrameArena&) = delete;
@@ -283,20 +292,21 @@ class RawFrameArena {
   void* payload_ptr(uint32_t frame_offset) const noexcept { return data() + frame_offset + payload_offset_; }
 
   uint32_t load_header(uint32_t byte_offset, std::memory_order order) const noexcept {
-    return headers_.load(arena_.data(), byte_offset, order);
+    return InlineHeaderTable<4u>::load(arena_.data(), byte_offset, order);
   }
 
   void store_header(uint32_t byte_offset, uint32_t value, std::memory_order order) noexcept {
-    headers_.store(arena_.data(), byte_offset, value, order);
+    InlineHeaderTable<4u>::store(arena_.data(), byte_offset, value, order);
   }
 
   bool compare_exchange_header_weak(uint32_t byte_offset, uint32_t& expected, uint32_t desired,
                                     std::memory_order success, std::memory_order failure) noexcept {
-    return headers_.compare_exchange_weak(arena_.data(), byte_offset, expected, desired, success, failure);
+    return InlineHeaderTable<4u>::compare_exchange_weak(arena_.data(), byte_offset, expected, desired, success,
+                                                        failure);
   }
 
   void zero_bytes(uint32_t byte_offset, uint32_t byte_len) noexcept {
-    headers_.zero_bytes(arena_.data(), byte_offset, byte_len);
+    InlineHeaderTable<4u>::zero_bytes(arena_.data(), byte_offset, byte_len);
   }
 
   ZERORING_NOINLINE void zero_wrapped_range(uint32_t start_pos, uint32_t len, uint32_t capacity_bytes,
@@ -304,9 +314,9 @@ class RawFrameArena {
     if (len == 0u) return;
     const uint32_t off = start_pos & mask;
     const uint32_t first = std::min(len, capacity_bytes - off);
-    headers_.zero_bytes(arena_.data(), off, first);
+    InlineHeaderTable<4u>::zero_bytes(arena_.data(), off, first);
     if (len > first) {
-      headers_.zero_bytes(arena_.data(), 0u, len - first);
+      InlineHeaderTable<4u>::zero_bytes(arena_.data(), 0u, len - first);
     }
   }
 
@@ -383,7 +393,6 @@ class RawFrameArena {
   const uint32_t elem_size_;
   const uint16_t frame_align_;
   const uint16_t payload_offset_;
-  [[no_unique_address]] InlineHeaderTable<4u> headers_;
 };
 
 // -----------------------------------------------------------------------------

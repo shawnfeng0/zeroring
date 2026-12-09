@@ -37,7 +37,7 @@ namespace detail {
  * shrink-on-commit, and batch scanning live here so every `MpscRing<T>` shares
  * one compiled Flash implementation.
  */
-class MpscRingCore {
+class MpscRingCore : private AtomicStats {
  public:
   static constexpr uint32_t kMaxBufferBytes = uint32_t{1} << 29;
   static constexpr uint32_t kMaxBatchFrames = 64u;
@@ -70,17 +70,17 @@ class MpscRingCore {
 
   ZERORING_NOINLINE MpscRingCore(const MpscOptions& options, uint32_t elem_size, uint32_t frame_align,
                                  uint32_t payload_offset, TypeErasedDestroyRangeFn destroy_fn)
-      : capacity_bytes_(NormalizeCapacityBytes(options, elem_size, frame_align, payload_offset)),
+      : AtomicStats(options.telemetry),
+        capacity_bytes_(NormalizeCapacityBytes(options, elem_size, frame_align, payload_offset)),
         mask_(capacity_bytes_ - 1u),
         max_frame_elements_(ComputeMaxFrameElementsRuntime(capacity_bytes_, elem_size, payload_offset)),
-        enable_shrink_on_commit_(options.enable_shrink_on_commit),
         notify_watermark_mask_(NormalizeWatermarkMask(options.notify_watermark_bytes, capacity_bytes_)),
+        enable_shrink_on_commit_(options.enable_shrink_on_commit),
         stats_enabled_(options.telemetry != TelemetryLevel::kOff),
         destroy_fn_(destroy_fn),
         arena_(options.memory, capacity_bytes_, elem_size, frame_align, payload_offset, options.external_buffer,
                options.external_bytes),
-        notify_(options.notify_hooks),
-        stats_(options.telemetry) {}
+        notify_(options.notify_hooks) {}
 
   ZERORING_NOINLINE ~MpscRingCore() noexcept {
     arena_.destroy_frames_in_span(read_pos_.load(std::memory_order_relaxed), write_pos_.load(std::memory_order_relaxed),
@@ -99,7 +99,7 @@ class MpscRingCore {
     return write_pos_.load(std::memory_order_acquire) == read_pos_.load(std::memory_order_acquire);
   }
   bool stats_enabled() const noexcept { return stats_enabled_; }
-  QueueStats stats() const noexcept { return stats_.snapshot(); }
+  QueueStats stats() const noexcept { return AtomicStats::snapshot(); }
 
   void set_notify_hooks(const NotifyHooks* hooks) noexcept { notify_.set(hooks); }
   const NotifyHooks* notify_hooks() const noexcept { return notify_.get(); }
@@ -110,7 +110,7 @@ class MpscRingCore {
   RawFrameArena& arena() noexcept { return arena_; }
   const RawFrameArena& arena() const noexcept { return arena_; }
   NotifyHookHelper& notify_helper() noexcept { return notify_; }
-  AtomicStats& stats_ref() noexcept { return stats_; }
+  AtomicStats& stats_ref() noexcept { return *this; }
 
   uint32_t frame_bytes(uint32_t elem_count) const noexcept { return arena_.frame_bytes(elem_count); }
   void* payload_ptr(uint32_t frame_offset) const noexcept { return arena_.payload_ptr(frame_offset); }
@@ -232,30 +232,30 @@ class MpscRingCore {
   ZERORING_NOINLINE bool try_reserve_raw(size_t count, uint32_t& out_frame_pos, uint32_t& out_fb) noexcept {
     if (ZERORING_UNLIKELY(count == 0u)) return false;
     if (ZERORING_UNLIKELY(count > max_frame_elements_ || closed_.load(std::memory_order_relaxed))) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     const uint32_t fb = arena_.frame_bytes(static_cast<uint32_t>(count));
     if (!claim_frame(fb, out_frame_pos)) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     out_fb = fb;
-    if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_ok();
+    if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_ok();
     return true;
   }
 
   ZERORING_NOINLINE bool try_push_bytes_batch(const void* values, size_t count) noexcept {
     if (ZERORING_UNLIKELY(values == nullptr || count == 0u)) return false;
     if (ZERORING_UNLIKELY(count > max_frame_elements_ || closed_.load(std::memory_order_relaxed))) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     const uint32_t elem_count = static_cast<uint32_t>(count);
     const uint32_t fb = arena_.frame_bytes(elem_count);
     uint32_t frame_pos = 0u;
     if (!claim_frame(fb, frame_pos)) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.on_reserve_fail();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
     const uint32_t frame_off = frame_pos & mask_;
@@ -263,8 +263,8 @@ class MpscRingCore {
     arena_.store_header(frame_off, kStateCommitted | elem_count, std::memory_order_release);
     maybe_notify_publish(frame_pos, frame_pos + fb);
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_reserve_ok();
-      stats_.on_commit(elem_count);
+      stats_ref().on_reserve_ok();
+      stats_ref().on_commit(elem_count);
     }
     return true;
   }
@@ -327,7 +327,7 @@ class MpscRingCore {
     uint32_t rp = read_pos_.load(std::memory_order_relaxed);
     uint32_t first_hdr = 0u;
     if (!advance_past_skips(rp, first_hdr)) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.spsc_on_read_empty();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().spsc_on_read_empty();
       return false;
     }
     const uint32_t first_count = first_hdr & kPayloadMask;
@@ -352,7 +352,7 @@ class MpscRingCore {
       break;
     }
     external_batch_active = true;
-    if (ZERORING_UNLIKELY(stats_enabled_)) stats_.spsc_on_read_ok(total_items);
+    if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().spsc_on_read_ok(total_items);
     out = ReadBatchPlan{rp, scan, 0u, total_items};
     return true;
   }
@@ -373,7 +373,7 @@ class MpscRingCore {
     uint32_t rp = read_pos_.load(std::memory_order_relaxed);
     uint32_t hdr = 0u;
     if (!advance_past_skips(rp, hdr)) {
-      if (ZERORING_UNLIKELY(stats_enabled_)) stats_.spsc_on_read_empty();
+      if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().spsc_on_read_empty();
       return false;
     }
     const uint32_t count = hdr & kPayloadMask;
@@ -387,12 +387,12 @@ class MpscRingCore {
         notify_.notify_space();
       }
       if (ZERORING_UNLIKELY(stats_enabled_)) {
-        stats_.spsc_on_read_ok(1u);
-        stats_.spsc_on_release();
+        stats_ref().spsc_on_read_ok(1u);
+        stats_ref().spsc_on_release();
       }
       return true;
     }
-    if (ZERORING_UNLIKELY(stats_enabled_)) stats_.spsc_on_read_ok(count);
+    if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().spsc_on_read_ok(count);
     pend_start = rp;
     pend_idx = 1u;
     pend_count = count;
@@ -412,7 +412,7 @@ class MpscRingCore {
       notify_.notify_space();
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.spsc_on_release();
+      stats_ref().spsc_on_release();
     }
   }
 
@@ -425,7 +425,7 @@ class MpscRingCore {
       notify_.notify_space();
     }
     if (ZERORING_UNLIKELY(stats_enabled_ && count_release_stat)) {
-      stats_.spsc_on_release();
+      stats_ref().spsc_on_release();
     }
     if (consumer_active != nullptr) {
       *consumer_active = false;
@@ -463,7 +463,7 @@ class MpscRingCore {
       notify_.notify_data();
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_commit(committable);
+      stats_ref().on_commit(committable);
     }
   }
 
@@ -472,7 +472,7 @@ class MpscRingCore {
       notify_.notify_data();
     }
     if (ZERORING_UNLIKELY(stats_enabled_)) {
-      stats_.on_cancel();
+      stats_ref().on_cancel();
     }
   }
 
@@ -496,7 +496,6 @@ class MpscRingCore {
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> read_pos_{0};
 
   NotifyHookHelper notify_{};
-  [[no_unique_address]] AtomicStats stats_;
 };
 
 }  // namespace detail
