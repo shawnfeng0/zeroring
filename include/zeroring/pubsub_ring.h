@@ -79,40 +79,24 @@ class PubSubRing {
   //   01 = valid header on even lap ((lap & 1) == 0)
   //   10 = valid header on odd  lap ((lap & 1) == 1)
   static constexpr uint32_t kGranulesPerWord = 16u;
-#if ZERORING_SINGLE_CORE
-  static constexpr size_t kMaxConcurrentWriters = 4u;
-#else
-  static constexpr size_t kMaxConcurrentWriters = 16u;
-#endif
-
-  struct ZERORING_CACHELINE_ALIGN WriterSlot {
-    std::atomic<uint32_t> active{0};
-    std::atomic<uint32_t> writing{0};
-    std::atomic<uint32_t> claim_u{0};
-  };
 
  public:
   // ---------------------------------------------------------------------------
-  // Publisher (1W Wait-Free / Few-W Lock-Free, never blocks on slow subscribers)
+  // Publisher (Unlimited publishers, never blocks on slow subscribers, 8B handle)
   // ---------------------------------------------------------------------------
   class Publisher {
    public:
-    explicit Publisher(const std::shared_ptr<PubSubRing>& ring) noexcept
-        : raw_(ring.get()), wslot_(ring ? ring->attach_writer(wslot_idx_) : nullptr) {}
+    explicit Publisher(const std::shared_ptr<PubSubRing>& ring) noexcept : raw_(ring.get()) {}
 
-    explicit Publisher(PubSubRing& ring) noexcept : raw_(&ring), wslot_(ring.attach_writer(wslot_idx_)) {}
+    explicit Publisher(PubSubRing& ring) noexcept : raw_(&ring) {}
 
-    ~Publisher() noexcept {
-      if (wslot_ != nullptr && raw_ != nullptr) {
-        raw_->detach_writer(wslot_);
-      }
-    }
+    ~Publisher() noexcept = default;
     Publisher(const Publisher&) = delete;
     Publisher& operator=(const Publisher&) = delete;
     Publisher(Publisher&&) = delete;
     Publisher& operator=(Publisher&&) = delete;
 
-    bool valid() const noexcept { return wslot_ != nullptr; }
+    bool valid() const noexcept { return raw_ != nullptr; }
     explicit operator bool() const noexcept { return valid(); }
 
     ZERORING_NODISCARD bool try_publish(const T& value) noexcept { return try_publish_batch(&value, 1u); }
@@ -124,7 +108,7 @@ class PubSubRing {
     void push(const T& value) noexcept { (void)try_publish_batch(&value, 1u); }
 
     ZERORING_NODISCARD bool try_publish_batch(const T* values, size_t count) noexcept {
-      if (ZERORING_UNLIKELY(raw_ == nullptr || wslot_ == nullptr || values == nullptr || count == 0)) return false;
+      if (ZERORING_UNLIKELY(raw_ == nullptr || values == nullptr || count == 0)) return false;
       auto& r = *raw_;
       if (ZERORING_UNLIKELY(count > r.max_frame_elements_ || r.closed_.load(std::memory_order_relaxed))) {
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_.on_reserve_fail();
@@ -135,44 +119,29 @@ class PubSubRing {
       const uint32_t fb = r.frame_bytes(elem_count);
       const uint32_t fb_units = fb >> kUnitShift;
 
-      uint32_t old_u = r.claim_units_.load(std::memory_order_relaxed);
-      wslot_->claim_u.store(old_u, std::memory_order_relaxed);
-      wslot_->writing.store(1u, std::memory_order_release);
+      // Acquire 4B writer serializer (unlimited publishers, zero lap-horizon overlap, readers remain 100% lock-free).
+      r.acquire_write_lock();
 
-      uint32_t frame_u = 0;
-      uint32_t wrap_u = 0;
-      uint32_t total_u = 0;
-      uint32_t new_u = 0;
-
-      while (true) {
-        wslot_->claim_u.store(old_u, std::memory_order_release);
-        const uint32_t off_u = old_u & r.unit_mask_;
-        const uint32_t to_end_u = r.capacity_units_ - off_u;
-        if (ZERORING_LIKELY(fb_units <= to_end_u)) {
-          wrap_u = 0u;
-          total_u = fb_units;
-          frame_u = old_u;
-        } else {
-          wrap_u = to_end_u;
-          total_u = to_end_u + fb_units;
-          frame_u = old_u + to_end_u;
-        }
-
-        new_u = old_u + total_u;
-        if (ZERORING_LIKELY(r.claim_units_.compare_exchange_weak(old_u, new_u, std::memory_order_seq_cst,
-                                                                 std::memory_order_relaxed))) {
-          if (ZERORING_UNLIKELY(((old_u ^ new_u) & 0x80000000u) != 0u)) {
-            r.half_epochs_.fetch_add(1u, std::memory_order_acq_rel);
-          }
-          break;
-        }
+      const uint32_t old_u = r.claim_units_.load(std::memory_order_relaxed);
+      const uint32_t off_u = old_u & r.unit_mask_;
+      const uint32_t to_end_u = r.capacity_units_ - off_u;
+      uint32_t wrap_u = 0u;
+      uint32_t total_u = 0u;
+      uint32_t frame_u = 0u;
+      if (ZERORING_LIKELY(fb_units <= to_end_u)) {
+        wrap_u = 0u;
+        total_u = fb_units;
+        frame_u = old_u;
+      } else {
+        wrap_u = to_end_u;
+        total_u = to_end_u + fb_units;
+        frame_u = old_u + to_end_u;
       }
 
-      // Multi-writer lap-horizon guard: if another concurrent writer was preempted mid-copy on an
-      // earlier lap overlapping [old_u, new_u), let it finish before reusing those physical bytes.
-      const uint32_t hw = r.writer_high_water_.load(std::memory_order_acquire);
-      if (ZERORING_UNLIKELY(hw > 1u)) {
-        r.await_overlapping_writers(wslot_idx_, hw, new_u);
+      const uint32_t new_u = old_u + total_u;
+      r.claim_units_.store(new_u, std::memory_order_seq_cst);
+      if (ZERORING_UNLIKELY(((old_u ^ new_u) & 0x80000000u) != 0u)) {
+        r.half_epochs_.fetch_add(1u, std::memory_order_acq_rel);
       }
 
       // Seqlock writer fence: ensure claim_units_ update is globally ordered BEFORE clearing tags or writing payload.
@@ -213,7 +182,7 @@ class PubSubRing {
       r.set_granule_tag(frame_off_u, lap_tag, std::memory_order_release);
       r.record_anchor(frame_u, frame_off_u);
 
-      wslot_->writing.store(0u, std::memory_order_release);
+      r.release_write_lock();
 
       if (ZERORING_UNLIKELY(r.notify_.has_hooks())) {
         r.notify_.notify_data();
@@ -251,8 +220,6 @@ class PubSubRing {
 
    private:
     PubSubRing* raw_{nullptr};
-    uint32_t wslot_idx_{0};
-    WriterSlot* wslot_{nullptr};
   };
 
   // ---------------------------------------------------------------------------
@@ -845,42 +812,19 @@ class PubSubRing {
     }
   }
 
-  WriterSlot* attach_writer(uint32_t& out_idx) noexcept {
-    for (uint32_t i = 0; i < kMaxConcurrentWriters; ++i) {
+  void acquire_write_lock() noexcept {
+    uint32_t spins = 0u;
+    for (;;) {
       uint32_t expected = 0u;
-      if (writers_[i].active.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel,
-                                                     std::memory_order_relaxed)) {
-        out_idx = i;
-        uint32_t hw = writer_high_water_.load(std::memory_order_relaxed);
-        const uint32_t needed = i + 1u;
-        while (hw < needed && !writer_high_water_.compare_exchange_weak(hw, needed, std::memory_order_seq_cst,
-                                                                        std::memory_order_relaxed)) {
-        }
-        return &writers_[i];
+      if (ZERORING_LIKELY(
+              write_lock_.compare_exchange_weak(expected, 1u, std::memory_order_acquire, std::memory_order_relaxed))) {
+        return;
       }
-    }
-    return nullptr;
-  }
-
-  void detach_writer(WriterSlot* ws) noexcept {
-    ws->writing.store(0u, std::memory_order_release);
-    ws->active.store(0u, std::memory_order_release);
-  }
-
-  void await_overlapping_writers(uint32_t self_idx, uint32_t hw, uint32_t new_u) noexcept {
-    for (uint32_t i = 0; i < hw; ++i) {
-      if (i == self_idx) continue;
-      uint32_t spins = 0u;
-      while (writers_[i].writing.load(std::memory_order_acquire) != 0u) {
-        const uint32_t other_u = writers_[i].claim_u.load(std::memory_order_acquire);
-        const uint32_t diff = new_u - other_u;
-        if (diff <= capacity_units_ || diff >= 0x80000000u) {
-          break;
-        }
-        detail::SpinBackoffStep(spins, /*relax_limit=*/0u, /*yield_limit=*/4u);
-      }
+      detail::SpinBackoffStep(spins);
     }
   }
+
+  void release_write_lock() noexcept { write_lock_.store(0u, std::memory_order_release); }
 
   const uint32_t capacity_bytes_;
   const uint32_t capacity_units_;
@@ -897,15 +841,14 @@ class PubSubRing {
   detail::InlineHeaderTable<kFrameAlign> headers_;
   std::atomic<uint32_t>* const tag_words_;
 
-  ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> claim_units_{0};
+  ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> write_lock_{0};
+  std::atomic<uint32_t> claim_units_{0};
   std::atomic<uint32_t> half_epochs_{0};
   std::atomic<uint32_t> wrap_skip_from_{0};
   std::atomic<uint32_t> wrap_skip_to_{0};
 
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> anchor_valid_mask_{0};
   std::atomic<uint32_t> anchors_[kNumAnchors];
-  std::atomic<uint32_t> writer_high_water_{0};
-  WriterSlot writers_[kMaxConcurrentWriters];
 
   detail::NotifyHookHelper notify_{};
   detail::AtomicStats stats_;
