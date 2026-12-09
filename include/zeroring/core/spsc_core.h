@@ -18,20 +18,19 @@
 namespace zeroring {
 namespace detail {
 
-/**
- * @brief Zero-synchronization-primitive SPSC BipBuffer core shared by `SpscRing<T>`
- *        and `ShardedMpscRing<T, MaxProducers>`.
- *
- * Contains ONLY indices (`in_`, `last_`, `out_`) and raw storage pointer — zero
- * mutexes, zero condition variables, zero Waiter, zero AtomicStats.
- * Supports contiguous reservations up to full `capacity_` even when wrapping on
- * an empty ring (eliminating BipBuffer empty-queue wrap deadlocks for `count > cap/2`).
- */
 template <typename T>
-class SpscCore {
- public:
-  static_assert(std::is_destructible_v<T>, "zeroring::detail::SpscCore<T> requires destructible T");
+inline void DestroyRangeVoid(void* ptr, size_t n) noexcept {
+  DestroyRange(static_cast<T*>(ptr), n);
+}
 
+/**
+ * @brief Non-template type-erased BipBuffer index & byte-transfer core.
+ *
+ * Shared by all `SpscRing<T>` and `ShardedMpscRing<T, MaxProducers>` instantiations
+ * so every `T` shares one compiled Flash implementation.
+ */
+class SpscCoreBase {
+ public:
   static constexpr uint32_t kMaxCapacity = uint32_t{1} << 31;
 
   struct ReservePlan {
@@ -40,53 +39,28 @@ class SpscCore {
     bool wrapped{false};
   };
 
-  struct ReadPlan {
+  struct RawReadPlan {
     uint32_t end_index{0};
-    T* c0_ptr{nullptr};
+    uint32_t c0_off{0};
     uint32_t c0_size{0};
-    T* c1_ptr{nullptr};
+    uint32_t c1_off{0};
     uint32_t c1_size{0};
   };
 
-  SpscCore(uint32_t capacity, T* storage) noexcept : capacity_(capacity), mask_(capacity - 1u), storage_(storage) {}
-
-  ~SpscCore() noexcept {
-    if constexpr (!std::is_trivially_destructible_v<T>) {
-      const uint32_t co = out_.load(std::memory_order_relaxed);
-      const uint32_t ci = in_.load(std::memory_order_relaxed);
-      const uint32_t cl = last_.load(std::memory_order_relaxed);
-      if (co != ci) {
-        const uint32_t op = co & mask_;
-        if (((co ^ ci) & ~mask_) == 0u || ci == next_buffer(co)) {
-          DestroyRange(slot(op), ci - co);
-        } else if (co != cl) {
-          DestroyRange(slot(op), cl - co);
-          const uint32_t head_len = ci - next_buffer(co);
-          if (head_len > 0u) {
-            DestroyRange(slot(0), head_len);
-          }
-        } else {
-          const uint32_t head_len = ci - next_buffer(co);
-          if (head_len > 0u) {
-            DestroyRange(slot(0), head_len);
-          }
-        }
-      }
-    }
-  }
-
-  SpscCore(const SpscCore&) = delete;
-  SpscCore& operator=(const SpscCore&) = delete;
+  explicit SpscCoreBase(uint32_t capacity) noexcept : capacity_(capacity), mask_(capacity - 1u) {}
+  SpscCoreBase(const SpscCoreBase&) = delete;
+  SpscCoreBase& operator=(const SpscCoreBase&) = delete;
 
   uint32_t capacity() const noexcept { return capacity_; }
   uint32_t mask() const noexcept { return mask_; }
-  T* slot(uint32_t idx) const noexcept { return storage_ + idx; }
   uint32_t next_buffer(uint32_t idx) const noexcept { return (idx & ~mask_) + capacity_; }
 
   bool empty() const noexcept { return in_.load(std::memory_order_acquire) == out_.load(std::memory_order_acquire); }
+  uint32_t load_in_acquire() const noexcept { return in_.load(std::memory_order_acquire); }
+  uint32_t load_out_acquire() const noexcept { return out_.load(std::memory_order_acquire); }
+  uint32_t load_last_relaxed() const noexcept { return last_.load(std::memory_order_relaxed); }
 
-  // Approximate unread element count (32-bit wraparound-safe, concurrent-snapshot bounded).
-  uint32_t readable() const noexcept {
+  ZERORING_NOINLINE uint32_t readable() const noexcept {
     for (int attempt = 0; attempt < 4; ++attempt) {
       const uint32_t out = out_.load(std::memory_order_acquire);
       const uint32_t in = in_.load(std::memory_order_acquire);
@@ -111,12 +85,7 @@ class SpscCore {
     return 0u;
   }
 
-  uint32_t load_in_acquire() const noexcept { return in_.load(std::memory_order_acquire); }
-  uint32_t load_out_acquire() const noexcept { return out_.load(std::memory_order_acquire); }
-  uint32_t load_last_relaxed() const noexcept { return last_.load(std::memory_order_relaxed); }
-
-  // Producer-only: computes a contiguous slot range for `need` in [1, capacity_].
-  bool plan_reserve(uint32_t need, uint32_t& cached_out, ReservePlan& plan) const noexcept {
+  ZERORING_NOINLINE bool plan_reserve(uint32_t need, uint32_t& cached_out, ReservePlan& plan) const noexcept {
     const uint32_t in = in_.load(std::memory_order_relaxed);
     if (try_plan_reserve_with_out(in, cached_out, need, plan)) {
       return true;
@@ -125,8 +94,7 @@ class SpscCore {
     return try_plan_reserve_with_out(in, cached_out, need, plan);
   }
 
-  // Producer-only: publishes `committable` (>0) elements reserved at `(start_index, wrapped)`.
-  void publish_commit(uint32_t start_index, uint32_t committable, bool wrapped) noexcept {
+  ZERORING_NOINLINE void publish_commit(uint32_t start_index, uint32_t committable, bool wrapped) noexcept {
     if (ZERORING_UNLIKELY(wrapped)) {
       last_.store(start_index, std::memory_order_relaxed);
       in_.store(next_buffer(start_index) + committable, std::memory_order_release);
@@ -138,14 +106,13 @@ class SpscCore {
     }
   }
 
-  // Producer-only fast path for single trivially-copyable element.
-  template <typename U>
-  bool try_push_trivial_one(U&& value, uint32_t& cached_out) noexcept {
+  ZERORING_NOINLINE bool try_push_bytes_one(void* storage, size_t elem_size, const void* src,
+                                            uint32_t& cached_out) noexcept {
     const uint32_t in = in_.load(std::memory_order_relaxed);
     const uint32_t pos = in & mask_;
-    // Ultra-fast common path: same lap with tail room (or exact boundary with out_pos > 0).
+    auto* base = static_cast<uint8_t*>(storage);
     if (ZERORING_LIKELY(((in ^ cached_out) & ~mask_) == 0u)) {
-      *slot(pos) = std::forward<U>(value);
+      std::memcpy(base + static_cast<size_t>(pos) * elem_size, src, elem_size);
       if (ZERORING_UNLIKELY(pos == 0u)) {
         last_.store(in, std::memory_order_relaxed);
       }
@@ -157,18 +124,337 @@ class SpscCore {
     if (ZERORING_UNLIKELY(!plan_reserve(1u, cached_out, plan))) {
       return false;
     }
-    *slot(plan.data_offset) = std::forward<U>(value);
+    std::memcpy(base + static_cast<size_t>(plan.data_offset) * elem_size, src, elem_size);
     publish_commit(plan.start_index, 1u, plan.wrapped);
     return true;
   }
 
-  // Producer-only 2-pass stream push: writes as many elements as currently fit across
-  // physical wraparound (0 CAS, 100% capacity utilization) and returns total elements written.
+  ZERORING_NOINLINE size_t try_push_bytes_stream(void* storage, size_t elem_size, const void* src, size_t count,
+                                                 uint32_t& cached_out) noexcept {
+    auto* base = static_cast<uint8_t*>(storage);
+    const auto* s = static_cast<const uint8_t*>(src);
+    size_t written = 0u;
+    for (int pass = 0; pass < 2 && written < count; ++pass) {
+      const uint32_t in = in_.load(std::memory_order_relaxed);
+      const size_t rem = count - written;
+      uint32_t avail = contiguous_writable_with_out(in, cached_out);
+      if (avail < rem) {
+        cached_out = out_.load(std::memory_order_acquire);
+        avail = contiguous_writable_with_out(in, cached_out);
+      }
+      if (avail == 0u) {
+        break;
+      }
+      const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(rem, static_cast<size_t>(avail)));
+      const uint32_t data_offset = in & mask_;
+      std::memcpy(base + static_cast<size_t>(data_offset) * elem_size, s + written * elem_size,
+                  static_cast<size_t>(chunk) * elem_size);
+      publish_commit(in, chunk, /*wrapped=*/false);
+      written += chunk;
+    }
+    return written;
+  }
+
+  ZERORING_NOINLINE bool plan_read_raw(uint32_t& cached_in, uint32_t& cached_last, RawReadPlan& plan) const noexcept {
+    const uint32_t cur = out_.load(std::memory_order_relaxed);
+    uint32_t in = cached_in;
+    uint32_t last = cached_last;
+    if (cur == in) {
+      in = in_.load(std::memory_order_acquire);
+      cached_in = in;
+      if (cur == in) {
+        return false;
+      }
+      last = last_.load(std::memory_order_relaxed);
+      cached_last = last;
+    }
+
+    const uint32_t cp = cur & mask_;
+    if (ZERORING_LIKELY(((cur ^ in) & ~mask_) == 0u || in == next_buffer(cur))) {
+      plan = RawReadPlan{in, cp, in - cur, 0u, 0u};
+      return true;
+    }
+
+    const uint32_t head_len = in - next_buffer(cur);
+    if (cur != last) {
+      const uint32_t sz0 = last - cur;
+      plan = RawReadPlan{in, cp, sz0, 0u, head_len};
+      return true;
+    }
+
+    if (ZERORING_UNLIKELY(head_len == 0u)) {
+      return false;
+    }
+    plan = RawReadPlan{in, 0u, head_len, 0u, 0u};
+    return true;
+  }
+
+  void publish_release(uint32_t end_index) noexcept { out_.store(end_index, std::memory_order_release); }
+
+  ZERORING_NOINLINE bool try_pop_bytes_one(void* storage, size_t elem_size, void* dst, uint32_t& cached_in,
+                                           uint32_t& cached_last) noexcept {
+    uint32_t elem_off = 0u;
+    uint32_t new_out = 0u;
+    if (!plan_pop_one(cached_in, cached_last, elem_off, new_out)) {
+      return false;
+    }
+    const auto* base = static_cast<const uint8_t*>(storage);
+    std::memcpy(dst, base + static_cast<size_t>(elem_off) * elem_size, elem_size);
+    out_.store(new_out, std::memory_order_release);
+    return true;
+  }
+
+  ZERORING_NOINLINE size_t try_pop_bytes_bulk(void* storage, size_t elem_size, void* dst, size_t max_count,
+                                              uint32_t& cached_in, uint32_t& cached_last) noexcept {
+    uint32_t src_off = 0u;
+    uint32_t avail = 0u;
+    uint32_t base_out = 0u;
+    if (!plan_pop_bulk(max_count, cached_in, cached_last, src_off, avail, base_out)) {
+      return 0u;
+    }
+    const size_t n = std::min<size_t>(max_count, static_cast<size_t>(avail));
+    const auto* base = static_cast<const uint8_t*>(storage);
+    std::memcpy(dst, base + static_cast<size_t>(src_off) * elem_size, n * elem_size);
+    out_.store(base_out + static_cast<uint32_t>(n), std::memory_order_release);
+    return n;
+  }
+
+  ZERORING_NOINLINE size_t try_pop_bytes_stream(void* storage, size_t elem_size, void* dst, size_t max_count,
+                                                uint32_t& cached_in, uint32_t& cached_last) noexcept {
+    auto* d = static_cast<uint8_t*>(dst);
+    size_t total = 0u;
+    for (int pass = 0; pass < 2 && total < max_count; ++pass) {
+      const size_t n = try_pop_bytes_bulk(storage, elem_size, d + total * elem_size, max_count - total, cached_in,
+                                          cached_last);
+      if (n == 0u) {
+        break;
+      }
+      total += n;
+    }
+    return total;
+  }
+
+  ZERORING_NOINLINE void destroy_remaining_raw(void* storage, size_t elem_size,
+                                               void (*destroy_range_fn)(void*, size_t) noexcept) noexcept {
+    if (destroy_range_fn == nullptr) return;
+    const uint32_t co = out_.load(std::memory_order_relaxed);
+    const uint32_t ci = in_.load(std::memory_order_relaxed);
+    const uint32_t cl = last_.load(std::memory_order_relaxed);
+    if (co == ci) return;
+    auto* base = static_cast<uint8_t*>(storage);
+    const uint32_t op = co & mask_;
+    if (((co ^ ci) & ~mask_) == 0u || ci == next_buffer(co)) {
+      destroy_range_fn(base + static_cast<size_t>(op) * elem_size, ci - co);
+    } else if (co != cl) {
+      destroy_range_fn(base + static_cast<size_t>(op) * elem_size, cl - co);
+      const uint32_t head_len = ci - next_buffer(co);
+      if (head_len > 0u) {
+        destroy_range_fn(base, head_len);
+      }
+    } else {
+      const uint32_t head_len = ci - next_buffer(co);
+      if (head_len > 0u) {
+        destroy_range_fn(base, head_len);
+      }
+    }
+  }
+
+  ZERORING_NOINLINE bool plan_pop_one(uint32_t& cached_in, uint32_t& cached_last, uint32_t& out_elem_off,
+                                      uint32_t& out_new_out) const noexcept {
+    const uint32_t cur = out_.load(std::memory_order_relaxed);
+    uint32_t in = cached_in;
+    uint32_t last = cached_last;
+    if (cur == in) {
+      in = in_.load(std::memory_order_acquire);
+      cached_in = in;
+      if (cur == in) {
+        return false;
+      }
+      last = last_.load(std::memory_order_relaxed);
+      cached_last = last;
+    }
+
+    const uint32_t cp = cur & mask_;
+    if (ZERORING_LIKELY(((cur ^ in) & ~mask_) == 0u || in == next_buffer(cur) || cur != last)) {
+      out_elem_off = cp;
+      out_new_out = cur + 1u;
+      return true;
+    }
+    const uint32_t head_len = in - next_buffer(cur);
+    if (ZERORING_UNLIKELY(head_len == 0u)) {
+      return false;
+    }
+    out_elem_off = 0u;
+    out_new_out = next_buffer(cur) + 1u;
+    return true;
+  }
+
+  ZERORING_NOINLINE bool plan_pop_bulk(size_t max_count, uint32_t& cached_in, uint32_t& cached_last,
+                                       uint32_t& out_src_off, uint32_t& out_avail, uint32_t& out_base) const noexcept {
+    const uint32_t cur = out_.load(std::memory_order_relaxed);
+    auto compute_slice = [&](uint32_t in_v, uint32_t last_v, uint32_t& src_off, uint32_t& avail,
+                             uint32_t& base_out) noexcept {
+      if (cur == in_v) {
+        src_off = 0u;
+        avail = 0u;
+        base_out = cur;
+        return;
+      }
+      const uint32_t cp = cur & mask_;
+      if (ZERORING_LIKELY(((cur ^ in_v) & ~mask_) == 0u || in_v == next_buffer(cur))) {
+        src_off = cp;
+        avail = in_v - cur;
+        base_out = cur;
+      } else if (cur != last_v) {
+        src_off = cp;
+        avail = last_v - cur;
+        base_out = cur;
+      } else {
+        const uint32_t next_lap = next_buffer(cur);
+        src_off = 0u;
+        avail = in_v - next_lap;
+        base_out = next_lap;
+      }
+    };
+
+    out_src_off = 0u;
+    out_avail = 0u;
+    out_base = cur;
+    compute_slice(cached_in, cached_last, out_src_off, out_avail, out_base);
+    if (static_cast<size_t>(out_avail) < max_count) {
+      const uint32_t prev_in = cached_in;
+      cached_in = in_.load(std::memory_order_acquire);
+      if (cached_in != prev_in) {
+        cached_last = last_.load(std::memory_order_relaxed);
+        compute_slice(cached_in, cached_last, out_src_off, out_avail, out_base);
+      }
+    }
+    return out_avail > 0u;
+  }
+
+ protected:
+  ZERORING_TEST_HOOK_FRIEND
+
+  uint32_t contiguous_writable_with_out(uint32_t in, uint32_t out) const noexcept {
+    const uint32_t pos = in & mask_;
+    if (in == out || ZERORING_LIKELY(((in ^ out) & ~mask_) == 0u)) {
+      return capacity_ - pos;
+    }
+    const uint32_t next_lap = next_buffer(out);
+    const uint32_t out_pos = out & mask_;
+    if (in == next_lap) {
+      return out_pos;
+    }
+    const uint32_t head_used = in - next_lap;
+    if (ZERORING_UNLIKELY(head_used >= capacity_)) {
+      return 0u;
+    }
+    return (out == last_.load(std::memory_order_relaxed)) ? (capacity_ - head_used)
+                                                          : (out_pos > head_used ? (out_pos - head_used) : 0u);
+  }
+
+  bool try_plan_reserve_with_out(uint32_t in, uint32_t out, uint32_t need, ReservePlan& plan) const noexcept {
+    const uint32_t pos = in & mask_;
+    if (in == out) {
+      if (ZERORING_LIKELY(capacity_ - pos >= need)) {
+        plan = ReservePlan{in, pos, false};
+        return true;
+      }
+      plan = ReservePlan{in, 0u, true};
+      return true;
+    }
+    if (ZERORING_LIKELY(((in ^ out) & ~mask_) == 0u)) {
+      if (ZERORING_LIKELY(capacity_ - pos >= need)) {
+        plan = ReservePlan{in, pos, false};
+        return true;
+      }
+      const uint32_t out_pos = out & mask_;
+      if (out_pos >= need) {
+        plan = ReservePlan{in, 0u, true};
+        return true;
+      }
+      return false;
+    }
+    const uint32_t next_lap = next_buffer(out);
+    const uint32_t out_pos = out & mask_;
+    if (in == next_lap) {
+      if (out_pos >= need) {
+        plan = ReservePlan{in, 0u, false};
+        return true;
+      }
+      return false;
+    }
+    const uint32_t head_used = in - next_lap;
+    if (ZERORING_UNLIKELY(head_used >= capacity_)) {
+      return false;
+    }
+    const uint32_t avail = (out == last_.load(std::memory_order_relaxed))
+                               ? (capacity_ - head_used)
+                               : (out_pos > head_used ? (out_pos - head_used) : 0u);
+    if (avail >= need) {
+      plan = ReservePlan{in, head_used, false};
+      return true;
+    }
+    return false;
+  }
+
+  const uint32_t capacity_;
+  const uint32_t mask_;
+
+  // Producer-written hot line (in_ + last_ together: consumer reads both on refresh).
+  ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> in_{0};
+  std::atomic<uint32_t> last_{0};
+
+  // Consumer-written hot line (isolated from producer line).
+  ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> out_{0};
+};
+
+/**
+ * @brief Thin typed shell over `detail::SpscCoreBase` shared by `SpscRing<T>`
+ *        and `ShardedMpscRing<T, MaxProducers>`.
+ */
+template <typename T>
+class SpscCore : public SpscCoreBase {
+ public:
+  static_assert(std::is_destructible_v<T>, "zeroring::detail::SpscCore<T> requires destructible T");
+
+  using ReservePlan = SpscCoreBase::ReservePlan;
+
+  struct ReadPlan {
+    uint32_t end_index{0};
+    T* c0_ptr{nullptr};
+    uint32_t c0_size{0};
+    T* c1_ptr{nullptr};
+    uint32_t c1_size{0};
+  };
+
+  SpscCore(uint32_t capacity, T* storage) noexcept : SpscCoreBase(capacity), storage_(storage) {}
+
+  ~SpscCore() noexcept {
+    if constexpr (!std::is_trivially_destructible_v<T>) {
+      destroy_remaining_raw(storage_, sizeof(T), &DestroyRangeVoid<T>);
+    }
+  }
+
+  SpscCore(const SpscCore&) = delete;
+  SpscCore& operator=(const SpscCore&) = delete;
+
+  T* slot(uint32_t idx) const noexcept { return storage_ + idx; }
+
+  template <typename U>
+  bool try_push_trivial_one(U&& value, uint32_t& cached_out) noexcept {
+    const T tmp = std::forward<U>(value);
+    return try_push_bytes_one(storage_, sizeof(T), &tmp, cached_out);
+  }
+
   template <typename OnPartialThrowFn>
   size_t try_push_stream(const T* values, size_t count, uint32_t& cached_out,
                          OnPartialThrowFn&& on_partial_throw) noexcept(ZERORING_HAS_EXCEPTIONS == 0 ||
                                                                        std::is_nothrow_copy_constructible_v<T>) {
-    if constexpr (!std::is_trivially_copyable_v<T> && !std::is_copy_constructible_v<T>) {
+    if constexpr (std::is_trivially_copyable_v<T>) {
+      (void)on_partial_throw;
+      return try_push_bytes_stream(storage_, sizeof(T), values, count, cached_out);
+    } else if constexpr (!std::is_copy_constructible_v<T>) {
       (void)values;
       (void)count;
       (void)cached_out;
@@ -201,275 +487,104 @@ class SpscCore {
     }
   }
 
-  // Consumer-only: plans a zero-copy read batch of all currently visible items (1 or 2 chunks).
   bool plan_read(uint32_t& cached_in, uint32_t& cached_last, ReadPlan& plan) const noexcept {
-    const uint32_t cur = out_.load(std::memory_order_relaxed);
-    uint32_t in = cached_in;
-    uint32_t last = cached_last;
-    if (cur == in) {
-      in = in_.load(std::memory_order_acquire);
-      cached_in = in;
-      if (cur == in) {
-        return false;
-      }
-      last = last_.load(std::memory_order_relaxed);
-      cached_last = last;
-    }
-
-    const uint32_t cp = cur & mask_;
-    if (ZERORING_LIKELY(((cur ^ in) & ~mask_) == 0u || in == next_buffer(cur))) {
-      plan = ReadPlan{in, slot(cp), in - cur, nullptr, 0u};
-      return true;
-    }
-
-    const uint32_t head_len = in - next_buffer(cur);
-    if (cur != last) {
-      const uint32_t sz0 = last - cur;
-      T* const c1_ptr = (head_len != 0u) ? slot(0) : nullptr;
-      plan = ReadPlan{in, slot(cp), sz0, c1_ptr, head_len};
-      return true;
-    }
-
-    if (ZERORING_UNLIKELY(head_len == 0u)) {
+    RawReadPlan raw;
+    if (!plan_read_raw(cached_in, cached_last, raw)) {
       return false;
     }
-    plan = ReadPlan{in, slot(0), head_len, nullptr, 0u};
+    plan = ReadPlan{raw.end_index, slot(raw.c0_off), raw.c0_size, raw.c1_size != 0u ? slot(raw.c1_off) : nullptr,
+                    raw.c1_size};
     return true;
   }
 
-  void publish_release(uint32_t end_index) noexcept { out_.store(end_index, std::memory_order_release); }
-
-  // Consumer-only single-item pop.
   bool try_pop_one(T& out, uint32_t& cached_in, uint32_t& cached_last) noexcept(
       ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
-    const uint32_t cur = out_.load(std::memory_order_relaxed);
-    uint32_t in = cached_in;
-    uint32_t last = cached_last;
-    if (cur == in) {
-      in = in_.load(std::memory_order_acquire);
-      cached_in = in;
-      if (cur == in) {
-        return false;
-      }
-      last = last_.load(std::memory_order_relaxed);
-      cached_last = last;
-    }
-
-    const uint32_t cp = cur & mask_;
-    T* elem = nullptr;
-    uint32_t new_out = 0u;
-
-    if (ZERORING_LIKELY(((cur ^ in) & ~mask_) == 0u || in == next_buffer(cur) || cur != last)) {
-      elem = slot(cp);
-      new_out = cur + 1u;
-    } else {
-      const uint32_t head_len = in - next_buffer(cur);
-      if (ZERORING_UNLIKELY(head_len == 0u)) {
-        return false;
-      }
-      elem = slot(0);
-      new_out = next_buffer(cur) + 1u;
-    }
-
     if constexpr (std::is_trivially_copyable_v<T>) {
-      out = *elem;
+      return try_pop_bytes_one(storage_, sizeof(T), &out, cached_in, cached_last);
     } else {
+      uint32_t elem_off = 0u;
+      uint32_t new_out = 0u;
+      if (!plan_pop_one(cached_in, cached_last, elem_off, new_out)) {
+        return false;
+      }
+      T* elem = slot(elem_off);
       out = std::move(*elem);
       DestroyOne(elem);
+      out_.store(new_out, std::memory_order_release);
+      return true;
     }
-    out_.store(new_out, std::memory_order_release);
-    return true;
   }
 
-  // Consumer-only bulk pop (memcpy for trivially copyable T; move-assign + destroy for movable non-trivial T).
   size_t try_pop_bulk(T* dst, size_t max_count, uint32_t& cached_in, uint32_t& cached_last) noexcept(
       ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
-    if constexpr (!std::is_trivially_copyable_v<T> && !std::is_move_assignable_v<T>) {
+    if constexpr (std::is_trivially_copyable_v<T>) {
+      return try_pop_bytes_bulk(storage_, sizeof(T), dst, max_count, cached_in, cached_last);
+    } else if constexpr (!std::is_move_assignable_v<T>) {
       (void)dst;
       (void)max_count;
       (void)cached_in;
       (void)cached_last;
       return 0u;
     } else {
-      const uint32_t cur = out_.load(std::memory_order_relaxed);
-      auto compute_slice = [&](uint32_t in_v, uint32_t last_v, T*& out_src, uint32_t& out_avail,
-                               uint32_t& out_base) noexcept {
-        if (cur == in_v) {
-          out_src = nullptr;
-          out_avail = 0u;
-          out_base = cur;
-          return;
-        }
-        const uint32_t cp = cur & mask_;
-        if (ZERORING_LIKELY(((cur ^ in_v) & ~mask_) == 0u || in_v == next_buffer(cur))) {
-          out_src = slot(cp);
-          out_avail = in_v - cur;
-          out_base = cur;
-        } else if (cur != last_v) {
-          out_src = slot(cp);
-          out_avail = last_v - cur;
-          out_base = cur;
-        } else {
-          const uint32_t next_lap = next_buffer(cur);
-          out_src = slot(0);
-          out_avail = in_v - next_lap;
-          out_base = next_lap;
-        }
-      };
-
-      T* src_ptr = nullptr;
+      uint32_t src_off = 0u;
       uint32_t avail = 0u;
-      uint32_t base_out = cur;
-      compute_slice(cached_in, cached_last, src_ptr, avail, base_out);
-      if (static_cast<size_t>(avail) < max_count) {
-        const uint32_t prev_in = cached_in;
-        cached_in = in_.load(std::memory_order_acquire);
-        if (cached_in != prev_in) {
-          cached_last = last_.load(std::memory_order_relaxed);
-          compute_slice(cached_in, cached_last, src_ptr, avail, base_out);
-#if defined(__GNUC__) || defined(__clang__)
-          if (avail > 0u) {
-            __builtin_prefetch(src_ptr, 0, 1);
-          }
-#endif
-        }
-      }
-      if (ZERORING_UNLIKELY(avail == 0u)) {
+      uint32_t base_out = 0u;
+      if (!plan_pop_bulk(max_count, cached_in, cached_last, src_off, avail, base_out)) {
         return 0u;
       }
-
+      T* src_ptr = slot(src_off);
       const size_t n = std::min<size_t>(max_count, static_cast<size_t>(avail));
-      if constexpr (std::is_trivially_copyable_v<T>) {
-        std::memcpy(dst, src_ptr, sizeof(T) * n);
-      } else {
-        size_t popped = 0u;
+      size_t popped = 0u;
 #if ZERORING_HAS_EXCEPTIONS
-        if constexpr (std::is_nothrow_move_assignable_v<T>) {
-          for (; popped < n; ++popped) {
-            dst[popped] = std::move(src_ptr[popped]);
-            DestroyOne(src_ptr + popped);
-          }
-        } else {
-          try {
-            for (; popped < n; ++popped) {
-              dst[popped] = std::move(src_ptr[popped]);
-              DestroyOne(src_ptr + popped);
-            }
-          } catch (...) {
-            if (popped > 0u) {
-              out_.store(base_out + static_cast<uint32_t>(popped), std::memory_order_release);
-            }
-            throw;
-          }
-        }
-#else
+      if constexpr (std::is_nothrow_move_assignable_v<T>) {
         for (; popped < n; ++popped) {
           dst[popped] = std::move(src_ptr[popped]);
           DestroyOne(src_ptr + popped);
         }
-#endif
+      } else {
+        try {
+          for (; popped < n; ++popped) {
+            dst[popped] = std::move(src_ptr[popped]);
+            DestroyOne(src_ptr + popped);
+          }
+        } catch (...) {
+          if (popped > 0u) {
+            out_.store(base_out + static_cast<uint32_t>(popped), std::memory_order_release);
+          }
+          throw;
+        }
       }
+#else
+      for (; popped < n; ++popped) {
+        dst[popped] = std::move(src_ptr[popped]);
+        DestroyOne(src_ptr + popped);
+      }
+#endif
       out_.store(base_out + static_cast<uint32_t>(n), std::memory_order_release);
       return n;
     }
   }
 
-  // Consumer-only 2-pass stream pop across physical wraparound boundary.
   size_t try_pop_stream(T* dst, size_t max_count, uint32_t& cached_in, uint32_t& cached_last) noexcept(
       ZERORING_HAS_EXCEPTIONS == 0 || std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>) {
-    size_t total = 0u;
-    for (int pass = 0; pass < 2 && total < max_count; ++pass) {
-      const size_t n = try_pop_bulk(dst + total, max_count - total, cached_in, cached_last);
-      if (n == 0u) {
-        break;
+    if constexpr (std::is_trivially_copyable_v<T>) {
+      return try_pop_bytes_stream(storage_, sizeof(T), dst, max_count, cached_in, cached_last);
+    } else {
+      size_t total = 0u;
+      for (int pass = 0; pass < 2 && total < max_count; ++pass) {
+        const size_t n = try_pop_bulk(dst + total, max_count - total, cached_in, cached_last);
+        if (n == 0u) {
+          break;
+        }
+        total += n;
       }
-      total += n;
+      return total;
     }
-    return total;
   }
 
  private:
   ZERORING_TEST_HOOK_FRIEND
-  uint32_t contiguous_writable_with_out(uint32_t in, uint32_t out) const noexcept {
-    const uint32_t pos = in & mask_;
-    if (in == out || ZERORING_LIKELY(((in ^ out) & ~mask_) == 0u)) {
-      return capacity_ - pos;
-    }
-    const uint32_t next_lap = next_buffer(out);
-    const uint32_t out_pos = out & mask_;
-    if (in == next_lap) {
-      return out_pos;
-    }
-    const uint32_t head_used = in - next_lap;
-    if (ZERORING_UNLIKELY(head_used >= capacity_)) {
-      return 0u;
-    }
-    return (out == last_.load(std::memory_order_relaxed)) ? (capacity_ - head_used)
-                                                          : (out_pos > head_used ? (out_pos - head_used) : 0u);
-  }
-
-  bool try_plan_reserve_with_out(uint32_t in, uint32_t out, uint32_t need, ReservePlan& plan) const noexcept {
-    const uint32_t pos = in & mask_;
-    // Case A: ring completely empty -> entire [0, capacity_) is free!
-    if (in == out) {
-      if (ZERORING_LIKELY(capacity_ - pos >= need)) {
-        plan = ReservePlan{in, pos, false};
-        return true;
-      }
-      plan = ReservePlan{in, 0u, true};
-      return true;
-    }
-
-    // Case B: same lap (out_pos < pos).
-    if (ZERORING_LIKELY(((in ^ out) & ~mask_) == 0u)) {
-      if (ZERORING_LIKELY(capacity_ - pos >= need)) {
-        plan = ReservePlan{in, pos, false};
-        return true;
-      }
-      const uint32_t out_pos = out & mask_;
-      if (out_pos >= need) {
-        plan = ReservePlan{in, 0u, true};
-        return true;
-      }
-      return false;
-    }
-
-    // Case C: producer already crossed into next lap ahead of consumer.
-    const uint32_t next_lap = next_buffer(out);
-    const uint32_t out_pos = out & mask_;
-    if (in == next_lap) {
-      // Previous lap filled cleanly to end; [0, out_pos) is free at start of next_lap.
-      if (out_pos >= need) {
-        plan = ReservePlan{in, 0u, false};
-        return true;
-      }
-      return false;
-    }
-
-    const uint32_t head_used = in - next_lap;
-    if (ZERORING_UNLIKELY(head_used >= capacity_)) {
-      return false;
-    }
-    const uint32_t avail = (out == last_.load(std::memory_order_relaxed))
-                               ? (capacity_ - head_used)
-                               : (out_pos > head_used ? (out_pos - head_used) : 0u);
-    if (avail >= need) {
-      plan = ReservePlan{in, head_used, false};
-      return true;
-    }
-    return false;
-  }
-
-  const uint32_t capacity_;
-  const uint32_t mask_;
   T* const storage_;
-
-  // Producer-written hot line (in_ + last_ together: consumer reads both on refresh).
-  ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> in_{0};
-  std::atomic<uint32_t> last_{0};
-
-  // Consumer-written hot line (isolated from producer line).
-  ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> out_{0};
 };
 
 // -----------------------------------------------------------------------------

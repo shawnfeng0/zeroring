@@ -253,9 +253,15 @@ namespace zeroring {
 #if defined(__GNUC__) || defined(__clang__)
 #define ZERORING_LIKELY(x) __builtin_expect(!!(x), 1)
 #define ZERORING_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define ZERORING_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define ZERORING_LIKELY(x) (x)
+#define ZERORING_UNLIKELY(x) (x)
+#define ZERORING_NOINLINE __declspec(noinline)
 #else
 #define ZERORING_LIKELY(x) (x)
 #define ZERORING_UNLIKELY(x) (x)
+#define ZERORING_NOINLINE
 #endif
 
 // Zero-overhead white-box test hook (0/1; expands to nothing unless ZERORING_ENABLE_TEST_HOOKS=1).

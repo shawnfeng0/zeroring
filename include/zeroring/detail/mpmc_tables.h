@@ -223,14 +223,12 @@ class HazardPinTable {
  *  - Named competing groups (`Consumer(ring, group_id != 0)`) use inline slots if
  *    `InlineGroups > 1` and dynamically append compact `GroupChunk`s when needed.
  */
-template <size_t InlineGroups>
 class ConsumerGroupTable {
  public:
   static constexpr uint32_t kDefaultGroupId = 0u;
   static constexpr uint32_t kExclusiveSubBit = 0x80000000u;
   static constexpr uint32_t kGroupIdMask = 0x7FFFFFFFu;
-  static constexpr uint32_t kInlineChunkSize = static_cast<uint32_t>(InlineGroups);
-  static constexpr uint32_t kDynamicChunkSize = InlineGroups > 1u ? static_cast<uint32_t>(InlineGroups) : 4u;
+  static constexpr uint32_t kDynamicChunkSize = 4u;
 
   struct GroupSlot {
     static constexpr uint32_t kFree = 0u;
@@ -254,12 +252,15 @@ class ConsumerGroupTable {
     std::atomic<GroupChunk*> next{nullptr};
   };
 
-  ConsumerGroupTable() noexcept { inline_slots_[0].group_tag = kDefaultGroupId; }
+  ConsumerGroupTable(GroupSlot* inline_slots, uint32_t inline_count) noexcept
+      : inline_slots_(inline_slots), inline_count_(inline_count) {
+    inline_slots_[0].group_tag = kDefaultGroupId;
+  }
 
   ConsumerGroupTable(const ConsumerGroupTable&) = delete;
   ConsumerGroupTable& operator=(const ConsumerGroupTable&) = delete;
 
-  void destroy(MemoryResource* memory) noexcept {
+  ZERORING_NOINLINE void destroy(MemoryResource* memory) noexcept {
     DestroyDynamicChunkList(memory, dynamic_head_.load(std::memory_order_relaxed));
   }
 
@@ -276,10 +277,10 @@ class ConsumerGroupTable {
   void begin_g0_move() noexcept { g0_move_inflight_.fetch_add(1u, std::memory_order_acq_rel); }
   void end_g0_move() noexcept { g0_move_inflight_.fetch_sub(1u, std::memory_order_release); }
 
-  size_t group_members(uint32_t group_id) const noexcept {
+  ZERORING_NOINLINE size_t group_members(uint32_t group_id) const noexcept {
     const uint32_t tag = group_id & kGroupIdMask;
     UniqueLock<DefaultMutex> lock(mgmt_mutex_);
-    for (uint32_t i = 0; i < kInlineChunkSize; ++i) {
+    for (uint32_t i = 0; i < inline_count_; ++i) {
       const auto& g = inline_slots_[i];
       if (g.state.load(std::memory_order_acquire) == GroupSlot::kActive && g.group_tag == tag) {
         return g.members.load(std::memory_order_acquire);
@@ -300,7 +301,7 @@ class ConsumerGroupTable {
   template <typename Fn>
   void for_each_slot(Fn&& fn) noexcept {
     enter_scan_shared();
-    for (uint32_t i = 0; i < kInlineChunkSize; ++i) {
+    for (uint32_t i = 0; i < inline_count_; ++i) {
       fn(inline_slots_[i], i == 0u);
     }
     for (GroupChunk* c = dynamic_head_.load(std::memory_order_acquire); c != nullptr;
@@ -390,7 +391,7 @@ class ConsumerGroupTable {
 
     // 1. Join an existing active GroupSlot with matching `tag`, or record first free slot.
     GroupSlot* free_slot = nullptr;
-    for (uint32_t i = 1u; i < kInlineChunkSize; ++i) {
+    for (uint32_t i = 1u; i < inline_count_; ++i) {
       auto& g = inline_slots_[i];
       const uint32_t st = g.state.load(std::memory_order_acquire);
       if (st == GroupSlot::kActive && g.group_tag == tag) {
@@ -454,7 +455,7 @@ class ConsumerGroupTable {
       target->is_intrusive = true;
       link_intrusive_locked(target);
     } else {
-      for (uint32_t i = 1u; i < kInlineChunkSize; ++i) {
+      for (uint32_t i = 1u; i < inline_count_; ++i) {
         if (inline_slots_[i].state.load(std::memory_order_acquire) == GroupSlot::kFree) {
           target = &inline_slots_[i];
           break;
@@ -657,7 +658,8 @@ class ConsumerGroupTable {
   bool has_nontrivial_move_floor_{false};  // Protected by `mgmt_mutex_`
   std::atomic<GroupChunk*> dynamic_head_{nullptr};
   GroupSlot* intrusive_head_{nullptr};  // Protected by `mgmt_mutex_` + `scan_rw_`
-  GroupSlot inline_slots_[kInlineChunkSize]{};
+  GroupSlot* const inline_slots_;
+  const uint32_t inline_count_;
 };
 
 }  // namespace detail

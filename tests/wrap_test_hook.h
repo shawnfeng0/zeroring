@@ -24,20 +24,20 @@ namespace detail {
 struct WrapTestHook {
   template <typename T>
   static void seed_spsc(SpscRing<T>& r, uint32_t base) noexcept {
-    r.core_.in_.store(base, std::memory_order_relaxed);
-    r.core_.last_.store(base, std::memory_order_relaxed);
-    r.core_.out_.store(base, std::memory_order_relaxed);
+    r.ring_.core_.in_.store(base, std::memory_order_relaxed);
+    r.ring_.core_.last_.store(base, std::memory_order_relaxed);
+    r.ring_.core_.out_.store(base, std::memory_order_relaxed);
   }
 
   template <typename T>
   static uint32_t spsc_in(const SpscRing<T>& r) noexcept {
-    return r.core_.in_.load(std::memory_order_acquire);
+    return r.ring_.core_.in_.load(std::memory_order_acquire);
   }
 
   template <typename T, size_t MaxP>
   static void seed_sharded(ShardedMpscRing<T, MaxP>& r, uint32_t base) noexcept {
-    for (uint32_t i = 0; i < r.num_shards_; ++i) {
-      auto* s = r.shard_at(i);
+    for (uint32_t i = 0; i < r.ring_.num_shards_; ++i) {
+      auto* s = r.ring_.shard_at(i);
       s->core.in_.store(base, std::memory_order_relaxed);
       s->core.last_.store(base, std::memory_order_relaxed);
       s->core.out_.store(base, std::memory_order_relaxed);
@@ -49,47 +49,47 @@ struct WrapTestHook {
 
   template <typename T>
   static void seed_mpsc_frame(MpscRing<T>& r, uint32_t base) noexcept {
-    r.write_pos_.store(base, std::memory_order_relaxed);
-    r.read_pos_.store(base, std::memory_order_relaxed);
+    r.core_.write_pos_.store(base, std::memory_order_relaxed);
+    r.core_.read_pos_.store(base, std::memory_order_relaxed);
   }
 
   template <typename T>
   static uint32_t mpsc_frame_write_pos(const MpscRing<T>& r) noexcept {
-    return r.write_pos_.load(std::memory_order_acquire);
+    return r.core_.write_pos_.load(std::memory_order_acquire);
   }
 
   template <typename T, size_t InlineG>
   static void seed_mpmc_frame(MpmcRing<T, InlineG>& r, uint32_t base) noexcept {
-    r.write_pos_.store(base, std::memory_order_relaxed);
-    r.evict_pos_.store(base, std::memory_order_relaxed);
-    r.evict_probe_pos_.store(base, std::memory_order_relaxed);
-    r.release_pos_.store(base, std::memory_order_relaxed);
-    r.consumed_pos_.store(base, std::memory_order_relaxed);
-    r.groups_.default_group().cons_pos.store(base, std::memory_order_relaxed);
+    r.core_.write_pos_.store(base, std::memory_order_relaxed);
+    r.core_.evict_pos_.store(base, std::memory_order_relaxed);
+    r.core_.evict_probe_pos_.store(base, std::memory_order_relaxed);
+    r.core_.release_pos_.store(base, std::memory_order_relaxed);
+    r.core_.consumed_pos_.store(base, std::memory_order_relaxed);
+    r.core_.groups_.default_group().cons_pos.store(base, std::memory_order_relaxed);
   }
 
   template <typename T, size_t InlineG>
   static uint32_t mpmc_frame_write_pos(const MpmcRing<T, InlineG>& r) noexcept {
-    return r.write_pos_.load(std::memory_order_acquire);
+    return r.core_.write_pos_.load(std::memory_order_acquire);
   }
 
   template <typename T>
   static void seed_pubsub_drop(PubSubRing<T>& r, uint32_t base_units, uint32_t half_epochs) noexcept {
-    r.claim_units_.store(base_units, std::memory_order_relaxed);
-    r.half_epochs_.store(half_epochs, std::memory_order_relaxed);
+    r.core_.claim_units_.store(base_units, std::memory_order_relaxed);
+    r.core_.half_epochs_.store(half_epochs, std::memory_order_relaxed);
   }
 
   template <typename T>
   static uint64_t pubsub_drop_claim64(const PubSubRing<T>& r) noexcept {
-    return r.load_claim_units_64();
+    return r.core_.load_claim_units_64();
   }
 
   template <typename T>
   static void seed_chunk_pool(ChunkPool<T>& p, uint16_t aba_tag, uint32_t gen) noexcept {
-    const uint32_t cur_head = p.free_head_.load(std::memory_order_relaxed);
-    p.free_head_.store((static_cast<uint32_t>(aba_tag) << 16u) | (cur_head & 0xFFFFu), std::memory_order_relaxed);
-    for (uint32_t i = 0; i < p.chunk_count_; ++i) {
-      p.header_at(static_cast<uint16_t>(i)).generation.store(gen, std::memory_order_relaxed);
+    const uint32_t cur_head = p.core_.free_head_.load(std::memory_order_relaxed);
+    p.core_.free_head_.store((static_cast<uint32_t>(aba_tag) << 16u) | (cur_head & 0xFFFFu), std::memory_order_relaxed);
+    for (uint32_t i = 0; i < p.core_.chunk_count_; ++i) {
+      p.core_.header_at(static_cast<uint16_t>(i)).generation.store(gen, std::memory_order_relaxed);
     }
   }
 
@@ -100,22 +100,22 @@ struct WrapTestHook {
 
   template <typename T>
   static void seed_zcb_with_epoch(ZeroCopyBroadcast<T>& z, uint32_t base_seq, uint32_t half_epochs) noexcept {
-    z.claim_seq_.store(base_seq, std::memory_order_relaxed);
-    z.pub_seq_.store(base_seq, std::memory_order_relaxed);
-    z.pub_half_epochs_.store(half_epochs, std::memory_order_relaxed);
-    for (uint32_t i = 0; i < z.ring_cap_; ++i) {
-      z.slots_[i].seq.store(base_seq - z.ring_cap_ - 1u, std::memory_order_relaxed);
+    z.zcb_.claim_seq_.store(base_seq, std::memory_order_relaxed);
+    z.zcb_.pub_seq_.store(base_seq, std::memory_order_relaxed);
+    z.zcb_.pub_half_epochs_.store(half_epochs, std::memory_order_relaxed);
+    for (uint32_t i = 0; i < z.zcb_.ring_cap_; ++i) {
+      z.zcb_.slots_[i].seq.store(base_seq - z.zcb_.ring_cap_ - 1u, std::memory_order_relaxed);
     }
   }
 
   template <typename T>
   static uint32_t zcb_pub_seq(const ZeroCopyBroadcast<T>& z) noexcept {
-    return z.pub_seq_.load(std::memory_order_acquire);
+    return z.zcb_.pub_seq_.load(std::memory_order_acquire);
   }
 
   template <typename T, size_t MaxR>
   static void seed_latest(LatestBuffer<T, MaxR>& lb, uint32_t next_seq) noexcept {
-    lb.next_seq_.store(next_seq, std::memory_order_relaxed);
+    lb.core_.next_seq_.store(next_seq, std::memory_order_relaxed);
   }
 
 

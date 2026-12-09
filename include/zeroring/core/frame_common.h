@@ -210,6 +210,181 @@ class FrameArena {
   InlineHeaderTable<kFrameAlign> headers_;
 };
 
+using TypeErasedDestroyRangeFn = void (*)(void* ptr, size_t n) noexcept;
+
+template <typename T>
+inline void FrameDestroyRangeVoid(void* ptr, size_t n) noexcept {
+  DestroyRange(static_cast<T*>(ptr), n);
+}
+
+inline uint32_t FrameBytesRuntime(uint32_t elem_count, uint32_t elem_size, uint32_t frame_align,
+                                  uint32_t payload_offset) noexcept {
+  const size_t raw = static_cast<size_t>(payload_offset) + static_cast<size_t>(elem_count) * elem_size;
+  return static_cast<uint32_t>((raw + (frame_align - 1u)) & ~static_cast<size_t>(frame_align - 1u));
+}
+
+inline size_t ComputeMaxFrameElementsRuntime(uint32_t cap_bytes, uint32_t elem_size, uint32_t payload_offset,
+                                             uint32_t payload_mask = kFramePayloadMask) noexcept {
+  if (cap_bytes <= payload_offset) return 0u;
+  const size_t max_by_bytes = (static_cast<size_t>(cap_bytes) - payload_offset) / elem_size;
+  return max_by_bytes < static_cast<size_t>(payload_mask) ? max_by_bytes : static_cast<size_t>(payload_mask);
+}
+
+ZERORING_NOINLINE inline uint32_t NormalizeFrameCapacityBytesRuntime(
+    size_t opt_capacity_bytes, size_t opt_capacity_elems, size_t min_frame, size_t min_arena, uint32_t max_bytes,
+    const char* cap_overflow_msg, const char* default_overflow_msg, const char* limit_msg) {
+  size_t requested = opt_capacity_bytes;
+  if (requested == 0u) {
+    if (opt_capacity_elems > 0u) {
+      requested = core::CheckedSizeMul(opt_capacity_elems, min_frame, cap_overflow_msg);
+    } else {
+      const size_t def_elems = min_frame <= (65536u / 1024u)
+                                   ? size_t{65536}
+                                   : core::CheckedSizeMul(size_t{1024}, min_frame, default_overflow_msg);
+      requested = std::max<size_t>(65536u, def_elems);
+    }
+  }
+  return core::CheckedRoundUpPowOfTwo(std::max<size_t>(requested, min_arena), max_bytes, limit_msg);
+}
+
+/**
+ * @brief Non-template byte-level frame arena shared by `MpscRingCore` and `MpmcRingCore`.
+ */
+class RawFrameArena {
+ public:
+  RawFrameArena(MemoryResource* mr, uint32_t capacity_bytes, uint32_t elem_size, uint32_t frame_align,
+                uint32_t payload_offset, void* external_buf = nullptr, size_t external_bytes = 0)
+      : elem_size_(elem_size),
+        frame_align_(frame_align),
+        payload_offset_(payload_offset),
+        arena_(mr, capacity_bytes, frame_align, external_buf, external_bytes),
+        buf_(arena_.data()),
+        headers_(buf_, capacity_bytes) {}
+
+  RawFrameArena(const RawFrameArena&) = delete;
+  RawFrameArena& operator=(const RawFrameArena&) = delete;
+
+  std::byte* data() const noexcept { return buf_; }
+  uint32_t elem_size() const noexcept { return elem_size_; }
+  uint32_t frame_align() const noexcept { return frame_align_; }
+  uint32_t payload_offset() const noexcept { return payload_offset_; }
+
+  uint32_t frame_bytes(uint32_t elem_count) const noexcept {
+    return FrameBytesRuntime(elem_count, elem_size_, frame_align_, payload_offset_);
+  }
+
+  uint32_t header_step(uint32_t hdr) const noexcept {
+    const uint32_t kind = hdr & kFrameKindMask;
+    if (IsFrameDataKind(kind)) return frame_bytes(hdr & kFramePayloadMask);
+    if (kind == kFrameKindSkip) return hdr & kFramePayloadMask;
+    return 0u;
+  }
+
+  void* payload_ptr(uint32_t frame_offset) const noexcept { return buf_ + frame_offset + payload_offset_; }
+
+  uint32_t load_header(uint32_t byte_offset, std::memory_order order) const noexcept {
+    return headers_.load(buf_, byte_offset, order);
+  }
+
+  void store_header(uint32_t byte_offset, uint32_t value, std::memory_order order) noexcept {
+    headers_.store(buf_, byte_offset, value, order);
+  }
+
+  bool compare_exchange_header_weak(uint32_t byte_offset, uint32_t& expected, uint32_t desired,
+                                    std::memory_order success, std::memory_order failure) noexcept {
+    return headers_.compare_exchange_weak(buf_, byte_offset, expected, desired, success, failure);
+  }
+
+  void zero_bytes(uint32_t byte_offset, uint32_t byte_len) noexcept { headers_.zero_bytes(buf_, byte_offset, byte_len); }
+
+  ZERORING_NOINLINE void zero_wrapped_range(uint32_t start_pos, uint32_t len, uint32_t capacity_bytes,
+                                            uint32_t mask) noexcept {
+    if (len == 0u) return;
+    const uint32_t off = start_pos & mask;
+    const uint32_t first = std::min(len, capacity_bytes - off);
+    headers_.zero_bytes(buf_, off, first);
+    if (len > first) {
+      headers_.zero_bytes(buf_, 0u, len - first);
+    }
+  }
+
+  ZERORING_NOINLINE void destroy_frames_in_span(uint32_t start_pos, uint32_t end_pos, uint32_t capacity_bytes,
+                                                uint32_t mask, TypeErasedDestroyRangeFn destroy_fn) noexcept {
+    if (destroy_fn == nullptr) return;
+    uint32_t p = start_pos;
+    while (p != end_pos && static_cast<uint32_t>(end_pos - p) <= capacity_bytes) {
+      const uint32_t off = p & mask;
+      const uint32_t hdr = load_header(off, std::memory_order_relaxed);
+      const uint32_t kind = hdr & kFrameKindMask;
+      if (IsFrameDataKind(kind)) {
+        const uint32_t count = hdr & kFramePayloadMask;
+        destroy_fn(payload_ptr(off), count);
+        p += frame_bytes(count);
+      } else if (kind == kFrameKindSkip) {
+        p += (hdr & kFramePayloadMask);
+      } else {
+        break;
+      }
+    }
+  }
+
+  ZERORING_NOINLINE uint32_t count_data_frames_in_span(uint32_t start_pos, uint32_t end_pos, uint32_t capacity_bytes,
+                                                       uint32_t mask) const noexcept {
+    uint32_t frames = 0u;
+    uint32_t p = start_pos;
+    while (p != end_pos && static_cast<uint32_t>(end_pos - p) <= capacity_bytes) {
+      const uint32_t off = p & mask;
+      const uint32_t hdr = load_header(off, std::memory_order_relaxed);
+      const uint32_t step = header_step(hdr);
+      if (step == 0u) break;
+      if (IsFrameDataKind(hdr & kFrameKindMask)) {
+        ++frames;
+      }
+      p += step;
+    }
+    return frames;
+  }
+
+  ZERORING_NOINLINE bool next_chunk_raw(uint32_t& cursor_pos, uint32_t end_pos, uint32_t mask,
+                                        uint32_t* first_skip_elems, void*& out_ptr, size_t& out_count) const noexcept {
+    while (cursor_pos != end_pos) {
+      const uint32_t off = cursor_pos & mask;
+      const uint32_t hdr = load_header(off, std::memory_order_relaxed);
+      const uint32_t kind = hdr & kFrameKindMask;
+      if (ZERORING_LIKELY(IsFrameDataKind(kind))) {
+        const uint32_t count = hdr & kFramePayloadMask;
+        auto* data = static_cast<uint8_t*>(payload_ptr(off));
+        cursor_pos += frame_bytes(count);
+        if (first_skip_elems != nullptr) {
+          const uint32_t skip = *first_skip_elems;
+          *first_skip_elems = 0u;
+          if (ZERORING_LIKELY(count > skip)) {
+            out_ptr = data + static_cast<size_t>(skip) * elem_size_;
+            out_count = static_cast<size_t>(count - skip);
+            return true;
+          }
+          continue;
+        }
+        out_ptr = data;
+        out_count = count;
+        return true;
+      }
+      cursor_pos += (hdr & kFramePayloadMask);
+    }
+    out_ptr = nullptr;
+    out_count = 0u;
+    return false;
+  }
+
+ private:
+  const uint32_t elem_size_;
+  const uint32_t frame_align_;
+  const uint32_t payload_offset_;
+  ArenaBuffer arena_;
+  std::byte* const buf_;
+  InlineHeaderTable<4u> headers_;
+};
+
 // -----------------------------------------------------------------------------
 // Shared value-type RAII FrameReservation for MpscRing and MpmcRing
 // -----------------------------------------------------------------------------
