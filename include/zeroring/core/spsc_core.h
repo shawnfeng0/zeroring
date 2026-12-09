@@ -47,13 +47,13 @@ class SpscCoreBase {
     uint32_t c1_size{0};
   };
 
-  explicit SpscCoreBase(uint32_t capacity) noexcept : capacity_(capacity), mask_(capacity - 1u) {}
+  explicit SpscCoreBase(uint32_t capacity) noexcept : capacity_(capacity) {}
   SpscCoreBase(const SpscCoreBase&) = delete;
   SpscCoreBase& operator=(const SpscCoreBase&) = delete;
 
   uint32_t capacity() const noexcept { return capacity_; }
-  uint32_t mask() const noexcept { return mask_; }
-  uint32_t next_buffer(uint32_t idx) const noexcept { return (idx & ~mask_) + capacity_; }
+  uint32_t mask() const noexcept { return capacity_ - 1u; }
+  uint32_t next_buffer(uint32_t idx) const noexcept { return (idx & ~mask()) + capacity_; }
 
   bool empty() const noexcept { return in_.load(std::memory_order_acquire) == out_.load(std::memory_order_acquire); }
   uint32_t load_in_acquire() const noexcept { return in_.load(std::memory_order_acquire); }
@@ -71,7 +71,7 @@ class SpscCoreBase {
       if (out_.load(std::memory_order_acquire) != out) {
         continue;
       }
-      if (ZERORING_LIKELY(((out ^ in) & ~mask_) == 0u || in == next_buffer(out))) {
+      if (ZERORING_LIKELY(((out ^ in) & ~mask()) == 0u || in == next_buffer(out))) {
         const uint32_t diff = in - out;
         return diff <= capacity_ ? diff : capacity_;
       }
@@ -99,7 +99,7 @@ class SpscCoreBase {
       last_.store(start_index, std::memory_order_relaxed);
       in_.store(next_buffer(start_index) + committable, std::memory_order_release);
     } else {
-      if (ZERORING_UNLIKELY((start_index & mask_) == 0u)) {
+      if (ZERORING_UNLIKELY((start_index & mask()) == 0u)) {
         last_.store(start_index, std::memory_order_relaxed);
       }
       in_.store(start_index + committable, std::memory_order_release);
@@ -109,9 +109,9 @@ class SpscCoreBase {
   ZERORING_NOINLINE bool try_push_bytes_one(void* storage, size_t elem_size, const void* src,
                                             uint32_t& cached_out) noexcept {
     const uint32_t in = in_.load(std::memory_order_relaxed);
-    const uint32_t pos = in & mask_;
+    const uint32_t pos = in & mask();
     auto* base = static_cast<uint8_t*>(storage);
-    if (ZERORING_LIKELY(((in ^ cached_out) & ~mask_) == 0u)) {
+    if (ZERORING_LIKELY(((in ^ cached_out) & ~mask()) == 0u)) {
       std::memcpy(base + static_cast<size_t>(pos) * elem_size, src, elem_size);
       if (ZERORING_UNLIKELY(pos == 0u)) {
         last_.store(in, std::memory_order_relaxed);
@@ -146,7 +146,7 @@ class SpscCoreBase {
         break;
       }
       const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(rem, static_cast<size_t>(avail)));
-      const uint32_t data_offset = in & mask_;
+      const uint32_t data_offset = in & mask();
       std::memcpy(base + static_cast<size_t>(data_offset) * elem_size, s + written * elem_size,
                   static_cast<size_t>(chunk) * elem_size);
       publish_commit(in, chunk, /*wrapped=*/false);
@@ -169,8 +169,8 @@ class SpscCoreBase {
       cached_last = last;
     }
 
-    const uint32_t cp = cur & mask_;
-    if (ZERORING_LIKELY(((cur ^ in) & ~mask_) == 0u || in == next_buffer(cur))) {
+    const uint32_t cp = cur & mask();
+    if (ZERORING_LIKELY(((cur ^ in) & ~mask()) == 0u || in == next_buffer(cur))) {
       plan = RawReadPlan{in, cp, in - cur, 0u, 0u};
       return true;
     }
@@ -242,8 +242,8 @@ class SpscCoreBase {
     const uint32_t cl = last_.load(std::memory_order_relaxed);
     if (co == ci) return;
     auto* base = static_cast<uint8_t*>(storage);
-    const uint32_t op = co & mask_;
-    if (((co ^ ci) & ~mask_) == 0u || ci == next_buffer(co)) {
+    const uint32_t op = co & mask();
+    if (((co ^ ci) & ~mask()) == 0u || ci == next_buffer(co)) {
       destroy_range_fn(base + static_cast<size_t>(op) * elem_size, ci - co);
     } else if (co != cl) {
       destroy_range_fn(base + static_cast<size_t>(op) * elem_size, cl - co);
@@ -274,8 +274,8 @@ class SpscCoreBase {
       cached_last = last;
     }
 
-    const uint32_t cp = cur & mask_;
-    if (ZERORING_LIKELY(((cur ^ in) & ~mask_) == 0u || in == next_buffer(cur) || cur != last)) {
+    const uint32_t cp = cur & mask();
+    if (ZERORING_LIKELY(((cur ^ in) & ~mask()) == 0u || in == next_buffer(cur) || cur != last)) {
       out_elem_off = cp;
       out_new_out = cur + 1u;
       return true;
@@ -300,8 +300,8 @@ class SpscCoreBase {
         base_out = cur;
         return;
       }
-      const uint32_t cp = cur & mask_;
-      if (ZERORING_LIKELY(((cur ^ in_v) & ~mask_) == 0u || in_v == next_buffer(cur))) {
+      const uint32_t cp = cur & mask();
+      if (ZERORING_LIKELY(((cur ^ in_v) & ~mask()) == 0u || in_v == next_buffer(cur))) {
         src_off = cp;
         avail = in_v - cur;
         base_out = cur;
@@ -336,12 +336,12 @@ class SpscCoreBase {
   ZERORING_TEST_HOOK_FRIEND
 
   uint32_t contiguous_writable_with_out(uint32_t in, uint32_t out) const noexcept {
-    const uint32_t pos = in & mask_;
-    if (in == out || ZERORING_LIKELY(((in ^ out) & ~mask_) == 0u)) {
+    const uint32_t pos = in & mask();
+    if (in == out || ZERORING_LIKELY(((in ^ out) & ~mask()) == 0u)) {
       return capacity_ - pos;
     }
     const uint32_t next_lap = next_buffer(out);
-    const uint32_t out_pos = out & mask_;
+    const uint32_t out_pos = out & mask();
     if (in == next_lap) {
       return out_pos;
     }
@@ -354,7 +354,7 @@ class SpscCoreBase {
   }
 
   bool try_plan_reserve_with_out(uint32_t in, uint32_t out, uint32_t need, ReservePlan& plan) const noexcept {
-    const uint32_t pos = in & mask_;
+    const uint32_t pos = in & mask();
     if (in == out) {
       if (ZERORING_LIKELY(capacity_ - pos >= need)) {
         plan = ReservePlan{in, pos, false};
@@ -363,12 +363,12 @@ class SpscCoreBase {
       plan = ReservePlan{in, 0u, true};
       return true;
     }
-    if (ZERORING_LIKELY(((in ^ out) & ~mask_) == 0u)) {
+    if (ZERORING_LIKELY(((in ^ out) & ~mask()) == 0u)) {
       if (ZERORING_LIKELY(capacity_ - pos >= need)) {
         plan = ReservePlan{in, pos, false};
         return true;
       }
-      const uint32_t out_pos = out & mask_;
+      const uint32_t out_pos = out & mask();
       if (out_pos >= need) {
         plan = ReservePlan{in, 0u, true};
         return true;
@@ -376,7 +376,7 @@ class SpscCoreBase {
       return false;
     }
     const uint32_t next_lap = next_buffer(out);
-    const uint32_t out_pos = out & mask_;
+    const uint32_t out_pos = out & mask();
     if (in == next_lap) {
       if (out_pos >= need) {
         plan = ReservePlan{in, 0u, false};
@@ -399,7 +399,6 @@ class SpscCoreBase {
   }
 
   const uint32_t capacity_;
-  const uint32_t mask_;
 
   // Producer-written hot line (in_ + last_ together: consumer reads both on refresh).
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> in_{0};
@@ -474,7 +473,7 @@ class SpscCore : public SpscCoreBase {
           break;
         }
         const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(rem, static_cast<size_t>(avail)));
-        const uint32_t data_offset = in & mask_;
+        const uint32_t data_offset = in & mask();
         CopyConstructRange(slot(data_offset), values + written, chunk, [&]() noexcept {
           if (written > 0u) {
             on_partial_throw(written);

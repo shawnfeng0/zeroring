@@ -227,7 +227,10 @@ class ConsumerGroupTable {
  public:
   static constexpr uint32_t kDefaultGroupId = 0u;
   static constexpr uint32_t kExclusiveSubBit = 0x80000000u;
+  static constexpr uint32_t kIntrusiveSubBit = 0x40000000u;
+  static constexpr uint32_t kIntrusiveSubMask = kExclusiveSubBit | kIntrusiveSubBit;
   static constexpr uint32_t kGroupIdMask = 0x7FFFFFFFu;
+  static constexpr uint32_t kSubTagMask = 0x3FFFFFFFu;
   static constexpr uint32_t kDynamicChunkSize = 4u;
 
   struct GroupSlot {
@@ -238,11 +241,10 @@ class ConsumerGroupTable {
     std::atomic<uint32_t> cons_pos{0u};
     std::atomic<uint32_t> dropped_frames{0u};
     std::atomic<uint32_t> dropped_bytes{0u};
-    uint32_t group_tag{0u};  // Guarded by `mgmt_lock_` while `state != kFree`
+    uint32_t group_tag{0u};  // Guarded by `mgmt_mutex_` while `state != kFree`
     std::atomic<uint8_t> state{kFree};
     std::atomic<uint8_t> is_strict{1u};  // 1 = kStrict (backpressure), 0 = kBestEffort (evictable)
     std::atomic<uint16_t> members{0u};
-    bool is_intrusive{false};
     GroupSlot* intrusive_prev{nullptr};
     GroupSlot* intrusive_next{nullptr};
   };
@@ -452,7 +454,6 @@ class ConsumerGroupTable {
     GroupSlot* target = intrusive_slot;
     if (target != nullptr) {
       target->state.store(GroupSlot::kFree, std::memory_order_relaxed);
-      target->is_intrusive = true;
       link_intrusive_locked(target);
     } else {
       for (uint32_t i = 1u; i < inline_count_; ++i) {
@@ -481,7 +482,8 @@ class ConsumerGroupTable {
       }
     }
 
-    const uint32_t tag = kExclusiveSubBit | (++next_sub_tag_ & kGroupIdMask);
+    const uint32_t tag =
+        kExclusiveSubBit | (intrusive_slot != nullptr ? kIntrusiveSubBit : 0u) | (++next_sub_tag_ & kSubTagMask);
     return activate_new_group(*target, tag, start, is_strict, /*is_subscriber=*/true, clamp_nontrivial_to_g0,
                               evict_pos, attach_pin, std::forward<ResolveAttachFn>(resolve_attach));
   }
@@ -498,9 +500,9 @@ class ConsumerGroupTable {
     if (prev_m == 1u) {
       const bool was_strict = (g->is_strict.load(std::memory_order_relaxed) != 0u);
       g->state.store(GroupSlot::kFree, std::memory_order_seq_cst);
-      if (g->is_intrusive) {
+      if ((g->group_tag & kIntrusiveSubMask) == kIntrusiveSubMask) {
         unlink_intrusive_locked(g);
-        g->is_intrusive = false;
+        g->group_tag &= ~kIntrusiveSubBit;
       }
       if (was_strict) {
         strict_groups_.fetch_sub(1u, std::memory_order_seq_cst);

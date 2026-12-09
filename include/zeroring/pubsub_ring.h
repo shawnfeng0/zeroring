@@ -97,8 +97,10 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
                        ComputeLayout(options, elem_size, frame_align, payload_offset)) {}
 
   ZERORING_NOINLINE ~PubSubRingCore() noexcept {
-    for (uint32_t i = 0; i < tag_word_count_; ++i) {
-      tag_words_[i].~atomic();
+    std::atomic<uint32_t>* const tw = tag_words_ptr();
+    const uint32_t n = tag_word_count_u32();
+    for (uint32_t i = 0; i < n; ++i) {
+      tw[i].~atomic();
     }
   }
 
@@ -113,7 +115,7 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
   }
 
   bool is_closed() const noexcept { return closed_.load(std::memory_order_acquire); }
-  size_t capacity_bytes() const noexcept { return capacity_bytes_; }
+  size_t capacity_bytes() const noexcept { return static_cast<size_t>(capacity_bytes_u32()); }
   size_t max_frame_elements() const noexcept { return max_frame_elements_; }
   QueueStats stats() const noexcept { return detail::AtomicStats::snapshot(); }
   detail::AtomicStats& stats_ref() noexcept { return *this; }
@@ -134,10 +136,12 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
     const uint32_t elem_count = static_cast<uint32_t>(count);
     const uint32_t fb = frame_bytes(elem_count);
     const uint32_t fb_units = fb >> unit_shift_;
+    const uint32_t cap_u = capacity_units_u32();
+    const uint32_t umask = cap_u - 1u;
 
     const uint32_t old_u = claim_units_.load(std::memory_order_relaxed);
-    const uint32_t off_u = old_u & unit_mask_;
-    const uint32_t to_end_u = capacity_units_ - off_u;
+    const uint32_t off_u = old_u & umask;
+    const uint32_t to_end_u = cap_u - off_u;
     uint32_t wrap_u = 0u;
     uint32_t total_u = 0u;
     uint32_t frame_u = 0u;
@@ -161,8 +165,8 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
     std::atomic_thread_fence(std::memory_order_release);
 
     if (ZERORING_UNLIKELY(wrap_u > 0u)) {
-      if (total_u <= capacity_units_) {
-        const uint32_t wrap_off_u = old_u & unit_mask_;
+      if (total_u <= cap_u) {
+        const uint32_t wrap_off_u = old_u & umask;
         clear_granules(wrap_off_u, wrap_u);
         clear_granules(0u, fb_units);
 
@@ -173,17 +177,17 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
                      std::memory_order_release);
         set_granule_tag(wrap_off_u, wrap_tag, std::memory_order_release);
       } else {
-        clear_granules(0u, capacity_units_);
+        clear_granules(0u, cap_u);
         wrap_skip_from_.store(old_u, std::memory_order_relaxed);
         wrap_skip_to_.store(frame_u, std::memory_order_release);
       }
     } else {
-      clear_granules(frame_u & unit_mask_, fb_units);
+      clear_granules(frame_u & umask, fb_units);
     }
 
-    const uint32_t frame_off_u = frame_u & unit_mask_;
+    const uint32_t frame_off_u = frame_u & umask;
     const uint32_t frame_off_bytes = frame_off_u << unit_shift_;
-    headers_ref().copy_to_arena_relaxed(buf_, frame_off_bytes + payload_offset_, values,
+    headers_ref().copy_to_arena_relaxed(buf_ptr(), frame_off_bytes + payload_offset_u32(), values,
                                    count * static_cast<size_t>(elem_size_));
 
     const uint32_t lap8 = (frame_u >> cap_unit_shift_) & kLapMask;
@@ -212,17 +216,13 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
   friend class PubSubSubscriberCore;
   ZERORING_TEST_HOOK_FRIEND
 
+  static_assert(kNumAnchors == 8u, "seg_unit_shift_u8 assumes kNumAnchors == 8");
+
   PubSubRingCore(const PubSubOptions& options, uint32_t elem_size, uint32_t frame_align, uint32_t payload_offset,
                  const Layout& lay)
       : detail::InlineHeaderTable<4u>(nullptr, 0u),
         detail::AtomicStats(options.telemetry),
         elem_size_(elem_size),
-        frame_align_(frame_align),
-        payload_offset_(payload_offset),
-        capacity_bytes_(lay.capacity_bytes),
-        capacity_units_(lay.capacity_units),
-        unit_mask_(lay.capacity_units - 1u),
-        tag_word_count_(lay.tag_word_count),
         max_frame_elements_(
             lay.capacity_bytes <= payload_offset
                 ? 0u
@@ -230,41 +230,59 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
                                    static_cast<size_t>(kPayloadMask))),
         unit_shift_(static_cast<uint8_t>(core::Log2Pow2(frame_align))),
         cap_unit_shift_(static_cast<uint8_t>(core::Log2Pow2(lay.capacity_units))),
-        seg_unit_shift_(static_cast<uint8_t>(
-            lay.capacity_units >= kNumAnchors ? core::Log2Pow2(lay.capacity_units / kNumAnchors) : 0u)),
         stats_enabled_(options.telemetry != TelemetryLevel::kOff),
         arena_(options.memory, lay.total_bytes, std::max<size_t>(frame_align, alignof(std::atomic<uint32_t>)),
                options.external_buffer, options.external_bytes),
-        buf_(arena_.data()),
-        tag_words_(reinterpret_cast<std::atomic<uint32_t>*>(
-            buf_ + core::CheckedAlignUp(lay.capacity_bytes, alignof(std::atomic<uint32_t>), "tag align"))),
         notify_(options.notify_hooks) {
+    assert(payload_offset == frame_align);
+    assert((capacity_bytes_u32() % alignof(std::atomic<uint32_t>)) == 0u);
+    std::byte* const buf = buf_ptr();
 #ifdef ZERORING_RELACY_MODE
     detail::InlineHeaderTable<4u>::~InlineHeaderTable();
-    ::new (static_cast<detail::InlineHeaderTable<4u>*>(this)) detail::InlineHeaderTable<4u>(buf_, lay.capacity_bytes);
+    ::new (static_cast<detail::InlineHeaderTable<4u>*>(this)) detail::InlineHeaderTable<4u>(buf, lay.capacity_bytes);
 #else
-    if (buf_ != nullptr && lay.capacity_bytes > 0u) {
-      std::memset(buf_, 0, lay.capacity_bytes);
+    if (buf != nullptr && lay.capacity_bytes > 0u) {
+      std::memset(buf, 0, lay.capacity_bytes);
     }
 #endif
-    for (uint32_t i = 0; i < tag_word_count_; ++i) {
-      ::new (static_cast<void*>(tag_words_ + i)) std::atomic<uint32_t>(0u);
+    std::atomic<uint32_t>* const tw = tag_words_ptr();
+    const uint32_t n = tag_word_count_u32();
+    for (uint32_t i = 0; i < n; ++i) {
+      ::new (static_cast<void*>(tw + i)) std::atomic<uint32_t>(0u);
     }
     for (size_t i = 0; i < kNumAnchors; ++i) {
       anchors_[i].store(0u, std::memory_order_relaxed);
     }
   }
 
+  uint32_t frame_align_u32() const noexcept { return uint32_t{1} << unit_shift_; }
+  uint32_t payload_offset_u32() const noexcept { return frame_align_u32(); }
+  uint32_t capacity_units_u32() const noexcept { return uint32_t{1} << cap_unit_shift_; }
+  uint32_t unit_mask_u32() const noexcept { return capacity_units_u32() - 1u; }
+  uint32_t capacity_bytes_u32() const noexcept { return uint32_t{1} << (cap_unit_shift_ + unit_shift_); }
+  uint32_t tag_word_count_u32() const noexcept { return capacity_units_u32() / kGranulesPerWord; }
+  uint8_t seg_unit_shift_u8() const noexcept {
+    return cap_unit_shift_ >= 3u ? static_cast<uint8_t>(cap_unit_shift_ - 3u) : 0u;
+  }
+  std::byte* buf_ptr() noexcept { return arena_.data(); }
+  const std::byte* buf_ptr() const noexcept { return arena_.data(); }
+  std::atomic<uint32_t>* tag_words_ptr() noexcept {
+    return reinterpret_cast<std::atomic<uint32_t>*>(arena_.data() + capacity_bytes_u32());
+  }
+  const std::atomic<uint32_t>* tag_words_ptr() const noexcept {
+    return reinterpret_cast<const std::atomic<uint32_t>*>(arena_.data() + capacity_bytes_u32());
+  }
+
   uint32_t frame_bytes(uint32_t elem_count) const noexcept {
-    return FrameBytesRuntime(elem_count, elem_size_, frame_align_, payload_offset_);
+    return FrameBytesRuntime(elem_count, elem_size_, frame_align_u32(), payload_offset_u32());
   }
 
   uint32_t load_header(uint32_t byte_offset, std::memory_order order) const noexcept {
-    return headers_ref().load(buf_, byte_offset, order);
+    return headers_ref().load(buf_ptr(), byte_offset, order);
   }
 
   void store_header(uint32_t byte_offset, uint32_t value, std::memory_order order) noexcept {
-    headers_ref().store(buf_, byte_offset, value, order);
+    headers_ref().store(buf_ptr(), byte_offset, value, order);
   }
 
   // Synthesizes a strictly monotonic 64-bit unit cursor from two 32-bit atomics (zero __atomic_*_8!).
@@ -292,16 +310,17 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
   uint32_t load_granule_tag(uint32_t unit_idx, std::memory_order order) const noexcept {
     const uint32_t w_idx = unit_idx / kGranulesPerWord;
     const uint32_t shift = (unit_idx % kGranulesPerWord) * 2u;
-    return (tag_words_[w_idx].load(order) >> shift) & 3u;
+    return (tag_words_ptr()[w_idx].load(order) >> shift) & 3u;
   }
 
   void set_granule_tag(uint32_t unit_idx, uint32_t tag2, std::memory_order order) noexcept {
     const uint32_t w_idx = unit_idx / kGranulesPerWord;
     const uint32_t shift = (unit_idx % kGranulesPerWord) * 2u;
-    tag_words_[w_idx].fetch_or((tag2 & 3u) << shift, order);
+    tag_words_ptr()[w_idx].fetch_or((tag2 & 3u) << shift, order);
   }
 
   void clear_granules(uint32_t start_unit, uint32_t count_units) noexcept {
+    std::atomic<uint32_t>* const tw = tag_words_ptr();
     uint32_t u = start_unit;
     uint32_t rem = count_units;
     while (rem > 0u) {
@@ -314,14 +333,14 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
       } else {
         clear_mask = ((uint32_t{1} << (take * 2u)) - 1u) << (in_word * 2u);
       }
-      tag_words_[w_idx].fetch_and(~clear_mask, std::memory_order_acq_rel);
+      tw[w_idx].fetch_and(~clear_mask, std::memory_order_acq_rel);
       u += take;
       rem -= take;
     }
   }
 
   void record_anchor(uint32_t frame_u, uint32_t frame_off_u) noexcept {
-    const size_t slot = (frame_off_u >> seg_unit_shift_) & (kNumAnchors - 1u);
+    const size_t slot = (frame_off_u >> seg_unit_shift_u8()) & (kNumAnchors - 1u);
     anchors_[slot].store(frame_u, std::memory_order_release);
     const uint32_t bit = uint32_t{1} << slot;
     if (ZERORING_UNLIKELY((anchor_valid_mask_.load(std::memory_order_relaxed) & bit) == 0u)) {
@@ -330,22 +349,14 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
   }
 
   const uint32_t elem_size_;
-  const uint32_t frame_align_;
-  const uint32_t payload_offset_;
-  const uint32_t capacity_bytes_;
-  const uint32_t capacity_units_;
-  const uint32_t unit_mask_;
-  const uint32_t tag_word_count_;
   const uint32_t max_frame_elements_;
   const uint8_t unit_shift_;
   const uint8_t cap_unit_shift_;
-  const uint8_t seg_unit_shift_;
   const bool stats_enabled_;
   std::atomic<bool> closed_{false};
 
   detail::ArenaBuffer arena_;
-  std::byte* const buf_;
-  std::atomic<uint32_t>* const tag_words_;
+  detail::NotifyHookHelper notify_;
 
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> claim_units_{0};
   std::atomic<uint32_t> half_epochs_{0};
@@ -354,8 +365,6 @@ class PubSubRingCore : private detail::InlineHeaderTable<4u>, private detail::At
 
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> anchor_valid_mask_{0};
   std::atomic<uint32_t> anchors_[kNumAnchors]{};
-
-  detail::NotifyHookHelper notify_;
 };
 
 class PubSubSubscriberCore {
@@ -402,15 +411,15 @@ class PubSubSubscriberCore {
     for (uint32_t hop = 0u; hop < 2u; ++hop) {
       const uint64_t claim1 = r.load_claim_units_64();
       if (cur >= claim1) return false;
-      if ((claim1 - cur) > r.capacity_units_) {
+      if ((claim1 - cur) > r.capacity_units_u32()) {
         return has_live_anchor_ahead(r, claim1, cur);
       }
-      const uint32_t off_u = static_cast<uint32_t>(cur) & r.unit_mask_;
+      const uint32_t off_u = static_cast<uint32_t>(cur) & r.unit_mask_u32();
       const uint32_t expected_tag = (((cur >> r.cap_unit_shift_) & 1ULL) == 0ULL) ? 1u : 2u;
       const uint32_t actual_tag = r.load_granule_tag(off_u, std::memory_order_acquire);
       if (actual_tag != expected_tag) {
         const uint64_t claim2 = r.load_claim_units_64();
-        return (claim2 - cur) > r.capacity_units_ && has_live_anchor_ahead(r, claim2, cur);
+        return (claim2 - cur) > r.capacity_units_u32() && has_live_anchor_ahead(r, claim2, cur);
       }
       const uint32_t off_bytes = off_u << r.unit_shift_;
       const uint32_t hdr = r.load_header(off_bytes, std::memory_order_acquire);
@@ -418,8 +427,8 @@ class PubSubSubscriberCore {
         return true;
       }
       const uint32_t skip_bytes = hdr & PubSubRingCore::kPayloadMask;
-      if (skip_bytes < r.frame_align_ || skip_bytes > (r.capacity_bytes_ - off_bytes) ||
-          (skip_bytes & (r.frame_align_ - 1u)) != 0u) {
+      if (skip_bytes < r.frame_align_u32() || skip_bytes > (r.capacity_bytes_u32() - off_bytes) ||
+          (skip_bytes & (r.frame_align_u32() - 1u)) != 0u) {
         return has_live_anchor_ahead(r, claim1, cur);
       }
       cur += (skip_bytes >> r.unit_shift_);
@@ -438,7 +447,7 @@ class PubSubSubscriberCore {
         return {};
       }
 
-      if (ZERORING_UNLIKELY((claim1 - cursor_units_) > r.capacity_units_)) {
+      if (ZERORING_UNLIKELY((claim1 - cursor_units_) > r.capacity_units_u32())) {
         if (!resync_cursor(r, claim1)) {
           if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_ref().on_read_empty();
           return {};
@@ -446,13 +455,13 @@ class PubSubSubscriberCore {
         continue;
       }
 
-      const uint32_t off_u = static_cast<uint32_t>(cursor_units_) & r.unit_mask_;
+      const uint32_t off_u = static_cast<uint32_t>(cursor_units_) & r.unit_mask_u32();
       const uint32_t expected_tag = (((cursor_units_ >> r.cap_unit_shift_) & 1ULL) == 0ULL) ? 1u : 2u;
       const uint32_t actual_tag = r.load_granule_tag(off_u, std::memory_order_acquire);
 
       if (ZERORING_UNLIKELY(actual_tag != expected_tag)) {
         const uint64_t claim2 = r.load_claim_units_64();
-        if ((claim2 - cursor_units_) > r.capacity_units_) {
+        if ((claim2 - cursor_units_) > r.capacity_units_u32()) {
           continue;
         }
         if (ZERORING_UNLIKELY(r.stats_enabled_)) r.stats_ref().on_read_empty();
@@ -469,12 +478,12 @@ class PubSubSubscriberCore {
 
       if (ZERORING_UNLIKELY((hdr & PubSubRingCore::kSkipBit) != 0u)) {
         const uint32_t skip_bytes = hdr & PubSubRingCore::kPayloadMask;
-        if (ZERORING_UNLIKELY(skip_bytes < r.frame_align_ || skip_bytes > (r.capacity_bytes_ - off_bytes) ||
-                              (skip_bytes & (r.frame_align_ - 1u)) != 0u)) {
+        if (ZERORING_UNLIKELY(skip_bytes < r.frame_align_u32() || skip_bytes > (r.capacity_bytes_u32() - off_bytes) ||
+                              (skip_bytes & (r.frame_align_u32() - 1u)) != 0u)) {
           continue;
         }
         std::atomic_thread_fence(std::memory_order_acquire);
-        if (ZERORING_UNLIKELY((r.load_claim_units_64() - cursor_units_) > r.capacity_units_)) {
+        if (ZERORING_UNLIKELY((r.load_claim_units_64() - cursor_units_) > r.capacity_units_u32())) {
           continue;
         }
         cursor_units_ += (skip_bytes >> r.unit_shift_);
@@ -486,29 +495,29 @@ class PubSubSubscriberCore {
         continue;
       }
       const uint32_t fb_bytes = r.frame_bytes(elem_count);
-      if (ZERORING_UNLIKELY(fb_bytes > (r.capacity_bytes_ - off_bytes))) {
+      if (ZERORING_UNLIKELY(fb_bytes > (r.capacity_bytes_u32() - off_bytes))) {
         continue;
       }
 
       std::atomic_thread_fence(std::memory_order_acquire);
-      if (ZERORING_UNLIKELY((r.load_claim_units_64() - cursor_units_) > r.capacity_units_)) {
+      if (ZERORING_UNLIKELY((r.load_claim_units_64() - cursor_units_) > r.capacity_units_u32())) {
         continue;
       }
 
       if (ZERORING_UNLIKELY(dst == nullptr || max_count < elem_count)) {
         std::atomic_thread_fence(std::memory_order_acquire);
-        if ((r.load_claim_units_64() - cursor_units_) > r.capacity_units_) {
+        if ((r.load_claim_units_64() - cursor_units_) > r.capacity_units_u32()) {
           continue;
         }
         return PubSubReadResult{0u, elem_count, 0u, true};
       }
 
-      r.headers_ref().copy_from_arena_relaxed(dst, r.buf_, off_bytes + r.payload_offset_,
+      r.headers_ref().copy_from_arena_relaxed(dst, r.buf_ptr(), off_bytes + r.payload_offset_u32(),
                                          static_cast<size_t>(elem_count) * static_cast<size_t>(r.elem_size_));
 
       std::atomic_thread_fence(std::memory_order_acquire);
       const uint64_t claim_post = r.load_claim_units_64();
-      if (ZERORING_UNLIKELY((claim_post - cursor_units_) > r.capacity_units_)) {
+      if (ZERORING_UNLIKELY((claim_post - cursor_units_) > r.capacity_units_u32())) {
         continue;
       }
 
@@ -645,7 +654,7 @@ class PubSubSubscriberCore {
     } else if (start == SubscribeStart::kLatestSample) {
       cursor_units_ = find_latest_anchor(*raw_, claim);
     } else {
-      if (claim <= raw_->capacity_units_) {
+      if (claim <= raw_->capacity_units_u32()) {
         cursor_units_ = 0u;
       } else {
         cursor_units_ = 0u;
@@ -667,7 +676,7 @@ class PubSubSubscriberCore {
       if ((valid_mask & (1u << i)) == 0u) continue;
       const uint32_t alo = r.anchors_[i].load(std::memory_order_acquire);
       const uint32_t diff = static_cast<uint32_t>(claim_64) - alo;
-      if (diff > 0u && diff <= r.capacity_units_) {
+      if (diff > 0u && diff <= r.capacity_units_u32()) {
         const uint64_t a64 = claim_64 - diff;
         if (!found || a64 > best) {
           best = a64;
@@ -685,7 +694,7 @@ class PubSubSubscriberCore {
       if ((valid_mask & (1u << i)) == 0u) continue;
       const uint32_t alo = r.anchors_[i].load(std::memory_order_acquire);
       const uint32_t diff = static_cast<uint32_t>(claim_64) - alo;
-      if (diff <= r.capacity_units_) {
+      if (diff <= r.capacity_units_u32()) {
         const uint64_t a64 = claim_64 - diff;
         if (a64 > cur) return true;
       }
@@ -697,7 +706,7 @@ class PubSubSubscriberCore {
     const uint32_t valid_mask = r.anchor_valid_mask_.load(std::memory_order_acquire);
     if (valid_mask == 0u) return false;
 
-    const uint64_t safe_window = r.capacity_units_ - (r.capacity_units_ >> 2u);
+    const uint64_t safe_window = r.capacity_units_u32() - (r.capacity_units_u32() >> 2u);
     uint64_t best = std::numeric_limits<uint64_t>::max();
 
     for (size_t i = 0; i < PubSubRingCore::kNumAnchors; ++i) {
@@ -717,7 +726,7 @@ class PubSubSubscriberCore {
         if ((valid_mask & (1u << i)) == 0u) continue;
         const uint32_t alo = r.anchors_[i].load(std::memory_order_acquire);
         const uint32_t diff = static_cast<uint32_t>(claim_64) - alo;
-        if (diff <= r.capacity_units_) {
+        if (diff <= r.capacity_units_u32()) {
           const uint64_t a64 = claim_64 - diff;
           if (a64 > cursor_units_ && a64 < best) {
             best = a64;
@@ -734,7 +743,7 @@ class PubSubSubscriberCore {
     const uint32_t skip_to = r.wrap_skip_to_.load(std::memory_order_acquire);
     const uint32_t skip_from = r.wrap_skip_from_.load(std::memory_order_acquire);
     if (static_cast<uint32_t>(cursor_units_) == skip_from && static_cast<uint32_t>(best) == skip_to &&
-        drop_units < r.capacity_units_) {
+        drop_units < r.capacity_units_u32()) {
       drop_units = 0u;
     }
     pending_dropped_bytes_ += drop_units << r.unit_shift_;

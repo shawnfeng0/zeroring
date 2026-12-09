@@ -117,6 +117,114 @@ class ArenaBuffer {
  public:
   ArenaBuffer() noexcept = default;
 
+#if ZERORING_NO_HEAP && !defined(ZERORING_RELACY_MODE)
+  ArenaBuffer(MemoryResource* /*mr*/, size_t bytes, size_t alignment, void* external_buf = nullptr,
+              size_t external_bytes = 0) {
+    if (bytes == 0u) {
+      return;
+    }
+    const size_t eff_align = alignment < alignof(max_align_t) ? alignof(max_align_t) : alignment;
+    if (external_buf != nullptr) {
+      void* p = external_buf;
+      size_t space = external_bytes;
+      if (std::align(eff_align, bytes, p, space) == nullptr) {
+        ZERORING_THROW(std::invalid_argument, "zeroring::ArenaBuffer external buffer too small or misaligned");
+      }
+      ptr_ = static_cast<std::byte*>(p);
+      return;
+    }
+    (void)AllocateAligned(nullptr, bytes, eff_align);
+  }
+
+  ArenaBuffer(const ArenaBuffer&) = delete;
+  ArenaBuffer& operator=(const ArenaBuffer&) = delete;
+
+  ArenaBuffer(ArenaBuffer&& other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
+
+  ArenaBuffer& operator=(ArenaBuffer&& other) noexcept {
+    if (this != &other) {
+      reset();
+      ptr_ = other.ptr_;
+      other.ptr_ = nullptr;
+    }
+    return *this;
+  }
+
+  ~ArenaBuffer() noexcept { reset(); }
+
+  void reset() noexcept { ptr_ = nullptr; }
+  std::byte* data() noexcept { return ptr_; }
+  const std::byte* data() const noexcept { return ptr_; }
+  size_t bytes() const noexcept { return 0u; }
+  size_t alignment() const noexcept { return alignof(max_align_t); }
+  MemoryResource* resource() const noexcept { return nullptr; }
+  bool owns_memory() const noexcept { return false; }
+
+ private:
+  std::byte* ptr_{nullptr};
+
+#elif !ZERORING_HAS_PMR && !defined(ZERORING_RELACY_MODE)
+  ArenaBuffer(MemoryResource* /*mr*/, size_t bytes, size_t alignment, void* external_buf = nullptr,
+              size_t external_bytes = 0) {
+    if (bytes == 0u) {
+      return;
+    }
+    const size_t eff_align = alignment < alignof(max_align_t) ? alignof(max_align_t) : alignment;
+    if (external_buf != nullptr) {
+      void* p = external_buf;
+      size_t space = external_bytes;
+      if (std::align(eff_align, bytes, p, space) == nullptr) {
+        ZERORING_THROW(std::invalid_argument, "zeroring::ArenaBuffer external buffer too small or misaligned");
+      }
+      ptr_ = static_cast<std::byte*>(p);
+      owns_memory_ = false;
+      return;
+    }
+    owns_memory_ = true;
+    ptr_ = static_cast<std::byte*>(AllocateAligned(nullptr, bytes, eff_align));
+  }
+
+  ArenaBuffer(const ArenaBuffer&) = delete;
+  ArenaBuffer& operator=(const ArenaBuffer&) = delete;
+
+  ArenaBuffer(ArenaBuffer&& other) noexcept : ptr_(other.ptr_), owns_memory_(other.owns_memory_) {
+    other.ptr_ = nullptr;
+    other.owns_memory_ = false;
+  }
+
+  ArenaBuffer& operator=(ArenaBuffer&& other) noexcept {
+    if (this != &other) {
+      reset();
+      ptr_ = other.ptr_;
+      owns_memory_ = other.owns_memory_;
+      other.ptr_ = nullptr;
+      other.owns_memory_ = false;
+    }
+    return *this;
+  }
+
+  ~ArenaBuffer() noexcept { reset(); }
+
+  void reset() noexcept {
+    if (ptr_ != nullptr && owns_memory_) {
+      DeallocateAligned(nullptr, ptr_, 0u, 0u);
+    }
+    ptr_ = nullptr;
+    owns_memory_ = false;
+  }
+
+  std::byte* data() noexcept { return ptr_; }
+  const std::byte* data() const noexcept { return ptr_; }
+  size_t bytes() const noexcept { return 0u; }
+  size_t alignment() const noexcept { return alignof(max_align_t); }
+  MemoryResource* resource() const noexcept { return DefaultMemoryResource(); }
+  bool owns_memory() const noexcept { return owns_memory_; }
+
+ private:
+  std::byte* ptr_{nullptr};
+  bool owns_memory_{false};
+
+#else
   ArenaBuffer(MemoryResource* mr, size_t bytes, size_t alignment, void* external_buf = nullptr,
               size_t external_bytes = 0)
       : mr_(mr != nullptr ? mr : DefaultMemoryResource()),
@@ -194,6 +302,7 @@ class ArenaBuffer {
   size_t bytes_{0};
   uint32_t alignment_{static_cast<uint32_t>(alignof(max_align_t))};
   bool owns_memory_{false};
+#endif
 };
 
 template <typename T, typename... Args>

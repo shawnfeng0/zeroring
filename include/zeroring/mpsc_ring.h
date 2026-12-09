@@ -72,26 +72,25 @@ class MpscRingCore : private AtomicStats {
                                  uint32_t payload_offset, TypeErasedDestroyRangeFn destroy_fn)
       : AtomicStats(options.telemetry),
         capacity_bytes_(NormalizeCapacityBytes(options, elem_size, frame_align, payload_offset)),
-        mask_(capacity_bytes_ - 1u),
         max_frame_elements_(ComputeMaxFrameElementsRuntime(capacity_bytes_, elem_size, payload_offset)),
         notify_watermark_mask_(NormalizeWatermarkMask(options.notify_watermark_bytes, capacity_bytes_)),
         enable_shrink_on_commit_(options.enable_shrink_on_commit),
         stats_enabled_(options.telemetry != TelemetryLevel::kOff),
         destroy_fn_(destroy_fn),
+        notify_(options.notify_hooks),
         arena_(options.memory, capacity_bytes_, elem_size, frame_align, payload_offset, options.external_buffer,
-               options.external_bytes),
-        notify_(options.notify_hooks) {}
+               options.external_bytes) {}
 
   ZERORING_NOINLINE ~MpscRingCore() noexcept {
     arena_.destroy_frames_in_span(read_pos_.load(std::memory_order_relaxed), write_pos_.load(std::memory_order_relaxed),
-                                  capacity_bytes_, mask_, destroy_fn_);
+                                  capacity_bytes_, mask(), destroy_fn_);
   }
 
   MpscRingCore(const MpscRingCore&) = delete;
   MpscRingCore& operator=(const MpscRingCore&) = delete;
 
   uint32_t capacity_bytes() const noexcept { return capacity_bytes_; }
-  uint32_t mask() const noexcept { return mask_; }
+  uint32_t mask() const noexcept { return capacity_bytes_ - 1u; }
   size_t max_frame_elements() const noexcept { return max_frame_elements_; }
   bool is_closed() const noexcept { return closed_.load(std::memory_order_acquire); }
   bool is_closed_relaxed() const noexcept { return closed_.load(std::memory_order_relaxed); }
@@ -165,7 +164,7 @@ class MpscRingCore : private AtomicStats {
       }
 
       const uint32_t free_bytes = capacity_bytes_ - used;
-      const uint32_t offset = wp & mask_;
+      const uint32_t offset = wp & mask();
       const uint32_t to_end = capacity_bytes_ - offset;
 
       if (ZERORING_LIKELY(fb <= to_end)) {
@@ -258,7 +257,7 @@ class MpscRingCore : private AtomicStats {
       if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().on_reserve_fail();
       return false;
     }
-    const uint32_t frame_off = frame_pos & mask_;
+    const uint32_t frame_off = frame_pos & mask();
     std::memcpy(arena_.payload_ptr(frame_off), values, count * static_cast<size_t>(arena_.elem_size()));
     arena_.store_header(frame_off, kStateCommitted | elem_count, std::memory_order_release);
     maybe_notify_publish(frame_pos, frame_pos + fb);
@@ -272,12 +271,12 @@ class MpscRingCore : private AtomicStats {
   ZERORING_NOINLINE bool advance_past_skips(uint32_t& rp, uint32_t& out_first_hdr) noexcept {
     uint32_t scan = rp;
     while ((scan - rp) < capacity_bytes_) {
-      const uint32_t off = scan & mask_;
+      const uint32_t off = scan & mask();
       const uint32_t hdr = arena_.load_header(off, std::memory_order_acquire);
       const uint32_t state = hdr & kStateMask;
       if (ZERORING_LIKELY(state == kStateCommitted)) {
         if (ZERORING_UNLIKELY(scan != rp)) {
-          arena_.zero_wrapped_range(rp, scan - rp, capacity_bytes_, mask_);
+          arena_.zero_wrapped_range(rp, scan - rp, capacity_bytes_, mask());
           read_pos_.store(scan, std::memory_order_release);
           if (ZERORING_UNLIKELY(notify_.has_hooks())) {
             notify_.notify_space();
@@ -294,7 +293,7 @@ class MpscRingCore : private AtomicStats {
       break;
     }
     if (ZERORING_UNLIKELY(scan != rp)) {
-      arena_.zero_wrapped_range(rp, scan - rp, capacity_bytes_, mask_);
+      arena_.zero_wrapped_range(rp, scan - rp, capacity_bytes_, mask());
       read_pos_.store(scan, std::memory_order_release);
       if (ZERORING_UNLIKELY(notify_.has_hooks())) {
         notify_.notify_space();
@@ -335,7 +334,7 @@ class MpscRingCore : private AtomicStats {
     uint32_t scan = rp + arena_.frame_bytes(first_count);
     uint32_t frames = 1u;
     while (frames < kMaxBatchFrames && (scan - rp) < capacity_bytes_) {
-      const uint32_t off = scan & mask_;
+      const uint32_t off = scan & mask();
       const uint32_t hdr = arena_.load_header(off, std::memory_order_acquire);
       const uint32_t state = hdr & kStateMask;
       if (state == kStateCommitted) {
@@ -362,7 +361,7 @@ class MpscRingCore : private AtomicStats {
     if (ZERORING_UNLIKELY(external_batch_active)) return false;
     const size_t es = arena_.elem_size();
     if (ZERORING_UNLIKELY(pend_idx != 0u)) {
-      auto* elems = static_cast<uint8_t*>(arena_.payload_ptr(pend_start & mask_));
+      auto* elems = static_cast<uint8_t*>(arena_.payload_ptr(pend_start & mask()));
       std::memcpy(dst, elems + static_cast<size_t>(pend_idx) * es, es);
       ++pend_idx;
       if (pend_idx == pend_count) {
@@ -377,7 +376,7 @@ class MpscRingCore : private AtomicStats {
       return false;
     }
     const uint32_t count = hdr & kPayloadMask;
-    const uint32_t off = rp & mask_;
+    const uint32_t off = rp & mask();
     const uint32_t fb = arena_.frame_bytes(count);
     std::memcpy(dst, arena_.payload_ptr(off), es);
     if (ZERORING_LIKELY(count == 1u)) {
@@ -403,8 +402,8 @@ class MpscRingCore : private AtomicStats {
     if (pend_idx == 0u) return;
     const uint32_t fb = arena_.frame_bytes(pend_count);
     const uint32_t end = pend_start + fb;
-    arena_.destroy_frames_in_span(pend_start, end, capacity_bytes_, mask_, destroy_fn_);
-    arena_.zero_wrapped_range(pend_start, fb, capacity_bytes_, mask_);
+    arena_.destroy_frames_in_span(pend_start, end, capacity_bytes_, mask(), destroy_fn_);
+    arena_.zero_wrapped_range(pend_start, fb, capacity_bytes_, mask());
     read_pos_.store(end, std::memory_order_release);
     pend_idx = 0u;
     pend_count = 0u;
@@ -418,8 +417,8 @@ class MpscRingCore : private AtomicStats {
 
   ZERORING_NOINLINE void release_batch(uint32_t start_pos, uint32_t end_pos, bool count_release_stat,
                                        bool* consumer_active) noexcept {
-    arena_.destroy_frames_in_span(start_pos, end_pos, capacity_bytes_, mask_, destroy_fn_);
-    arena_.zero_wrapped_range(start_pos, end_pos - start_pos, capacity_bytes_, mask_);
+    arena_.destroy_frames_in_span(start_pos, end_pos, capacity_bytes_, mask(), destroy_fn_);
+    arena_.zero_wrapped_range(start_pos, end_pos - start_pos, capacity_bytes_, mask());
     read_pos_.store(end_pos, std::memory_order_release);
     if (ZERORING_UNLIKELY(notify_.has_hooks())) {
       notify_.notify_space();
@@ -437,7 +436,7 @@ class MpscRingCore : private AtomicStats {
     if (!enable_shrink_on_commit_) return false;
     const uint32_t claim_end = frame_pos + reserved_bytes;
     if (write_pos_.load(std::memory_order_relaxed) != claim_end) return false;
-    const uint32_t frame_off = frame_pos & mask_;
+    const uint32_t frame_off = frame_pos & mask();
     const uint32_t pay_off = arena_.payload_offset();
     if (used_bytes == 0u) {
       if (reserved_bytes > pay_off) {
@@ -483,19 +482,17 @@ class MpscRingCore : private AtomicStats {
   ZERORING_TEST_HOOK_FRIEND
 
   const uint32_t capacity_bytes_;
-  const uint32_t mask_;
   const uint32_t max_frame_elements_;
   const uint32_t notify_watermark_mask_;
   const bool enable_shrink_on_commit_;
   const bool stats_enabled_;
   std::atomic<bool> closed_{false};
   const TypeErasedDestroyRangeFn destroy_fn_;
+  NotifyHookHelper notify_{};
   RawFrameArena arena_;
 
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> write_pos_{0};
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> read_pos_{0};
-
-  NotifyHookHelper notify_{};
 };
 
 }  // namespace detail

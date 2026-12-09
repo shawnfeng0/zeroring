@@ -58,23 +58,14 @@ class SpscRingCore : private AtomicStats {
   }
 
   ZERORING_NOINLINE SpscRingCore(const SpscOptions& options, size_t elem_size, size_t elem_align)
-      : AtomicStats(options.telemetry),
-        capacity_(NormalizeCapacity(options.capacity)),
-        elem_size_(elem_size),
-        notify_watermark_mask_(NormalizeWatermarkMask(options.notify_watermark_bytes, capacity_, elem_size)),
-        stats_enabled_(options.telemetry != TelemetryLevel::kOff),
-        arena_(options.memory,
-               core::CheckedSizeMul(elem_size, capacity_, "zeroring::SpscRing backing allocation exceeds size_t"),
-               elem_align, options.external_buffer, options.external_bytes),
-        core_(capacity_),
-        notify_(options.notify_hooks) {}
+      : SpscRingCore(options, ValidateElemSize(elem_size), elem_align, NormalizeCapacity(options.capacity)) {}
 
   SpscRingCore(const SpscRingCore&) = delete;
   SpscRingCore& operator=(const SpscRingCore&) = delete;
 
   void* data() const noexcept { return const_cast<std::byte*>(arena_.data()); }
-  uint32_t capacity() const noexcept { return capacity_; }
-  size_t elem_size() const noexcept { return elem_size_; }
+  uint32_t capacity() const noexcept { return core_.capacity(); }
+  size_t elem_size() const noexcept { return static_cast<size_t>(elem_size_); }
   bool is_closed() const noexcept { return closed_.load(std::memory_order_acquire); }
   bool is_closed_relaxed() const noexcept { return closed_.load(std::memory_order_relaxed); }
   bool empty() const noexcept { return core_.empty(); }
@@ -122,7 +113,7 @@ class SpscRingCore : private AtomicStats {
   ZERORING_NOINLINE bool try_reserve_raw(size_t count, uint32_t& cached_out, bool& reserve_active,
                                          SpscCoreBase::ReservePlan& plan) noexcept {
     if (ZERORING_UNLIKELY(count == 0u || reserve_active)) return false;
-    if (ZERORING_UNLIKELY(closed_.load(std::memory_order_relaxed) || count > static_cast<size_t>(capacity_))) {
+    if (ZERORING_UNLIKELY(closed_.load(std::memory_order_relaxed) || count > static_cast<size_t>(core_.capacity()))) {
       if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().spsc_on_reserve_fail();
       return false;
     }
@@ -163,7 +154,7 @@ class SpscRingCore : private AtomicStats {
   ZERORING_NOINLINE bool try_push_bytes_batch_ring(const void* src, size_t count, uint32_t& cached_out,
                                                    bool reserve_active) noexcept {
     if (ZERORING_UNLIKELY(reserve_active || src == nullptr || count == 0u)) return false;
-    if (ZERORING_UNLIKELY(count > static_cast<size_t>(capacity_) || closed_.load(std::memory_order_relaxed))) {
+    if (ZERORING_UNLIKELY(count > static_cast<size_t>(core_.capacity()) || closed_.load(std::memory_order_relaxed))) {
       if (ZERORING_UNLIKELY(stats_enabled_)) stats_ref().spsc_on_reserve_fail();
       return false;
     }
@@ -316,14 +307,32 @@ class SpscRingCore : private AtomicStats {
  private:
   ZERORING_TEST_HOOK_FRIEND
 
-  const uint32_t capacity_;
-  const size_t elem_size_;
+  static uint32_t ValidateElemSize(size_t elem_size) {
+    if (elem_size > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+      ZERORING_THROW(std::invalid_argument, "zeroring::SpscRing elem_size exceeds uint32_t max");
+    }
+    return static_cast<uint32_t>(elem_size);
+  }
+
+  SpscRingCore(const SpscOptions& options, uint32_t elem_size, size_t elem_align, uint32_t cap)
+      : AtomicStats(options.telemetry),
+        elem_size_(elem_size),
+        notify_watermark_mask_(NormalizeWatermarkMask(options.notify_watermark_bytes, cap, elem_size)),
+        stats_enabled_(options.telemetry != TelemetryLevel::kOff),
+        notify_(options.notify_hooks),
+        arena_(options.memory,
+               core::CheckedSizeMul(static_cast<size_t>(elem_size), cap,
+                                    "zeroring::SpscRing backing allocation exceeds size_t"),
+               elem_align, options.external_buffer, options.external_bytes),
+        core_(cap) {}
+
+  const uint32_t elem_size_;
   const uint32_t notify_watermark_mask_;
   const bool stats_enabled_;
   std::atomic<bool> closed_{false};
+  NotifyHookHelper notify_{};
   ArenaBuffer arena_;
   SpscCoreBase core_;
-  NotifyHookHelper notify_{};
 };
 
 }  // namespace detail

@@ -128,7 +128,7 @@ struct WrapTestHook {
     z.zcb_.pub_seq_.store(base_seq, std::memory_order_relaxed);
     z.zcb_.pub_half_epochs_.store(half_epochs, std::memory_order_relaxed);
     for (uint32_t i = 0; i < z.zcb_.ring_cap_; ++i) {
-      z.zcb_.slots_[i].seq.store(base_seq - z.zcb_.ring_cap_ - 1u, std::memory_order_relaxed);
+      z.zcb_.slots()[i].seq.store(base_seq - z.zcb_.ring_cap_ - 1u, std::memory_order_relaxed);
     }
   }
 

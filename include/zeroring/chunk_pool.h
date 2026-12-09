@@ -130,6 +130,9 @@ class ChunkPoolCore {
     const uint32_t count = static_cast<uint32_t>(opt.chunk_count);
     const size_t hdr_bytes = core::CheckedSizeMul(sizeof(ChunkHeader), count, "zeroring::ChunkPool headers overflow");
     const size_t pay_off = core::CheckedAlignUp(hdr_bytes, palign, "zeroring::ChunkPool payload offset overflow");
+    if (pay_off > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+      ZERORING_THROW(std::invalid_argument, "zeroring::ChunkPool payload_offset exceeds uint32_t max");
+    }
     const size_t raw_chunk = core::CheckedSizeMul(elem_size, elems, "zeroring::ChunkPool chunk size overflow");
     const size_t stride = core::CheckedAlignUp(raw_chunk, palign, "zeroring::ChunkPool chunk stride overflow");
     const size_t all_payloads = core::CheckedSizeMul(stride, count, "zeroring::ChunkPool total payload overflow");
@@ -166,9 +169,11 @@ class ChunkPoolCore {
   ChunkHeader& header_at(uint16_t idx) noexcept { return headers_[idx]; }
   const ChunkHeader& header_at(uint16_t idx) const noexcept { return headers_[idx]; }
 
-  void* chunk_payload_raw(uint16_t idx) noexcept { return payload_base_ + static_cast<size_t>(idx) * chunk_stride_; }
+  void* chunk_payload_raw(uint16_t idx) noexcept {
+    return reinterpret_cast<std::byte*>(headers_) + payload_offset_ + static_cast<size_t>(idx) * chunk_stride_;
+  }
   const void* chunk_payload_raw(uint16_t idx) const noexcept {
-    return payload_base_ + static_cast<size_t>(idx) * chunk_stride_;
+    return reinterpret_cast<const std::byte*>(headers_) + payload_offset_ + static_cast<size_t>(idx) * chunk_stride_;
   }
 
   ZERORING_NOINLINE uint16_t allocate_raw() noexcept {
@@ -259,13 +264,12 @@ class ChunkPoolCore {
 
   ChunkPoolCore(const ChunkPoolOptions& options, const Layout& lay, ChunkDestroyRangeFn destroy_fn)
       : chunk_count_(lay.chunk_count),
-        chunk_elements_(lay.chunk_elements),
-        payload_offset_(lay.payload_offset),
+        chunk_elements_(static_cast<uint32_t>(lay.chunk_elements)),
+        payload_offset_(static_cast<uint32_t>(lay.payload_offset)),
         chunk_stride_(lay.chunk_stride),
         destroy_fn_(destroy_fn),
         arena_(options.memory, lay.total_bytes, alignof(max_align_t), options.external_buffer, options.external_bytes),
         headers_(reinterpret_cast<ChunkHeader*>(core::AlignUpPtr(arena_.data(), lay.payload_align))),
-        payload_base_(core::AlignUpPtr(arena_.data(), lay.payload_align) + lay.payload_offset),
         free_count_(lay.chunk_count) {
     for (uint32_t i = 0u; i < chunk_count_; ++i) {
       auto* h = ::new (static_cast<void*>(headers_ + i)) ChunkHeader();
@@ -276,14 +280,13 @@ class ChunkPoolCore {
   }
 
   const uint32_t chunk_count_;
-  const size_t chunk_elements_;
-  const size_t payload_offset_;
+  const uint32_t chunk_elements_;
+  const uint32_t payload_offset_;
   const size_t chunk_stride_;
   const ChunkDestroyRangeFn destroy_fn_;
 
   ArenaBuffer arena_;
   ChunkHeader* const headers_;
-  std::byte* const payload_base_;
 
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> free_head_{kInvalidIdx16};
   std::atomic<uint32_t> free_count_{0};
@@ -449,19 +452,19 @@ class ZeroCopyBroadcastCore {
   ZERORING_NOINLINE ZeroCopyBroadcastCore(const ZeroCopyBroadcastOptions& opt, const Layout& lay,
                                           const ExternalSlices& ext, ChunkPoolCore* pool)
       : ring_cap_(lay.ring_cap),
-        ring_mask_(lay.ring_cap - 1u),
         pool_(pool),
         slots_arena_(opt.memory, lay.slots_bytes, alignof(Slot), ext.slots_ptr, ext.slots_bytes),
-        slots_(reinterpret_cast<Slot*>(slots_arena_.data())),
         notify_(opt.notify_hooks) {
+    Slot* const s = slots();
     for (uint32_t i = 0u; i < ring_cap_; ++i) {
-      ::new (static_cast<void*>(slots_ + i)) Slot();
+      ::new (static_cast<void*>(s + i)) Slot();
     }
   }
 
   ZERORING_NOINLINE ~ZeroCopyBroadcastCore() noexcept {
+    Slot* const s = slots();
     for (uint32_t i = 0u; i < ring_cap_; ++i) {
-      slots_[i].~Slot();
+      s[i].~Slot();
     }
   }
 
@@ -474,7 +477,7 @@ class ZeroCopyBroadcastCore {
     }
 
     const uint32_t seq = claim_seq_.fetch_add(1u, std::memory_order_acq_rel);
-    Slot& slot = slots_[seq & ring_mask_];
+    Slot& slot = slots()[seq & ring_mask()];
 
     uint32_t busy_spins = 0u;
     while (slot.busy.exchange(1u, std::memory_order_acquire) != 0u) {
@@ -569,7 +572,7 @@ class ZeroCopyBroadcastCore {
         next_seq += jump;
       }
       const uint32_t seq32 = static_cast<uint32_t>(next_seq);
-      const Slot& slot = slots_[seq32 & ring_mask_];
+      const Slot& slot = slots()[seq32 & ring_mask()];
       const uint32_t s_seq = slot.seq.load(std::memory_order_acquire);
       if (s_seq != seq32) {
         ++local_dropped;
@@ -650,18 +653,19 @@ class ZeroCopyBroadcastCore {
  private:
   ZERORING_TEST_HOOK_FRIEND
 
+  uint32_t ring_mask() const noexcept { return ring_cap_ - 1u; }
+  Slot* slots() noexcept { return reinterpret_cast<Slot*>(slots_arena_.data()); }
+  const Slot* slots() const noexcept { return reinterpret_cast<const Slot*>(slots_arena_.data()); }
+
   const uint32_t ring_cap_;
-  const uint32_t ring_mask_;
   std::atomic<bool> closed_{false};
   ChunkPoolCore* const pool_;
   ArenaBuffer slots_arena_;
-  Slot* const slots_;
+  NotifyHookHelper notify_{};
 
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> claim_seq_{0};
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> pub_seq_{0};
   std::atomic<uint32_t> pub_half_epochs_{0};
-
-  NotifyHookHelper notify_{};
 };
 
 }  // namespace detail

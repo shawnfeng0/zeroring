@@ -717,20 +717,21 @@ class MpmcRing {
 
     explicit Subscriber(const std::shared_ptr<MpmcRing>& ring, const SubscriberOptions& opts) noexcept
         : core_(ring ? &ring->core_ : nullptr) {
-      if (core_ != nullptr) {
-        (void)core_->init_subscriber(opts, &embedded_group_, delivery_mode_, consume_policy_, is_strict_, group_,
-                                     primary_pin_);
+      if (core_ != nullptr &&
+          !core_->init_subscriber(opts, &embedded_group_, delivery_mode_, consume_policy_, is_strict_, primary_pin_)) {
+        core_ = nullptr;
       }
     }
 
     explicit Subscriber(MpmcRing& ring, const SubscriberOptions& opts) noexcept : core_(&ring.core_) {
-      (void)core_->init_subscriber(opts, &embedded_group_, delivery_mode_, consume_policy_, is_strict_, group_,
-                                   primary_pin_);
+      if (!core_->init_subscriber(opts, &embedded_group_, delivery_mode_, consume_policy_, is_strict_, primary_pin_)) {
+        core_ = nullptr;
+      }
     }
 
     ~Subscriber() noexcept {
       if (core_ != nullptr) {
-        core_->teardown_reader(pending_, primary_pin_, group_, /*is_subscriber=*/true);
+        core_->teardown_reader(pending_, primary_pin_, &embedded_group_, /*is_subscriber=*/true);
       }
     }
 
@@ -739,26 +740,30 @@ class MpmcRing {
     Subscriber(Subscriber&&) = delete;
     Subscriber& operator=(Subscriber&&) = delete;
 
-    bool valid() const noexcept { return group_ != nullptr; }
+    bool valid() const noexcept { return core_ != nullptr; }
     explicit operator bool() const noexcept { return valid(); }
     bool is_strict() const noexcept { return is_strict_; }
     DeliveryMode delivery_mode() const noexcept { return delivery_mode_; }
     ConsumePolicy consume_policy() const noexcept { return consume_policy_; }
 
     uint64_t dropped_frames() const noexcept {
-      return group_ != nullptr ? static_cast<uint64_t>(group_->dropped_frames.load(std::memory_order_acquire)) : 0u;
+      return core_ != nullptr ? static_cast<uint64_t>(embedded_group_.dropped_frames.load(std::memory_order_acquire))
+                              : 0u;
     }
     uint64_t dropped_bytes() const noexcept {
-      return group_ != nullptr ? static_cast<uint64_t>(group_->dropped_bytes.load(std::memory_order_acquire)) : 0u;
+      return core_ != nullptr ? static_cast<uint64_t>(embedded_group_.dropped_bytes.load(std::memory_order_acquire))
+                              : 0u;
     }
     uint64_t take_dropped_frames() noexcept {
-      return group_ != nullptr ? static_cast<uint64_t>(group_->dropped_frames.exchange(0u, std::memory_order_acq_rel))
-                               : 0u;
+      return core_ != nullptr
+                 ? static_cast<uint64_t>(embedded_group_.dropped_frames.exchange(0u, std::memory_order_acq_rel))
+                 : 0u;
     }
     uint64_t take_dropped_bytes() noexcept {
       last_reported_dropped_bytes_ = 0u;
-      return group_ != nullptr ? static_cast<uint64_t>(group_->dropped_bytes.exchange(0u, std::memory_order_acq_rel))
-                               : 0u;
+      return core_ != nullptr
+                 ? static_cast<uint64_t>(embedded_group_.dropped_bytes.exchange(0u, std::memory_order_acq_rel))
+                 : 0u;
     }
 
     SubBatch try_read() noexcept {
@@ -769,21 +774,21 @@ class MpmcRing {
     }
 
     SubBatch read() noexcept {
-      if (core_ == nullptr || group_ == nullptr) return {};
+      if (core_ == nullptr) return {};
       return core_->notify_helper().template wait_data_forever<SubBatch>(
           [&]() noexcept { return try_read(); }, [&]() noexcept { return is_drained_and_closed(); },
           &core_->stats_ref());
     }
 
     SubBatch read_for(std::chrono::nanoseconds timeout) noexcept {
-      if (core_ == nullptr || group_ == nullptr) return {};
+      if (core_ == nullptr) return {};
       return core_->notify_helper().template wait_data_for<SubBatch>(
           timeout, [&]() noexcept { return try_read(); }, [&]() noexcept { return is_drained_and_closed(); },
           &core_->stats_ref());
     }
 
     SubBatch read_until(std::chrono::steady_clock::time_point deadline) noexcept {
-      if (core_ == nullptr || group_ == nullptr) return {};
+      if (core_ == nullptr) return {};
       return core_->notify_helper().template wait_data_until<SubBatch>(
           deadline, [&]() noexcept { return try_read(); }, [&]() noexcept { return is_drained_and_closed(); },
           &core_->stats_ref());
@@ -791,7 +796,7 @@ class MpmcRing {
 
     template <typename WakePred>
     SubBatch pop_batch_for(std::chrono::nanoseconds timeout, WakePred&& wake_pred) noexcept {
-      if (core_ == nullptr || group_ == nullptr) return {};
+      if (core_ == nullptr) return {};
       bool woke_by_pred = false;
       auto batch = core_->notify_helper().template wait_data_for<SubBatch>(
           timeout, [&]() noexcept { return try_read(); },
@@ -819,13 +824,13 @@ class MpmcRing {
                     "move-only T)");
       if constexpr (std::is_trivially_copyable_v<T>) {
         if (ZERORING_UNLIKELY(core_ == nullptr)) return {};
-        return core_->try_read_sub_bytes(dst, max_count, group_, primary_pin_, consume_policy_,
+        return core_->try_read_sub_bytes(dst, max_count, &embedded_group_, primary_pin_, consume_policy_,
                                          last_reported_dropped_bytes_, pending_);
       } else {
         ReadResult res{};
-        if (ZERORING_UNLIKELY(core_ == nullptr || group_ == nullptr)) return res;
+        if (ZERORING_UNLIKELY(core_ == nullptr)) return res;
         auto& c = *core_;
-        auto& g = *group_;
+        auto& g = embedded_group_;
         if (ZERORING_UNLIKELY(pending_)) {
           const size_t avail = pending_.count - pending_.idx;
           res.required = avail;
@@ -943,7 +948,7 @@ class MpmcRing {
     }
 
     ReadResult read(T* dst, size_t max_count) noexcept(kNothrowCopyOut) {
-      if (core_ == nullptr || group_ == nullptr) return {};
+      if (core_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
       auto out = core_->notify_helper().template wait_data_forever<ReadResult>(
@@ -960,7 +965,7 @@ class MpmcRing {
     }
 
     ReadResult read_for(T* dst, size_t max_count, std::chrono::nanoseconds timeout) noexcept(kNothrowCopyOut) {
-      if (core_ == nullptr || group_ == nullptr) return {};
+      if (core_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
       auto out = core_->notify_helper().template wait_data_for<ReadResult>(
@@ -979,7 +984,7 @@ class MpmcRing {
 
     ReadResult read_until(T* dst, size_t max_count,
                           std::chrono::steady_clock::time_point deadline) noexcept(kNothrowCopyOut) {
-      if (core_ == nullptr || group_ == nullptr) return {};
+      if (core_ == nullptr) return {};
       bool truncated_flag = false;
       ReadResult last_truncated{};
       auto out = core_->notify_helper().template wait_data_until<ReadResult>(
@@ -1000,7 +1005,7 @@ class MpmcRing {
       static_assert(std::is_copy_assignable_v<T>,
                     "MpmcRing::Subscriber::try_pop requires copy-assignable T (use zero-copy read() for move-only T)");
       if constexpr (std::is_trivially_copyable_v<T>) {
-        return core_ != nullptr && core_->try_pop_sub_bytes(&out, group_, primary_pin_, consume_policy_, pending_);
+        return core_ != nullptr && core_->try_pop_sub_bytes(&out, &embedded_group_, primary_pin_, consume_policy_, pending_);
       } else {
         if (pending_ && core_ != nullptr) {
           const T* elems = static_cast<const T*>(core_->payload_ptr(pending_.data_off));
@@ -1017,7 +1022,7 @@ class MpmcRing {
     }
 
     bool pop_for(T& out, std::chrono::nanoseconds timeout) noexcept(kNothrowCopyOut) {
-      if (core_ == nullptr || group_ == nullptr) return false;
+      if (core_ == nullptr) return false;
       if (pending_) return try_pop(out);
       return core_->notify_helper().template wait_data_for<bool>(
           timeout, [&]() noexcept(kNothrowCopyOut) { return try_pop(out); },
@@ -1025,7 +1030,7 @@ class MpmcRing {
     }
 
     void pop(T& out) {
-      if (core_ == nullptr || group_ == nullptr) return;
+      if (core_ == nullptr) return;
       if (pending_) {
         (void)try_pop(out);
         return;
@@ -1037,42 +1042,42 @@ class MpmcRing {
 
    private:
     uint64_t peek_dropped_bytes_delta() const noexcept {
-      if (group_ == nullptr) return 0u;
-      const uint32_t cur = group_->dropped_bytes.load(std::memory_order_acquire);
+      if (core_ == nullptr) return 0u;
+      const uint32_t cur = embedded_group_.dropped_bytes.load(std::memory_order_acquire);
       return static_cast<uint64_t>(static_cast<uint32_t>(cur - last_reported_dropped_bytes_));
     }
 
     uint64_t consume_dropped_bytes_delta() noexcept {
-      if (group_ == nullptr) return 0u;
-      const uint32_t cur = group_->dropped_bytes.load(std::memory_order_acquire);
+      if (core_ == nullptr) return 0u;
+      const uint32_t cur = embedded_group_.dropped_bytes.load(std::memory_order_acquire);
       const uint32_t delta = static_cast<uint32_t>(cur - last_reported_dropped_bytes_);
       last_reported_dropped_bytes_ = cur;
       return static_cast<uint64_t>(delta);
     }
 
     SubBatch claim_sub_batch(uint32_t max_committed_frames) noexcept {
-      if (ZERORING_UNLIKELY(core_ == nullptr || group_ == nullptr)) return {};
+      if (ZERORING_UNLIKELY(core_ == nullptr)) return {};
       detail::MpmcClaimedSpan span;
-      PinSlot* slot = core_->claim_sub_batch_raw(group_, primary_pin_, consume_policy_, max_committed_frames, span);
+      PinSlot* slot =
+          core_->claim_sub_batch_raw(&embedded_group_, primary_pin_, consume_policy_, max_committed_frames, span);
       if (slot == nullptr) return {};
       return SubBatch(core_, slot, span.start_pos, span.end_pos, span.total_items);
     }
 
     bool is_drained_and_closed() const noexcept {
-      if (core_ == nullptr || group_ == nullptr) return true;
+      if (core_ == nullptr) return true;
       return !pending_ && core_->is_closed() &&
-             group_->cons_pos.load(std::memory_order_acquire) == core_->load_write_pos_acquire();
+             embedded_group_.cons_pos.load(std::memory_order_acquire) == core_->load_write_pos_acquire();
     }
 
     detail::MpmcRingCore* core_{nullptr};
+    PinSlot* primary_pin_{nullptr};
+    uint32_t last_reported_dropped_bytes_{0u};
     DeliveryMode delivery_mode_{DeliveryMode::kAuto};
     ConsumePolicy consume_policy_{ConsumePolicy::kSequential};
     bool is_strict_{true};
-    uint32_t last_reported_dropped_bytes_{0u};
-    GroupSlot embedded_group_{};
-    GroupSlot* group_{nullptr};
-    PinSlot* primary_pin_{nullptr};
     PendingFrame pending_{};
+    GroupSlot embedded_group_{};
   };
 
   // ---------------------------------------------------------------------------
