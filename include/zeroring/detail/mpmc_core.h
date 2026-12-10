@@ -1596,17 +1596,19 @@ class MpmcRingCore : private AtomicStats {
 
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> write_pos_{0};
   ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> release_pos_{0};
-  std::atomic<uint32_t> evict_pos_{0};
+  // Cold in kWaitAllReaders mode: also serves as an L2 streamer-prefetcher guard line
+  // between producer accesses (write_pos_ -> release_pos_) and consumer-owned reclaim_serializer_.
+  ZERORING_CACHELINE_ALIGN std::atomic<uint32_t> evict_pos_{0};
   std::atomic<uint32_t> evict_probe_pos_{0};
   std::atomic<uint32_t> consumed_pos_{0};
-  std::atomic<uint32_t> reclaim_pass_epoch_{0};
   std::atomic<uint32_t> evicted_frames_{0};
   std::atomic<uint32_t> evicted_bytes_{0};
   ZERORING_CACHELINE_ALIGN TicketSerializer reclaim_serializer_{};
+  std::atomic<uint32_t> reclaim_pass_epoch_{0};
   std::atomic<uint32_t> evict_request_bytes_{0};
 
-  GroupTable groups_;
-  PinTable pins_{};
+  ZERORING_CACHELINE_ALIGN GroupTable groups_;
+  ZERORING_CACHELINE_ALIGN PinTable pins_{};
 };
 
 }  // namespace detail
